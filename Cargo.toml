@@ -85,11 +85,11 @@ http-body-util = "0.1"
 hyper = { version = "1.12", features = ["client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "tls12", "ring"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1"] }
-jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 lettre = { version = "0.11.23", default-features = false, features = [
 	"builder", "rustls-tls", "tokio1", "tokio1-rustls", "smtp-transport",
 ] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 # `default-features = false` drops the `getopts` CLI and the HTML renderer; mintworks-pdf only walks events.
 pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = "0.42"
@@ -110,7 +110,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 	"sqlite", "runtime-tokio", "macros", "json",
 ] }
 # Must stay inside sqlx-sqlite's range (`links = "sqlite3"` allows one copy); bump with sqlx only.
-libsqlite3-sys = { version = "0.37", features = ["bundled"] }
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1", features = ["full"] }
@@ -125,7 +125,7 @@ url = "2"
 # as a client-held blob, so it has to serialize (D20/D21).
 # `conditional-ui` for the usernameless discoverable flow (`DiscoverableKey`,
 # `start_discoverable_authentication`), which is `cfg`-gated away without it.
-webauthn-rs = { version = "0.5", features = ["conditional-ui", "danger-allow-state-serialisation"] }
+webauthn-rs = { version = "0.6", features = ["conditional-ui", "danger-allow-state-serialisation"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

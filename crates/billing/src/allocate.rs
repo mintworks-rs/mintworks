@@ -7,6 +7,7 @@
 //! transaction — the callback endpoint is public and a gateway retries, so two copies of the
 //! same ping may be in flight at once and only one of them may settle.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use mintworks_core::app::App;
@@ -17,7 +18,8 @@ use mintworks_core::prelude::*;
 use mintworks_core::store::Role;
 use mintworks_core::{audit, ids};
 use mintworks_invoice::Invoices;
-use mintworks_invoice::store::{Invoice, InvoiceStatus, PaymentMethod};
+use mintworks_invoice::store::{Buyer, Invoice, InvoiceStatus, PaymentMethod};
+use serde::Serialize;
 
 use crate::provider::{
 	PaymentAddress, PaymentItem, PaymentState, RecurrenceHook, StartPayment, StartedPayment,
@@ -649,12 +651,21 @@ pub async fn refresh(app: &App, payment: &Payment) -> ClResult<Payment> {
 /// **Served from our own tables: this read does not touch the gateway.** The page polls it every
 /// two seconds to notice a webhook land; the gateway's quota belongs to [`refresh_invoice`].
 pub async fn for_invoice(app: &App, ctx: &Ctx, invoice_uid: &InvoiceId) -> ClResult<Vec<Payment>> {
-	let org_id = ctx.org()?;
+	invoice_payments(app, Some(ctx.org()?), invoice_uid).await.map(|(_, p)| p)
+}
+
+/// The invoice in `scope` (`None`: any org) and every payment opened against it.
+async fn invoice_payments(
+	app: &App,
+	scope: Option<i64>,
+	invoice_uid: &InvoiceId,
+) -> ClResult<(Invoice, Vec<Payment>)> {
 	let invoice = mintworks_invoice::service_api::store(app)?
-		.invoice_by_uid(Some(org_id), invoice_uid)
+		.invoice_by_uid(scope, invoice_uid)
 		.await?
 		.ok_or(Error::NotFound)?;
-	store(app)?.payments_by_invoice(org_id, invoice.id).await
+	let payments = store(app)?.payments_by_invoice(invoice.org_id, invoice.id).await?;
+	Ok((invoice, payments))
 }
 
 /// [`for_invoice`] with every live row re-asked of its gateway first: the return leg, and what a
@@ -668,7 +679,55 @@ pub async fn refresh_invoice(
 	ctx: &Ctx,
 	invoice_uid: &InvoiceId,
 ) -> ClResult<Vec<Payment>> {
-	let rows = for_invoice(app, ctx, invoice_uid).await?;
+	refresh_all(app, for_invoice(app, ctx, invoice_uid).await?).await
+}
+
+/// [`refresh_invoice`] on any org's invoice, for the operator: scoped by the invoice's own org,
+/// since a plans checkout bills the buyer's org rather than the operator's. No step-up: it only
+/// re-reads the gateway.
+// Shares the AUTHENTICATED limiter with refresh_invoice; add a per-route bucket if gateway quota bites.
+pub async fn operator_refresh_invoice(
+	app: &App,
+	ctx: &Ctx,
+	invoice_uid: &InvoiceId,
+) -> ClResult<Vec<RefreshedPayment>> {
+	mintworks_core::auth_mw::require_operator(app, ctx).await?;
+	let (invoice, rows) = invoice_payments(app, None, invoice_uid).await?;
+	let out = refreshed(app, refresh_all(app, rows).await?).await?;
+	let owner = ctx.clone().with_org(invoice.org_id);
+	audit::log(&app.store, &owner, "invoice", Some(invoice.uid.as_str()), "OPERATOR_REFRESH", None)
+		.await;
+	Ok(out)
+}
+
+/// One payment of a refreshed invoice: the shape of the Rune `billing::refresh_invoice`.
+#[derive(Debug, Serialize)]
+pub struct RefreshedPayment {
+	pub uid: PaymentId,
+	pub status: String,
+	pub live: bool,
+	/// Any of its money is allocated to an invoice.
+	pub moved: bool,
+}
+
+/// `rows` as [`RefreshedPayment`]s, with one allocation read for all of them.
+pub async fn refreshed(app: &App, rows: Vec<Payment>) -> ClResult<Vec<RefreshedPayment>> {
+	let ids: Vec<i64> = rows.iter().map(|p| p.id).collect();
+	let allocations = store(app)?.allocations_for(&ids).await?;
+	let moved: HashSet<i64> =
+		allocations.iter().filter(|a| a.amount.0 != 0).map(|a| a.payment_id).collect();
+	Ok(rows
+		.into_iter()
+		.map(|p| RefreshedPayment {
+			moved: moved.contains(&p.id),
+			live: LIVE.contains(&p.status),
+			status: p.status.as_str().to_owned(),
+			uid: p.uid,
+		})
+		.collect())
+}
+
+async fn refresh_all(app: &App, rows: Vec<Payment>) -> ClResult<Vec<Payment>> {
 	let mut out = Vec::with_capacity(rows.len());
 	for p in &rows {
 		// A gateway outage must not turn the invoice page into a 500: the row already read is
@@ -693,10 +752,31 @@ pub async fn list(
 	filter: &crate::store::PaymentFilter<'_>,
 ) -> ClResult<(Vec<Payment>, Vec<crate::store::PaymentAllocation>)> {
 	let bstore = store(app)?;
-	let rows = bstore.list_payments(ctx.org()?, filter).await?;
+	let rows = bstore.list_payments(Some(ctx.org()?), filter).await?;
 	let ids: Vec<i64> = rows.iter().map(|p| p.id).collect();
 	let allocations = bstore.allocations_for(&ids).await?;
 	Ok((rows, allocations))
+}
+
+/// [`list`] over every org, or one buyer org by uid: the operator's seller-side view.
+pub async fn operator_list(
+	app: &App,
+	ctx: &Ctx,
+	org: Option<&OrgId>,
+	filter: &crate::store::PaymentFilter<'_>,
+) -> ClResult<(Vec<Payment>, Vec<crate::store::PaymentAllocation>, HashMap<i64, Buyer>)> {
+	mintworks_core::auth_mw::require_operator(app, ctx).await?;
+	let bstore = store(app)?;
+	let org_id = match org {
+		Some(uid) => Some(bstore.org_id_by_uid(uid).await?.ok_or(Error::NotFound)?),
+		None => None,
+	};
+	let rows = bstore.list_payments(org_id, filter).await?;
+	let ids: Vec<i64> = rows.iter().map(|p| p.id).collect();
+	let allocations = bstore.allocations_for(&ids).await?;
+	let buyers =
+		mintworks_invoice::service_api::buyers_by_org(app, rows.iter().map(|p| p.org_id)).await?;
+	Ok((rows, allocations, buyers))
 }
 
 /// The allocations of payments already read through [`payment`], [`for_invoice`] or [`start`],

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What only the PostgreSQL store has to prove: queued write transactions leave the holder its
-//! pool, a dropped transaction re-pools its connection, and the GDPR export's row order.
+//! pool, a dropped transaction re-pools its connection, and the GDPR export's row order and
+//! flag spelling.
 //!
 //! Skips every test when `PG_TEST_URL` is unset.
 
@@ -97,6 +98,29 @@ async fn the_export_lists_rows_in_table_order() {
 	};
 	let out = PgStore::export_account(&store, 1, &[section]).await.unwrap();
 	assert_eq!(out, [json!([{ "note": "a" }, { "note": "b" }, { "note": "c" }])]);
+}
+
+#[tokio::test]
+async fn the_export_spells_a_boolean_as_0_or_1() {
+	let (_db, store) = store!();
+	sqlx::raw_sql(
+		"INSERT INTO accounts (id, uid, email, created_at) VALUES (1, 'acc_1', 'a@x.test', 0);
+		 INSERT INTO consents (account_id, kind, doc_version, doc_sha256, granted, at)
+			VALUES (1, 'terms', 'v1', 'h', TRUE, 0), (1, 'marketing', 'v1', 'h', FALSE, 0)",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	let section = ExportSection {
+		key: "consents",
+		table: "consents",
+		scope: ExportScope::AccountId,
+		columns: &["granted"],
+		scaled: &[],
+		mask: &[],
+	};
+	let out = PgStore::export_account(&store, 1, &[section]).await.unwrap();
+	assert_eq!(out, [json!([{ "granted": 1 }, { "granted": 0 }])]);
 }
 
 // vim: ts=4

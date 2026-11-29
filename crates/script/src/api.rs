@@ -1100,7 +1100,14 @@ mod invoices {
 		// Blank falls back to `settings['nav.base_url']`, which is where a deployment's NAV
 		// endpoint belongs — not baked into the row.
 		let nav_base_url = str_of(&o, "navBaseUrl")?.unwrap_or_default();
-		let nav_login = str_of(&o, "navLogin")?;
+		// Refused rather than ignored: a silently dropped key would leave a seed believing it
+		// configures NAV while every filing fails on a missing login.
+		if o.get("navLogin").is_some() {
+			return Err(bad(
+				"navLogin is gone: the deployment seller's login is the nav.login setting \
+				 (NAV_LOGIN); a tenant connects through PUT /api/nav/credentials",
+			));
+		}
 		drop(o);
 		drop(c);
 		system_only(&ctx)?;
@@ -1121,7 +1128,9 @@ mod invoices {
 				uid: own.as_ref().map_or_else(SellerId::generate, |s| s.uid.clone()),
 				org_id,
 				nav_base_url,
-				nav_login,
+				// Kept: a boot refresh must not wipe the login a tenant stored through
+				// `set_credentials`.
+				nav_login: own.as_ref().and_then(|s| s.nav_login.clone()),
 				series_code,
 				// Insert-only in the store: a refresh never flips an existing row's mode.
 				test_mode: false,
@@ -1441,26 +1450,10 @@ mod billing {
 		drop(c);
 		tx::outside_tx("billing::")?;
 		let uid = mintworks_core::ids::InvoiceId::parse(&invoice_uid).map_err(ScriptError)?;
-		let store = mintworks_billing::store::store(&app).map_err(ScriptError)?;
-		let mut items = Vec::new();
-		for p in mintworks_billing::allocate::refresh_invoice(&app, &ctx, &uid)
+		let rows = mintworks_billing::allocate::refresh_invoice(&app, &ctx, &uid)
 			.await
-			.map_err(ScriptError)?
-		{
-			let moved = store
-				.allocations(p.id)
-				.await
-				.map_err(ScriptError)?
-				.iter()
-				.any(|a| a.amount.0 != 0);
-			items.push(json!({
-				"uid": p.uid,
-				"status": p.status.as_str(),
-				"live": mintworks_billing::allocate::LIVE.contains(&p.status),
-				"moved": moved,
-			}));
-		}
-		out(&items)
+			.map_err(ScriptError)?;
+		out(&mintworks_billing::allocate::refreshed(&app, rows).await.map_err(ScriptError)?)
 	}
 
 	pub fn module() -> Result<Module, ContextError> {

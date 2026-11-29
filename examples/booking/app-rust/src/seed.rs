@@ -83,7 +83,9 @@ async fn seller(app: &App, ctx: &Ctx, org_id: i64) -> ClResult<()> {
 			// Blank on purpose: it falls back to the settings, so the demo's NAV endpoint is
 			// `DEPLOYMENT_ENV` in one place and not baked into this row.
 			nav_base_url: String::new(),
-			nav_login: env_opt("NAV_LOGIN"),
+			// The root seller files with the `nav.login` setting (`NAV_LOGIN`); its row value
+			// is ignored, so nothing is written here.
+			nav_login: None,
 			series_code: env_req("SELLER_SERIES_CODE")?,
 			test_mode: false,
 			closed_at: None,

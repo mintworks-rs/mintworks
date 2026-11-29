@@ -29,7 +29,7 @@ impl LlmStore for PgStore {
 		.bind(row.tokens_in)
 		.bind(row.tokens_out)
 		.bind(row.cost_micro_eur)
-		.bind(i64::from(row.retry))
+		.bind(row.retry)
 		.execute(&mut *self.conn().await?)
 		.await
 		.db()?;

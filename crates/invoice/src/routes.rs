@@ -682,29 +682,33 @@ pub struct OptoutBody {
 
 // ---------------------------------------------------------------- handlers
 
-/// `GET /api/invoices`
-pub async fn list(
-	State(app): State<App>,
-	ctx: Ctx,
-	Query(q): Query<ListQuery>,
-) -> ClResult<Json<Page<InvoiceView>>> {
+/// The [`ListQuery`] as a filter, and its clamped limit. `party`/`email` are passed apart: the
+/// operator list over every org takes neither.
+fn invoice_filter(
+	q: &ListQuery,
+	party: Option<&str>,
+	email: Option<&str>,
+) -> ClResult<(InvoiceFilter, i64)> {
 	let filter = InvoiceFilter::parse(q.status.as_deref(), q.q.as_deref())?
-		.narrow(
-			q.sort.as_deref(),
-			q.offset,
-			q.from.as_deref(),
-			q.to.as_deref(),
-			q.party.as_deref(),
-		)?
+		.narrow(q.sort.as_deref(), q.offset, q.from.as_deref(), q.to.as_deref(), party)?
 		.refine(
 			q.kind.as_deref(),
 			q.series.as_deref(),
 			q.currency.as_deref(),
 			q.test.as_deref(),
 			q.overdue.as_deref(),
-			q.email.as_deref(),
+			email,
 		)?;
-	let limit = q.limit.unwrap_or(50).clamp(1, crate::service_api::MAX_PAGE_LIMIT);
+	Ok((filter, q.limit.unwrap_or(50).clamp(1, crate::service_api::MAX_PAGE_LIMIT)))
+}
+
+/// `GET /api/invoices`
+pub async fn list(
+	State(app): State<App>,
+	ctx: Ctx,
+	Query(q): Query<ListQuery>,
+) -> ClResult<Json<Page<InvoiceView>>> {
+	let (filter, limit) = invoice_filter(&q, q.party.as_deref(), q.email.as_deref())?;
 	let (rows, total, next_cursor) =
 		Invoices::new(app).list_page(&ctx, &filter, q.cursor.as_deref(), limit).await?;
 	Ok(Json(Page {
@@ -1025,6 +1029,73 @@ pub async fn storno(
 }
 
 // ---------------------------------------------------------------- bundles
+
+/// An invoice in the operator's cross-org list, with the org it was billed to.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorInvoiceView {
+	#[serde(flatten)]
+	pub invoice: InvoiceView,
+	pub buyer_org: Option<crate::store::Buyer>,
+	/// The NAV filing, on the detail read only; absent in test mode, before issue, or unfiled.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub nav_filing: Option<crate::FilingSummary>,
+}
+
+impl OperatorInvoiceView {
+	fn of(o: crate::service_api::OperatorInvoice) -> Self {
+		Self { invoice: InvoiceView::of(o.full), buyer_org: o.buyer_org, nav_filing: o.nav_filing }
+	}
+}
+
+/// `GET /api/admin/invoices`: [`list`] over every org. The org-only filters (`party`, `email`)
+/// are not taken.
+async fn operator_list(
+	State(app): State<App>,
+	ctx: Ctx,
+	Query(q): Query<ListQuery>,
+) -> ClResult<Json<Page<OperatorInvoiceView>>> {
+	let (filter, limit) = invoice_filter(&q, None, None)?;
+	let (rows, total, next_cursor) = Invoices::new(app)
+		.operator_list_page(&ctx, &filter, q.cursor.as_deref(), limit)
+		.await?;
+	let items = rows.into_iter().map(OperatorInvoiceView::of).collect();
+	Ok(Json(Page { items, next_cursor, total: Some(total) }))
+}
+
+/// `GET /api/admin/invoices/{uid}`: any org's invoice, without lines.
+async fn operator_get(
+	State(app): State<App>,
+	ctx: Ctx,
+	Path(uid): Path<String>,
+) -> ClResult<Json<OperatorInvoiceView>> {
+	Ok(Json(OperatorInvoiceView::of(Invoices::new(app).operator_detail(&ctx, &uid).await?)))
+}
+
+/// `GET /api/admin/invoices/{uid}/pdf`
+async fn operator_pdf(
+	State(app): State<App>,
+	ctx: Ctx,
+	Path(uid): Path<String>,
+) -> ClResult<Response> {
+	let found = Invoices::new(app).operator_download(&ctx, &uid).await?;
+	Ok(pdf_response(found, "private, max-age=31536000, immutable"))
+}
+
+/// The operator's seller-side view of every org's invoices: a plans checkout bills the buyer's
+/// own org, so the seller's org lists none of them. `require_operator` is in each service call.
+pub fn operator(gate: &RouteGate) -> Router<App> {
+	let bundle = Router::new()
+		.route("/api/admin/invoices", get(operator_list))
+		.route("/api/admin/invoices/{uid}", get(operator_get))
+		.route("/api/admin/invoices/{uid}/pdf", get(operator_pdf))
+		.layer(axum::middleware::from_fn_with_state(
+			mintworks_core::ratelimit::AUTHENTICATED,
+			mintworks_core::ratelimit::scoped_account_mw,
+		))
+		.layer(axum::middleware::from_fn(mintworks_core::auth_mw::require_auth));
+	gate.apply(bundle)
+}
 
 /// The nine reads an org member may make: reference data, its own billing parties, and its
 /// own invoices including the stored PDF. Mounting this alone gives a consumer a read-only

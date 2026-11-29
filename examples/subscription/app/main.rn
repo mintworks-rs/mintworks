@@ -309,7 +309,7 @@ pub async fn redeem(ctx, req) {
 /// The seller and the services the offers name, idempotent on every boot. A demo, so the values
 /// are fixed rather than read from `.env` as `examples/booking/app-rune/seed.rn` does.
 pub async fn seed(ctx) {
-	invoices::put_seller(ctx, #{ seriesCode: "S-", navBaseUrl: "", navLogin: () }).await?;
+	invoices::put_seller(ctx, #{ seriesCode: "S-", navBaseUrl: "" }).await?;
 	invoices::sync_seller(ctx, #{
 		name: "Előfizetés Demo Kft.",
 		country: "HU",

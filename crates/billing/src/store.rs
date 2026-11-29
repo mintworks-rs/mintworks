@@ -282,10 +282,11 @@ pub trait BillingStore: Send + Sync + 'static {
 		s: &Settlement,
 	) -> ClResult<Option<Payment>>;
 
-	/// Newest first, filtered by [`PaymentFilter`].
+	/// Newest first, filtered by [`PaymentFilter`]. `org_id` `None` is every org's: the
+	/// operator's seller-side list.
 	async fn list_payments(
 		&self,
-		org_id: i64,
+		org_id: Option<i64>,
 		filter: &PaymentFilter<'_>,
 	) -> ClResult<Vec<Payment>>;
 

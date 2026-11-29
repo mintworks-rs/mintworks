@@ -1074,7 +1074,7 @@ async fn an_immediate_cancel_after_a_late_restart_cuts_its_grants_and_refunds() 
 
 	let plans = Plans::from_app(&app).unwrap();
 	let listed = plans.admin_subscriptions(&ctx(), &SubsFilter::default()).await.unwrap();
-	assert_eq!(listed[0].org_uid.as_str(), ORG_UID);
+	assert_eq!(listed[0].buyer_org.org_uid.as_str(), ORG_UID);
 	let now = AdminCancelReq { immediate: true, refund: RefundMode::Prorated };
 	plans.admin_cancel(&ctx(), s.uid.as_str(), &now).await.unwrap();
 	let g = grant(&store, &r).await.unwrap();

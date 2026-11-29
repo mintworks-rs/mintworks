@@ -155,8 +155,7 @@ fn consent_row(row: &PgRow) -> ClResult<Consent> {
 		org_uid: row.try_get::<Option<String>, _>("org_uid").db()?.map(OrgId::from_trusted),
 		doc_version: row.try_get("doc_version").db()?,
 		doc_sha256: row.try_get("doc_sha256").db()?,
-		// `BIGINT` 0/1, as SQLite stored it.
-		granted: row.try_get::<i64, _>("granted").db()? != 0,
+		granted: row.try_get("granted").db()?,
 		at: Timestamp(row.try_get("at").db()?),
 		withdrawn_at: row.try_get::<Option<i64>, _>("withdrawn_at").db()?.map(Timestamp),
 	})
@@ -225,6 +224,9 @@ async fn dump(
 				"to_char(to_timestamp({SRC}.\"{col}\") AT TIME ZONE 'UTC', \
 				 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
 			)
+		} else if ty == "boolean" {
+			// 0/1, as the SQLite adapter's export spells a flag.
+			format!("{SRC}.\"{col}\"::int")
 		} else {
 			format!("{SRC}.\"{col}\"")
 		};
@@ -417,7 +419,7 @@ impl AuthStore for PgStore {
 			.bind(c.legal_doc_id)
 			.bind(&c.doc_version)
 			.bind(&c.doc_sha256)
-			.bind(i64::from(c.granted))
+			.bind(c.granted)
 			.bind(now.0)
 			.bind(&c.ip)
 			.bind(&c.user_agent)
@@ -951,13 +953,11 @@ impl AuthStore for PgStore {
 		if !has_table(&mut *self.reader().await?, "currencies").await? {
 			return Ok(true);
 		}
-		sqlx::query_scalar(
-			"SELECT EXISTS (SELECT 1 FROM currencies WHERE code = $1 AND enabled = 1)",
-		)
-		.bind(code.as_str())
-		.fetch_one(&mut *self.reader().await?)
-		.await
-		.db()
+		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM currencies WHERE code = $1 AND enabled)")
+			.bind(code.as_str())
+			.fetch_one(&mut *self.reader().await?)
+			.await
+			.db()
 	}
 
 	// -- memberships
@@ -1610,7 +1610,7 @@ impl AuthStore for PgStore {
 		.bind(new.legal_doc_id)
 		.bind(&new.doc_version)
 		.bind(&new.doc_sha256)
-		.bind(i64::from(new.granted))
+		.bind(new.granted)
 		.bind(at.0)
 		.bind(&new.ip)
 		.bind(&new.user_agent)

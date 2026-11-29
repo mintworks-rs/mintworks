@@ -211,7 +211,7 @@ async fn claims_of(fx: &Fixture, token: &str) -> Claims {
 	let key = fx.app.secrets.get_or_create(JWT_SECRET_KEY, 32).await.unwrap();
 	jsonwebtoken::decode::<Claims>(
 		token,
-		&jsonwebtoken::DecodingKey::from_secret(&key),
+		&jsonwebtoken::DecodingKey::from_secret(&key).unwrap(),
 		&jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256),
 	)
 	.unwrap()
@@ -447,7 +447,7 @@ pub async fn roster(fx: &Fixture) -> Vec<Subject> {
 	let wrong = jsonwebtoken::encode(
 		&jsonwebtoken::Header::default(),
 		&claims_oa,
-		&jsonwebtoken::EncodingKey::from_secret(b"not-the-app-key-not-the-app-key!"),
+		&jsonwebtoken::EncodingKey::from_secret(b"not-the-app-key-not-the-app-key!").unwrap(),
 	)
 	.unwrap();
 	out.push(subject(

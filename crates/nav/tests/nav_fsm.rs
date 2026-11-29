@@ -64,7 +64,9 @@ const ROOT: i64 = 0;
 const SELLER_VER: i64 = 1;
 
 /// A `software` block `invoiceApi.xsd` accepts.
-const SOFTWARE_SETTINGS: [(&str, &str); 6] = [
+const SOFTWARE_SETTINGS: [(&str, &str); 7] = [
+	// The deployment seller's login: `auth::login_of` reads it here, never off the row.
+	("nav.login", "techuser"),
 	("nav.software_id", "HU12345678MINTWRKS"),
 	("nav.software_name", "Mintworks"),
 	("nav.software_operation", "LOCAL_SOFTWARE"),
@@ -2248,6 +2250,17 @@ async fn a_tenant_reads_no_batch_uid_transaction_id_or_batch_fault() {
 
 	let full = nav.filing(&operator(), uid).await.unwrap().unwrap();
 	assert_eq!(filing_json(&full)["transactionId"], "TX-SECRET", "an operator sees it all");
+
+	let root = Ctx::system("test").with_org(ROOT);
+	let across = nav.operator_filing(&root, uid).await.unwrap().expect("any org's filing");
+	assert_eq!(filing_json(&across)["transactionId"], "TX-SECRET", "unblanked across orgs");
+
+	let mut stranger = Ctx::system("test").with_org(ORG + 1);
+	stranger.actor = mintworks_core::ctx::Actor::User { account_id: 1 };
+	let err = nav.filing(&stranger, uid).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-CORE-NOTFOUND", "`filing` stays org-scoped");
+	let err = nav.operator_filing(&tenant_admin(), uid).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN", "a tenant admin is no operator");
 }
 
 // ---- a tenant on a HELD row ------------------------------------------------------------------

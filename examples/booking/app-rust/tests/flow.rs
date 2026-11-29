@@ -691,7 +691,7 @@ async fn token_at(app: &App, auth_at: i64) -> String {
 	jsonwebtoken::encode(
 		&jsonwebtoken::Header::default(),
 		&claims,
-		&jsonwebtoken::EncodingKey::from_secret(&key),
+		&jsonwebtoken::EncodingKey::from_secret(&key).unwrap(),
 	)
 	.unwrap()
 }

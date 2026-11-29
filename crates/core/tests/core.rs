@@ -2738,7 +2738,7 @@ async fn a_reader_pool_outage_is_never_charged_to_the_auth_failed_bucket() {
 	let token = jsonwebtoken::encode(
 		&jsonwebtoken::Header::default(),
 		&claims,
-		&jsonwebtoken::EncodingKey::from_secret(&key),
+		&jsonwebtoken::EncodingKey::from_secret(&key).unwrap(),
 	)
 	.unwrap();
 

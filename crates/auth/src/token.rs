@@ -109,7 +109,8 @@ async fn sign(app: &App, claims: &Claims) -> ClResult<String> {
 	jsonwebtoken::encode(
 		&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
 		claims,
-		&jsonwebtoken::EncodingKey::from_secret(&key),
+		&jsonwebtoken::EncodingKey::from_secret(&key)
+			.map_err(|e| Error::internal(format!("jwt key: {e}")))?,
 	)
 	.map_err(|e| Error::internal(format!("jwt encode: {e}")))
 }

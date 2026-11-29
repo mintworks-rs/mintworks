@@ -378,7 +378,7 @@ async fn token(app: &App, org: &str) -> String {
 	jsonwebtoken::encode(
 		&jsonwebtoken::Header::default(),
 		&claims,
-		&jsonwebtoken::EncodingKey::from_secret(&key),
+		&jsonwebtoken::EncodingKey::from_secret(&key).unwrap(),
 	)
 	.unwrap()
 }
@@ -484,6 +484,42 @@ pub async fn grant(ctx, req) {
 	let (status, body) = call(&router, "GET", "/api/grant", Some(&tok), None).await;
 	assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 	assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY");
+}
+
+/// `put_seller` refuses the retired `navLogin` key, and a boot refresh keeps the login already on
+/// the row — a tenant's, stored by `set_credentials`, which a reseed used to wipe.
+#[tokio::test]
+async fn put_seller_refuses_nav_login_and_keeps_the_stored_one() {
+	const SRC: &str = r#"
+pub async fn main(app) {
+	app.on_init(init);
+}
+
+pub async fn init(ctx) {
+	if invoices::put_seller(ctx, #{ seriesCode: "OLD", navLogin: "techuser" }).await.is_ok() {
+		return Err(err::app(500, "E-APP-NAVLOGIN", "navLogin was accepted")?);
+	}
+	invoices::put_seller(ctx, #{ seriesCode: "NEW", navBaseUrl: "" }).await?;
+}
+"#;
+	let (_db, builder, store) =
+		install("put-seller", mintworks_auth::routes::consent_gate(), true, SRC, false).await;
+	sqlx::query(
+		"INSERT INTO sellers (id, uid, org_id, nav_base_url, nav_login, series_code, created_at)
+		 SELECT id, 'sel_01JCZ5X8K9N7QW3M6R2T4V8Y0C', id, '', 'stored1', 'TST', 0
+		 FROM orgs WHERE kind = 'ROOT'",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	let _ = builder.unwrap().into_service().await.unwrap();
+	let (series, login): (String, Option<String>) =
+		sqlx::query_as("SELECT series_code, nav_login FROM sellers")
+			.fetch_one(store.read_pool())
+			.await
+			.unwrap();
+	assert_eq!(series, "NEW", "the refresh did not run");
+	assert_eq!(login.as_deref(), Some("stored1"), "the refresh dropped the stored login");
 }
 
 /// `sys::in_org` moves an init or job handler's system ctx into a tenant org, and `sys::orgs`

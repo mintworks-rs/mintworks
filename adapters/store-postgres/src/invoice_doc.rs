@@ -144,8 +144,8 @@ async fn insert_lines(
 				.bind(line.vat.0)
 				.bind(line.gross.0)
 				.bind(&line.note)
-				.bind(i64::from(line.caller_priced))
-				.bind(i64::from(line.product));
+				.bind(line.caller_priced)
+				.bind(line.product);
 		}
 		q.execute(&mut *tx).await.db()?;
 	}
@@ -279,7 +279,7 @@ async fn freeze(
 	.bind(&issue.buyer.street)
 	.bind(&issue.buyer.vies_request_id)
 	.bind(issue.buyer.vies_checked_at.map(|t| t.0))
-	.bind(i64::from(issue.test_mode))
+	.bind(issue.test_mode)
 	.bind(&issue.doc_lang)
 	.bind(id)
 	.fetch_optional(&mut *tx)
@@ -877,7 +877,7 @@ pub(crate) async fn list_invoices(
 
 pub(crate) async fn list_invoices_page(
 	s: &PgStore,
-	org_id: i64,
+	org_id: Option<i64>,
 	filter: &InvoiceFilter,
 	before_id: Option<i64>,
 	limit: i64,
@@ -915,7 +915,7 @@ pub(crate) async fn list_invoices_page(
 
 pub(crate) async fn count_invoices(
 	s: &PgStore,
-	org_id: i64,
+	org_id: Option<i64>,
 	filter: &InvoiceFilter,
 ) -> ClResult<i64> {
 	use sqlx::Row as _;
@@ -936,6 +936,7 @@ pub(crate) async fn count_invoices(
 
 /// One bind of [`list_where`].
 enum Arg {
+	Bool(bool),
 	Int(i64),
 	Text(String),
 	Texts(Vec<String>),
@@ -957,6 +958,7 @@ impl Args {
 	) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
 		for a in self.0 {
 			q = match a {
+				Arg::Bool(v) => q.bind(v),
 				Arg::Int(v) => q.bind(v),
 				Arg::Text(v) => q.bind(v),
 				Arg::Texts(v) => q.bind(v),
@@ -992,8 +994,16 @@ pub(crate) fn mail_problem(since: &str) -> String {
 
 /// The `WHERE` of `list_invoices_page` and `count_invoices` over `invoices i` and its party
 /// `p`. Every bind is a value; the clause text holds only fixed SQL and placeholders.
-fn list_where(a: &mut Args, org_id: i64, f: &InvoiceFilter, before_id: Option<i64>) -> String {
-	let mut sql = format!("i.org_id = {}", a.push(Arg::Int(org_id)));
+fn list_where(
+	a: &mut Args,
+	org_id: Option<i64>,
+	f: &InvoiceFilter,
+	before_id: Option<i64>,
+) -> String {
+	let mut sql = match org_id {
+		Some(org) => format!("i.org_id = {}", a.push(Arg::Int(org))),
+		None => "TRUE".to_owned(),
+	};
 	if let Some(id) = before_id {
 		let _ = write!(sql, " AND i.id < {}", a.push(Arg::Int(id)));
 	}
@@ -1010,7 +1020,7 @@ fn list_where(a: &mut Args, org_id: i64, f: &InvoiceFilter, before_id: Option<i6
 			.collect();
 		let _ = write!(
 			sql,
-			" AND i.test_mode = 0 AND i.status IN ('ISSUED','PAID','STORNOED')
+			" AND NOT i.test_mode AND i.status IN ('ISSUED','PAID','STORNOED')
 			  AND COALESCE(({NAV_VERDICT}), '') = ANY({}::TEXT[])",
 			a.push(Arg::Texts(verdicts))
 		);
@@ -1039,13 +1049,13 @@ fn list_where(a: &mut Args, org_id: i64, f: &InvoiceFilter, before_id: Option<i6
 		let _ = write!(sql, " AND i.currency = {}", a.push(Arg::Text(c.clone())));
 	}
 	if let Some(t) = f.test_mode {
-		let _ = write!(sql, " AND i.test_mode = {}", a.push(Arg::Int(i64::from(t))));
+		let _ = write!(sql, " AND i.test_mode = {}", a.push(Arg::Bool(t)));
 	}
 	if let Some(today) = &f.overdue_on {
 		let _ = write!(
 			sql,
 			" AND i.status = 'ISSUED' AND i.kind <> 'STORNO' AND i.due_date IS NOT NULL
-			  AND i.due_date < {} AND i.paid_amount < i.gross AND i.test_mode = 0",
+			  AND i.due_date < {} AND i.paid_amount < i.gross AND NOT i.test_mode",
 			a.push(Arg::Text(today.clone()))
 		);
 	}
@@ -1091,7 +1101,7 @@ pub(crate) async fn invoice_summary(
 		"SELECT CASE WHEN kind = 'STORNO' THEN 'STORNOED' ELSE status END AS st, currency, \
 		 COUNT(*), COALESCE(SUM(net), 0)::BIGINT, COALESCE(SUM(vat), 0)::BIGINT, \
 		 COALESCE(SUM(gross), 0)::BIGINT, COALESCE(SUM(paid_amount), 0)::BIGINT \
-		 FROM invoices WHERE org_id = $1 AND test_mode = 0 \
+		 FROM invoices WHERE org_id = $1 AND NOT test_mode \
 		 GROUP BY 1, 2 ORDER BY 1, 2",
 	)
 	.bind(org_id)
@@ -1107,7 +1117,7 @@ pub(crate) async fn invoice_summary(
 		 currency, COUNT(*), COALESCE(SUM(gross), 0)::BIGINT, \
 		 COALESCE(SUM(paid_amount), 0)::BIGINT \
 		 FROM invoices \
-		 WHERE org_id = $1 AND test_mode = 0 AND number IS NOT NULL \
+		 WHERE org_id = $1 AND NOT test_mode AND number IS NOT NULL \
 		   AND substr(COALESCE(fulfilment_date, \
 		     to_char(to_timestamp(issued_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD')), 1, 7) >= $2 \
 		 GROUP BY 1, 2 ORDER BY 1, 2",
@@ -1121,7 +1131,7 @@ pub(crate) async fn invoice_summary(
 	let overdue: Vec<OverdueRow> = sqlx::query_as(
 		"SELECT currency, COUNT(*), COALESCE(SUM(gross - paid_amount), 0)::BIGINT \
 		 FROM invoices \
-		 WHERE org_id = $1 AND test_mode = 0 \
+		 WHERE org_id = $1 AND NOT test_mode \
 		   AND status = 'ISSUED' AND due_date IS NOT NULL AND due_date < $2 \
 		   AND paid_amount < gross \
 		 GROUP BY 1 ORDER BY 1",
@@ -1135,7 +1145,7 @@ pub(crate) async fn invoice_summary(
 	// Invoices fully paid this month (`paid_at`); partial payments would need allocations.
 	let paid: Vec<(String, i64)> = sqlx::query_as(
 		"SELECT currency, COALESCE(SUM(paid_amount), 0)::BIGINT FROM invoices \
-		 WHERE org_id = $1 AND test_mode = 0 AND paid_at >= $2 AND paid_at < $3 \
+		 WHERE org_id = $1 AND NOT test_mode AND paid_at >= $2 AND paid_at < $3 \
 		 GROUP BY 1 ORDER BY 1",
 	)
 	.bind(org_id)
@@ -1202,7 +1212,7 @@ pub(crate) async fn invoice_revenue(
 		"SELECT substr(i.fulfilment_date, 1, 7), \
 		   COALESCE(SUM(COALESCE(g.net_huf, g.net)), 0)::BIGINT \
 		 FROM invoice_vat_groups g JOIN invoices i ON i.id = g.invoice_id \
-		 WHERE i.org_id = $1 AND i.test_mode = 0 \
+		 WHERE i.org_id = $1 AND NOT i.test_mode \
 		   AND i.number IS NOT NULL AND g.vat_code NOT IN ('EUFAD37','HO') \
 		   AND substr(i.fulfilment_date, 1, 4) = $2 \
 		 GROUP BY 1",
@@ -1217,7 +1227,7 @@ pub(crate) async fn invoice_revenue(
 		"SELECT i.paid_at, i.fulfilment_date, i.payment_method, \
 		   COALESCE(SUM(COALESCE(g.net_huf, g.net)), 0)::BIGINT \
 		 FROM invoices i JOIN invoice_vat_groups g ON g.invoice_id = i.id \
-		 WHERE i.org_id = $1 AND i.test_mode = 0 AND i.number IS NOT NULL \
+		 WHERE i.org_id = $1 AND NOT i.test_mode AND i.number IS NOT NULL \
 		   AND ((i.paid_at >= $2 AND i.paid_at < $3) \
 		     OR (i.payment_method = 'CASH' AND substr(i.fulfilment_date, 1, 4) = $4)) \
 		 GROUP BY i.id",
@@ -1236,7 +1246,7 @@ pub(crate) async fn invoice_revenue(
 		"SELECT substr(i.fulfilment_date, 1, 7), \
 		   COALESCE(SUM(COALESCE(g.net_huf, g.net)), 0)::BIGINT \
 		 FROM invoice_vat_groups g JOIN invoices i ON i.id = g.invoice_id \
-		 WHERE i.org_id = $1 AND i.test_mode = 0 AND i.kind = 'NORMAL' AND i.status = 'ISSUED' \
+		 WHERE i.org_id = $1 AND NOT i.test_mode AND i.kind = 'NORMAL' AND i.status = 'ISSUED' \
 		   AND i.paid_at IS NULL AND i.payment_method <> 'CASH' \
 		   AND substr(i.fulfilment_date, 1, 4) = $2 \
 		 GROUP BY 1",

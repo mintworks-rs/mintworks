@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::{
-	CreationChallengeResponse, CredentialID, DiscoverableAuthentication, DiscoverableKey, Passkey,
+	CreationChallengeResponse, CredentialID, DiscoverableAuthentication, Passkey,
 	PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Url, Uuid, Webauthn,
 	WebauthnBuilder,
 };
@@ -164,7 +164,7 @@ pub fn credential_id_str(id: &CredentialID) -> String {
 
 /// A stored credential id back into the library's type, for `excludeCredentials`.
 fn credential_id_from_str(raw: &str) -> ClResult<CredentialID> {
-	B64.decode(raw).map(CredentialID::from).map_err(|e| {
+	B64.decode(raw).map_err(|e| {
 		Error::internal(format!("webauthn: stored credential id is not base64url: {e}"))
 	})
 }
@@ -292,10 +292,9 @@ pub(crate) async fn finish_login(
 	let State::Login(state) = state else {
 		return Err(challenge_error());
 	};
-	let key = DiscoverableKey::from(passkey);
 	let result = rp(app)
 		.await?
-		.finish_discoverable_authentication(assertion, *state, std::slice::from_ref(&key))
+		.finish_discoverable_authentication_v2(assertion, *state, passkey)
 		.map_err(|e| rejected("the passkey assertion was refused", e))?;
 	let mut updated = passkey.clone();
 	updated.update_credential(&result);

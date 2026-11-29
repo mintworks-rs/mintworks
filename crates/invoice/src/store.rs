@@ -868,6 +868,16 @@ pub struct ServicePatch {
 	pub prices: Option<Vec<ServicePrice>>,
 }
 
+/// The org an operator listing row belongs to, by name: `ownerEmail` is the org owner's (a
+/// PERSONAL org's only member), absent for the root.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Buyer {
+	pub org_uid: OrgId,
+	pub org_name: String,
+	pub owner_email: Option<String>,
+}
+
 /// One row of [`InvoiceStore::list_invoices_page`]: the invoice plus the uids its internal
 /// keys stand for, which is everything a listing shows.
 #[derive(Clone, Debug)]
@@ -2204,9 +2214,12 @@ pub trait InvoiceStore: Send + Sync + 'static {
 
 	/// [`InvoiceStore::list_invoices`] with the three uids a listing shows resolved by join.
 	/// Reading them per row cost up to 400 extra queries on a 200-row page.
+	///
+	/// `org_id` `None` lists every org's invoices: the operator's seller-side view, since a
+	/// buyer-org invoice carries the buyer's org, not the seller's.
 	async fn list_invoices_page(
 		&self,
-		org_id: i64,
+		org_id: Option<i64>,
 		filter: &InvoiceFilter,
 		before_id: Option<i64>,
 		limit: i64,
@@ -2214,7 +2227,11 @@ pub trait InvoiceStore: Send + Sync + 'static {
 
 	/// How many rows [`InvoiceStore::list_invoices_page`] would return under `filter` with no
 	/// cursor, offset or limit.
-	async fn count_invoices(&self, org_id: i64, filter: &InvoiceFilter) -> ClResult<i64>;
+	async fn count_invoices(&self, org_id: Option<i64>, filter: &InvoiceFilter) -> ClResult<i64>;
+
+	/// Who each of `org_ids` is, for an operator listing: one read for a whole page. Unknown
+	/// ids are left out.
+	async fn buyers(&self, org_ids: &[i64]) -> ClResult<Vec<(i64, Buyer)>>;
 
 	/// The twelve [`RevenueMonth`]s of `year`, January first, zero-filled. `[start, end)` is
 	/// the local year as UTC instants, which is what `paid_at` is compared against. Test-mode

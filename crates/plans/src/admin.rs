@@ -264,8 +264,8 @@ pub(crate) async fn list(
 	filter: &SubsFilter,
 ) -> ClResult<Vec<AdminSubscription>> {
 	require_operator(&plans.app, ctx).await?;
-	let bstore = mintworks_billing::store::store(&plans.app)?;
 	let subs = if let Some(uid) = &filter.org {
+		let bstore = mintworks_billing::store::store(&plans.app)?;
 		let org = bstore.org_id_by_uid(uid).await?.ok_or(Error::NotFound)?;
 		plans.store.subs_of_org(org).await?
 	} else {
@@ -281,18 +281,34 @@ pub(crate) async fn list(
 			.subs_with_status(filter.status.as_ref().map_or(&all[..], std::slice::from_ref))
 			.await?
 	};
-	// ponytail: one lookup per distinct org; a JOIN in the listing query if the list grows
-	let mut uids: HashMap<i64, OrgId> = HashMap::new();
+	let subs: Vec<Subscription> = subs
+		.into_iter()
+		.filter(|s| filter.status.is_none_or(|st| s.status == st))
+		.collect();
+	let buyers =
+		mintworks_invoice::service_api::buyers_by_org(&plans.app, subs.iter().map(|s| s.org_id))
+			.await?;
+	// A handful of offers per deployment: one read each, cached for the page.
+	let mut codes: HashMap<i64, String> = HashMap::new();
 	let mut out = Vec::with_capacity(subs.len());
-	for sub in subs.into_iter().filter(|s| filter.status.is_none_or(|st| s.status == st)) {
-		let org_uid = if let Some(u) = uids.get(&sub.org_id) {
-			u.clone()
+	for sub in subs {
+		// FK-backed, so a miss is a broken database rather than a 404.
+		let buyer_org = buyers
+			.get(&sub.org_id)
+			.cloned()
+			.ok_or_else(|| Error::internal("subscription org has no buyer row"))?;
+		let offer_code = if let Some(c) = codes.get(&sub.offer_id) {
+			c.clone()
 		} else {
-			let u = bstore.org_uid_by_id(sub.org_id).await?.ok_or(Error::NotFound)?;
-			uids.insert(sub.org_id, u.clone());
-			u
+			let o = plans
+				.store
+				.offer_get(sub.offer_id)
+				.await?
+				.ok_or_else(|| Error::internal("subscription offer is missing"))?;
+			codes.insert(sub.offer_id, o.code.clone());
+			o.code
 		};
-		out.push(AdminSubscription { sub, org_uid });
+		out.push(AdminSubscription { sub, buyer_org, offer_code });
 	}
 	Ok(out)
 }

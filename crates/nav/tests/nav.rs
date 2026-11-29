@@ -60,7 +60,9 @@ const SELLER_VER: i64 = 1;
 
 /// A `software` block `invoiceApi.xsd` accepts: `softwareId` is `[0-9A-Z\-]{18}` exactly, and
 /// the other required fields are `…NotBlankType`.
-const SOFTWARE_SETTINGS: [(&str, &str); 6] = [
+const SOFTWARE_SETTINGS: [(&str, &str); 7] = [
+	// The deployment seller's login: `auth::login_of` reads it here, never off the row.
+	("nav.login", "techuser"),
 	("nav.software_id", "HU12345678MINTWRKS"),
 	("nav.software_name", "Mintworks"),
 	("nav.software_operation", "LOCAL_SOFTWARE"),
@@ -1346,8 +1348,11 @@ async fn filing_reads_the_submission_and_stays_org_scoped() {
 		.expect("the owning org reads its filing");
 	assert_eq!(found.row.id, id);
 
+	// A member of another org; an operator (and `Ctx::system`) reads any org's filing.
+	let mut member = Ctx::system("test").with_org(ORG + 1);
+	member.actor = mintworks_core::ctx::Actor::User { account_id: 1 };
 	let err = nav
-		.filing(&Ctx::system("test").with_org(ORG + 1), invoice.uid.as_str())
+		.filing(&member, invoice.uid.as_str())
 		.await
 		.expect_err("another org's uid is absent, not forbidden");
 	assert_eq!(err.parts().1, "E-CORE-NOTFOUND");
@@ -1569,12 +1574,9 @@ async fn a_seller_nav_would_reject_refuses_to_boot() {
 	// The fixture is what a correct row looks like.
 	assert!(mintworks_nav::auth::check_seller(&app).await.is_ok());
 
-	// `LoginType` is `[a-zA-Z0-9]{6,15}` and `BankAccountNumberType` is HU 8-8-8, HU 8-8 or an
-	// IBAN — `xml::Xml` emits `supplierBankAccountNumber` on every filing when it is set.
-	let cases: [(&str, Break); 14] = [
+	// `BankAccountNumberType` is HU 8-8-8, HU 8-8 or an IBAN — `xml::Xml` emits `supplierBankAccountNumber` on every filing when it is set.
+	let cases: [(&str, Break); 11] = [
 		("a one-character postcode", |_, v| v.postcode = Some("1".into())),
-		("a hyphenated login", |s, _| s.nav_login = Some("nav-user".into())),
-		("a five-character login", |s, _| s.nav_login = Some("short".into())),
 		("an unpunctuated account", |_, v| {
 			v.bank_account = Patch::Value("1234567812345678".into());
 		}),
@@ -1589,10 +1591,6 @@ async fn a_seller_nav_would_reject_refuses_to_boot() {
 		// `SimpleText50NotBlankType`, on invoices that are immutable by the time NAV sees them.
 		("a line break in the series code", |s, _| s.series_code = "A\nB".into()),
 		("an over-long series code", |s, _| s.series_code = "A".repeat(39)),
-		// The gate used to validate these trimmed while the wire got the column's own bytes:
-		// `LoginType` is `[a-zA-Z0-9]{6,15}`, so the trailing space made every `tokenExchange`
-		// schema-invalid — and the credential fault only ever retries, so nothing is filed.
-		("a trailing space in the NAV login", |s, _| s.nav_login = Some("techuser ".into())),
 		("a trailing space in the bank account", |_, v| {
 			v.bank_account = Patch::Value("11111111-22222222-33333333 ".into());
 		}),
@@ -1612,7 +1610,6 @@ async fn a_seller_nav_would_reject_refuses_to_boot() {
 		(|_: &mut Seller, v: &mut SellerVersionPatch| {
 			v.bank_account = Patch::Value("11111111-22222222-33333333".into());
 		}) as Break,
-		|s: &mut Seller, _: &mut SellerVersionPatch| s.nav_login = Some("navuser1".into()),
 		|_: &mut Seller, v: &mut SellerVersionPatch| {
 			v.bank_account = Patch::Value("12345678-12345678-12345678".into());
 		},
@@ -1626,6 +1623,49 @@ async fn a_seller_nav_would_reject_refuses_to_boot() {
 		seed_seller(&store, &seller, &version).await;
 		assert!(mintworks_nav::auth::check_seller(&app).await.is_ok());
 	}
+}
+
+/// The deployment seller's login is `nav.login`, checked against `LoginType`. `check_login`
+/// itself refuses a trailing space; through `Settings` the value is trimmed before the check and
+/// the store, so the pasted space that once broke every `tokenExchange` never reaches the wire.
+#[tokio::test]
+async fn the_nav_login_setting_refuses_what_nav_would() {
+	let db = TmpDb::new("nav-login-setting");
+	let (app, _store) = setup(&db).await;
+	assert!(mintworks_nav::auth::check_login("techuser ").is_err());
+	for bad in ["nav-user", "short", "a234567890123456"] {
+		assert!(mintworks_nav::auth::check_login(bad).is_err(), "{bad:?} was accepted");
+		assert!(app.settings.set("nav.login", bad, None).await.is_err(), "{bad:?} was stored");
+	}
+	for ok in ["", "navuser1", "a23456789012345"] {
+		app.settings.set("nav.login", ok, None).await.unwrap();
+	}
+	app.settings.set("nav.login", "techuser ", None).await.unwrap();
+	assert_eq!(app.settings.text("nav.login").await.unwrap(), "techuser");
+}
+
+/// The root seller's row login is ignored: with `nav.login` blank it is not connected and
+/// `NavAuth::load` refuses, whatever `sellers.nav_login` says.
+#[tokio::test]
+async fn the_root_seller_files_with_the_setting_not_the_row() {
+	let db = TmpDb::new("nav-login-root");
+	let (app, store) = setup(&db).await;
+	point_at_nav(&app, "https://nav.invalid").await;
+	app.settings.set("nav.login", "", None).await.unwrap();
+	let seller = stored_seller(&store).await;
+	assert_eq!(seller.nav_login.as_deref(), Some("techuser"), "the fixture has a row login");
+	let current = store.current_seller_version(SELLER).await.unwrap().unwrap();
+
+	let err = mintworks_nav::auth::NavAuth::load(&app, &seller, &current).await.err().unwrap();
+	assert_eq!(err.parts().1, "E-NAV-CREDENTIALS");
+	let root = Ctx::system("test").with_org(ROOT);
+	let status = Nav::new(app.clone()).credentials_status(&root).await.unwrap();
+	assert!(!status.connected && status.login.is_none(), "{status:?}");
+
+	app.settings.set("nav.login", "settinguser", None).await.unwrap();
+	let status = Nav::new(app).credentials_status(&root).await.unwrap();
+	assert!(status.connected, "{status:?}");
+	assert_eq!(status.login.as_deref(), Some("settinguser"));
 }
 
 // Rust has no trait delegation, so the impl below is pass-throughs.

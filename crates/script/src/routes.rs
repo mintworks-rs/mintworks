@@ -827,6 +827,7 @@ pub const MOUNTS: &[&str] = &[
 	"invoice.org_seller",
 	"invoice.org_mail",
 	"invoice.org_manage",
+	"invoice.operator",
 	"nav.org_credentials",
 	"nav.operator",
 	"invoice.public",
@@ -856,6 +857,7 @@ pub fn resolve(name: &str, gate: &RouteGate) -> Option<Scoped> {
 		"auth.authenticated" => mintworks_auth::routes::authenticated().into(),
 		"auth.operator" => mintworks_auth::routes::operator().into(),
 		"invoice.org_read" => mintworks_invoice::routes::org_read(gate).scope("invoice"),
+		"invoice.operator" => mintworks_invoice::routes::operator(gate).into(),
 		"invoice.org_parties" => mintworks_invoice::routes::org_parties(gate).scope("invoice"),
 		"invoice.org_services" => mintworks_invoice::routes::org_services(gate).scope("invoice"),
 		"invoice.org_invoices" => mintworks_invoice::routes::org_invoices(gate).scope("invoice"),
@@ -869,7 +871,9 @@ pub fn resolve(name: &str, gate: &RouteGate) -> Option<Scoped> {
 		"billing.public" => mintworks_billing::routes::public().scope("billing"),
 		"billing.org" => mintworks_billing::routes::org(gate).scope("billing"),
 		"billing.org_manage" => mintworks_billing::routes::org_manage(gate).scope("billing"),
-		"billing.operator" => mintworks_billing::routes::operator(gate).scope("billing"),
+		// Unscoped like `nav.operator`: a root admin's key holds every scope, and these reads span
+		// every org with no step-up to stop it.
+		"billing.operator" => mintworks_billing::routes::operator(gate).into(),
 		"pdf.documents" => mintworks_pdf::routes().scope("pdf"),
 		"refs" => mintworks_core::refs::routes(gate),
 		// Scoped inside: `/api/entitlements` as `entitlements`, the operator routes not at all.

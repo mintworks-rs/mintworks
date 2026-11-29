@@ -200,7 +200,7 @@ impl BillingStore for Racy {
 	}
 	async fn list_payments(
 		&self,
-		org_id: i64,
+		org_id: Option<i64>,
 		filter: &PaymentFilter<'_>,
 	) -> ClResult<Vec<mintworks_billing::Payment>> {
 		self.inner.list_payments(org_id, filter).await
@@ -1449,7 +1449,7 @@ async fn a_foreign_return_url_is_refused() {
 	assert!(
 		billing_store(&app)
 			.unwrap()
-			.list_payments(ORG, &PaymentFilter { limit: 10, ..Default::default() })
+			.list_payments(Some(ORG), &PaymentFilter { limit: 10, ..Default::default() })
 			.await
 			.unwrap()
 			.is_empty()
@@ -3253,6 +3253,83 @@ async fn an_expired_payment_leaves_the_draft_in_place() {
 	};
 	let moved = invoices.patch(&ctx(), d.uid.as_str(), &patch).await.unwrap();
 	assert_eq!(moved.payment_method, PaymentMethod::Transfer);
+}
+
+/// The operator's payment list spans every org, `org` narrows it to one, and each row names its
+/// buyer; the refresh reads another org's invoice and reports each payment's `live`/`moved`.
+#[tokio::test]
+async fn the_operator_lists_and_refreshes_every_orgs_payments() {
+	let db = TmpDb::new("operator-payments");
+	let (app, invoices, store) = service(&db, PaymentState::Pending).await;
+	let mine = issued(&app, &invoices, &store).await;
+	start_payment(&app, &mine).await;
+
+	sqlx::query(
+		"INSERT INTO orgs (id, uid, parent_id, kind, name, owner_account_id, created_at)
+		 VALUES (2, 'org_other', 1, 'SHARED', 'Masik', 1, 0)",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO billing_parties
+		 (id, uid, org_id, kind, name, country, tax_number, postcode, city, street,
+		  is_default, created_at, updated_at)
+		 VALUES (2, 'prt_01JCZ5X8K9N7QW3M6R2T4V8Y0C', 2, 'C', 'Masik Zrt.', 'HU', '87654321242',
+		  '1052', 'Budapest', 'Deak ter 3.', 1, 0, 0)",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	let other_ctx = Ctx::system("test").with_org(2);
+	let line = Line {
+		code: None,
+		description: "Tanacsadas".into(),
+		unit: "ora".into(),
+		qty: Qty(1_000_000),
+		unit_price: Some(Money(NET)),
+		vat_code: Some(VatCode::Std27),
+		discount: None,
+		discount_description: None,
+		note: None,
+		backing_code: None,
+		product: None,
+	};
+	let draft =
+		NewDraft { billing_party: Party::OrgDefault, lines: vec![line], ..Default::default() };
+	let theirs = invoices.draft(&other_ctx, &draft).await.unwrap();
+	let theirs = mintworks_invoice::issue::run(&app, &store, theirs).await.unwrap();
+	let request = StartRequest {
+		provider: "stub".into(),
+		request_id: None,
+		return_url: "https://app.invalid/done".into(),
+		locale: None,
+	};
+	allocate::start(&app, &other_ctx, &theirs.uid, request).await.unwrap();
+
+	let op = Ctx::system("test").with_org(ROOT);
+	let filter = PaymentFilter { limit: 10, ..Default::default() };
+	let (rows, _, buyers) = allocate::operator_list(&app, &op, None, &filter).await.unwrap();
+	assert_eq!(rows.len(), 2, "every org's payment");
+	assert_eq!(buyers[&2].org_name, "Masik");
+	assert_eq!(buyers[&ORG].org_uid.as_str(), ORG_UID);
+	let org = OrgId::from_trusted("org_other".into());
+	let (rows, _, buyers) = allocate::operator_list(&app, &op, Some(&org), &filter).await.unwrap();
+	assert_eq!(rows.iter().map(|p| p.org_id).collect::<Vec<_>>(), [2]);
+	assert_eq!(buyers.len(), 1);
+
+	let refreshed = allocate::operator_refresh_invoice(&app, &op, &theirs.uid).await.unwrap();
+	assert_eq!(refreshed.len(), 1);
+	assert!(refreshed[0].live && !refreshed[0].moved, "PENDING, nothing allocated");
+	let err = allocate::operator_refresh_invoice(&app, &ctx_user(), &theirs.uid)
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+}
+
+/// A signed-in account with no membership anywhere.
+fn ctx_user() -> Ctx {
+	Ctx { actor: mintworks_core::ctx::Actor::User { account_id: 99 }, ..ctx() }
 }
 
 // vim: ts=4

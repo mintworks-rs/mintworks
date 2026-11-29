@@ -117,9 +117,11 @@ async fn app(db: &TmpDb, base_url: &str) -> App {
 	app
 }
 
-/// The six `nav.software_*` keys `invoiceApi.xsd` requires. `softwareId` is `[0-9A-Z\-]{18}`
+/// `nav.login` and the six `nav.software_*` keys `invoiceApi.xsd` requires. `softwareId` is `[0-9A-Z\-]{18}`
 /// exactly; the rest are `…NotBlankType`.
-const SOFTWARE_SETTINGS: [(&str, &str); 6] = [
+const SOFTWARE_SETTINGS: [(&str, &str); 7] = [
+	// The deployment seller's login: `auth::login_of` reads it here, never off the row.
+	("nav.login", "techuser"),
 	("nav.software_id", "HU12345678MINTWRKS"),
 	("nav.software_name", "Mintworks"),
 	("nav.software_operation", "LOCAL_SOFTWARE"),
@@ -128,7 +130,7 @@ const SOFTWARE_SETTINGS: [(&str, &str); 6] = [
 	("nav.software_dev_contact", "dev@e.st"),
 ];
 
-/// `nav_login` must be `Some` or `NavAuth::load` refuses; nothing else here is read.
+/// Org 1 is the root, so the login comes from `nav.login`; nothing else here is read.
 fn seller() -> Seller {
 	Seller {
 		id: SELLER,

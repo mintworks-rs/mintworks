@@ -398,14 +398,14 @@ impl BillingStore for PgStore {
 
 	async fn list_payments(
 		&self,
-		org_id: i64,
+		org_id: Option<i64>,
 		filter: &PaymentFilter<'_>,
 	) -> ClResult<Vec<Payment>> {
 		// An unknown or another org's cursor uid yields NULL and an empty page, never an error
 		// that would tell the caller which uids exist.
 		sqlx::query(
 			"SELECT p.* FROM payments p
-			  WHERE p.org_id = $1
+			  WHERE ($1::BIGINT IS NULL OR p.org_id = $1)
 			    AND ($2::TEXT IS NULL OR p.id < (SELECT id FROM payments WHERE uid = $2))
 			    AND ($4::TEXT IS NULL OR p.status = $4)
 			    AND ($5::TEXT IS NULL OR p.kind = $5)

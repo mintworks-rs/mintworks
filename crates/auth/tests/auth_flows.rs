@@ -3510,7 +3510,7 @@ async fn refresh_keeps_the_impersonation_claim() {
 	let forged = jsonwebtoken::encode(
 		&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
 		&claims,
-		&jsonwebtoken::EncodingKey::from_secret(&key),
+		&jsonwebtoken::EncodingKey::from_secret(&key).unwrap(),
 	)
 	.unwrap();
 
@@ -5046,7 +5046,7 @@ async fn token_with_ses(app: &App, email: &str, ses: i64) -> String {
 	jsonwebtoken::encode(
 		&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
 		&claims,
-		&jsonwebtoken::EncodingKey::from_secret(&key),
+		&jsonwebtoken::EncodingKey::from_secret(&key).unwrap(),
 	)
 	.unwrap()
 }
@@ -6460,7 +6460,7 @@ async fn a_refresh_token_cannot_renew_a_session_past_its_absolute_cap() {
 		jsonwebtoken::encode(
 			&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
 			claims,
-			&jsonwebtoken::EncodingKey::from_secret(&key),
+			&jsonwebtoken::EncodingKey::from_secret(&key).unwrap(),
 		)
 		.unwrap()
 	};

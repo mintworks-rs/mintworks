@@ -1646,6 +1646,10 @@ async fn the_download_link_serves_the_pdf_and_every_download_is_audited() {
 	assert!(matches!(e, Error::NotFound), "revoked");
 
 	invoices.download(&ctx, uid).await.unwrap();
+	invoices
+		.operator_download(&Ctx::system("test").with_org(ROOT), uid)
+		.await
+		.unwrap();
 	let rows: Vec<(Option<String>, String, Option<i64>)> = sqlx::query_as(
 		"SELECT ip, detail, org_id FROM audit_logs WHERE entity = 'invoice' AND entity_id = ?
 		   AND action = 'DOWNLOAD' ORDER BY id",
@@ -1654,11 +1658,12 @@ async fn the_download_link_serves_the_pdf_and_every_download_is_audited() {
 	.fetch_all(sql.read_pool())
 	.await
 	.unwrap();
-	assert_eq!(rows.len(), 2, "{rows:?}");
+	assert_eq!(rows.len(), 3, "{rows:?}");
 	assert_eq!(rows[0].0.as_deref(), Some("203.0.113.7"));
 	assert!(rows[0].1.contains("\"via\":\"link\""), "{}", rows[0].1);
 	assert_eq!(rows[0].2, Some(1), "a public download has no org of its own");
 	assert!(rows[1].1.contains("\"via\":\"app\""), "{}", rows[1].1);
+	assert_eq!(rows[2].2, Some(1), "an operator's download lands in the owning org");
 }
 
 /// A suspended org's links stop serving, like every other dead link.

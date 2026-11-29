@@ -6,9 +6,6 @@
 //!
 //! **Every mutating statement either carries `AND status = 'DRAFT'` or is one of the three
 //! writes an issued invoice still permits** (`mark_paid`, `mark_stornoed`, `set_paid`).
-//!
-//! The schema's flags are `BIGINT` 0/1, not `BOOLEAN`, so a `bool` is bound as `i64::from(b)`
-//! and read back as `!= 0`.
 
 use async_trait::async_trait;
 use mintworks_core::error::StatusCode;
@@ -19,12 +16,13 @@ use mintworks_invoice::draft::Priced;
 use mintworks_invoice::mnb;
 use mintworks_invoice::store::parse_emails;
 use mintworks_invoice::store::{
-	BillingParty, Invoice, InvoiceCounts, InvoiceDocument, InvoiceFilter, InvoiceLine, InvoiceMail,
-	InvoicePatch, InvoiceStatus, InvoiceStore, InvoiceSummary, InvoiceVatGroup, IssueInvoice,
-	ListedInvoice, MailCaps, MailQueued, MailReason, MailStatus, NavState, NewInvoice, NewMail,
-	OrgCurrency, PartyFilter, PartyPatch, PartySortKey, RevenueMonth, Seller, SellerSeries,
-	SellerVersion, SellerVersionPatch, SellerVersionStatus, SeriesPatch, Service, ServiceDef,
-	ServicePatch, ServicePrice, default_series_locked, render_kind_number, series_used_error,
+	BillingParty, Buyer, Invoice, InvoiceCounts, InvoiceDocument, InvoiceFilter, InvoiceLine,
+	InvoiceMail, InvoicePatch, InvoiceStatus, InvoiceStore, InvoiceSummary, InvoiceVatGroup,
+	IssueInvoice, ListedInvoice, MailCaps, MailQueued, MailReason, MailStatus, NavState,
+	NewInvoice, NewMail, OrgCurrency, PartyFilter, PartyPatch, PartySortKey, RevenueMonth, Seller,
+	SellerSeries, SellerVersion, SellerVersionPatch, SellerVersionStatus, SeriesPatch, Service,
+	ServiceDef, ServicePatch, ServicePrice, default_series_locked, render_kind_number,
+	series_used_error,
 };
 use mintworks_invoice::vies::ViesResult;
 use sqlx::{PgConnection, Row, postgres::PgRow};
@@ -44,17 +42,17 @@ const NAV_HELD: &str =
                          ORDER BY n.id DESC LIMIT 1";
 
 /// The seven `currencies` columns both currency queries select, in order.
-type CurrencyRow = (String, i64, Option<i64>, String, Option<i64>, i64, i64);
+type CurrencyRow = (String, i64, Option<i64>, String, Option<i64>, i64, bool);
 
 /// The `org_currencies` columns both org-currency reads select, in order.
-type OrgCurrencyRow = (String, i64, Option<i64>);
+type OrgCurrencyRow = (String, bool, Option<i64>);
 
 fn org_currency_of((code, convert, fee_bp): OrgCurrencyRow) -> OrgCurrency {
-	OrgCurrency { code: CurrencyCode::from_trusted(code), convert: convert != 0, fee_bp }
+	OrgCurrency { code: CurrencyCode::from_trusted(code), convert, fee_bp }
 }
 
 /// The `vies_checks` columns `vies_cached` selects, in order.
-type CachedRow = (i64, Option<String>, Option<String>, Option<String>, Option<String>, i64);
+type CachedRow = (bool, Option<String>, Option<String>, Option<String>, Option<String>, i64);
 
 /// The ext-blob object types `delete_party`/`delete_draft` sweep — the SQLite adapter's
 /// `objects::ext_type("party")`/`("invoice")`; a script writing one spells the same name.
@@ -70,12 +68,8 @@ fn currency_of(row: CurrencyRow) -> Currency {
 		mode: if mode == "FIXED" { RateMode::Fixed } else { RateMode::Official },
 		fixed_rate_e6,
 		fee_bp,
-		enabled: enabled != 0,
+		enabled,
 	}
-}
-
-fn flag(row: &PgRow, col: &str) -> ClResult<bool> {
-	Ok(row.try_get::<i64, _>(col).db()? != 0)
 }
 
 // Row mapping. Every read is **by column name**: `SELECT *` follows the DDL's column order.
@@ -90,7 +84,7 @@ fn seller_row(row: &PgRow) -> ClResult<Seller> {
 		series_code: row.try_get("series_code").db()?,
 		closed_at: row.try_get::<Option<i64>, _>("closed_at").db()?.map(Timestamp),
 		payment_days: row.try_get("payment_days").db()?,
-		test_mode: flag(row, "test_mode")?,
+		test_mode: row.try_get("test_mode").db()?,
 		created_at: Timestamp(row.try_get("created_at").db()?),
 	})
 }
@@ -112,8 +106,8 @@ fn series_row(row: &PgRow) -> ClResult<SellerSeries> {
 		seller_id: row.try_get("seller_id").db()?,
 		code: row.try_get("code").db()?,
 		logo_blob: row.try_get("logo_blob").db()?,
-		is_default: flag(row, "is_default")?,
-		in_use: row.try_get::<bool, _>("in_use").db()?,
+		is_default: row.try_get("is_default").db()?,
+		in_use: row.try_get("in_use").db()?,
 		created_at: Timestamp(row.try_get("created_at").db()?),
 	})
 }
@@ -133,8 +127,8 @@ fn seller_version_row(row: &PgRow) -> ClResult<SellerVersion> {
 		street: row.try_get("street").db()?,
 		bank_account: row.try_get("bank_account").db()?,
 		bank_name: row.try_get("bank_name").db()?,
-		small_business: flag(row, "small_business")?,
-		cash_accounting: flag(row, "cash_accounting")?,
+		small_business: row.try_get("small_business").db()?,
+		cash_accounting: row.try_get("cash_accounting").db()?,
 		vat_scheme: row.try_get("vat_scheme").db()?,
 		income_regime: row.try_get("income_regime").db()?,
 		expense_ratio_pct: row.try_get("expense_ratio_pct").db()?,
@@ -204,7 +198,7 @@ fn party_row(row: &PgRow) -> ClResult<BillingParty> {
 			.try_get::<Option<String>, _>("currency")
 			.db()?
 			.map(CurrencyCode::from_trusted),
-		is_default: flag(row, "is_default")?,
+		is_default: row.try_get("is_default").db()?,
 		payment_days: row.try_get("payment_days").db()?,
 		payment_method: row
 			.try_get::<Option<String>, _>("payment_method")
@@ -228,11 +222,11 @@ fn service_row(row: &PgRow) -> ClResult<Service> {
 		unit: row.try_get("unit").db()?,
 		unit_price: read_money(row.try_get("unit_price").db()?)?,
 		vat_code: row.try_get::<String, _>("vat_code").db()?.parse()?,
-		active: flag(row, "active")?,
+		active: row.try_get("active").db()?,
 		created_at: Timestamp(row.try_get("created_at").db()?),
 		updated_at: Timestamp(row.try_get("updated_at").db()?),
 		name_en: row.try_get("name_en").db()?,
-		product: flag(row, "product")?,
+		product: row.try_get("product").db()?,
 		prices: Vec::new(),
 	})
 }
@@ -319,7 +313,7 @@ pub(crate) fn invoice_row(row: &PgRow) -> ClResult<Invoice> {
 
 		series_code: row.try_get("series_code").db()?,
 		series_year: row.try_get("series_year").db()?,
-		test_mode: flag(row, "test_mode")?,
+		test_mode: row.try_get("test_mode").db()?,
 		doc_lang: row.try_get("doc_lang").db()?,
 		number: row.try_get("number").db()?,
 		issued_at: row.try_get::<Option<i64>, _>("issued_at").db()?.map(Timestamp),
@@ -390,7 +384,7 @@ pub(crate) fn line_row(row: &PgRow) -> ClResult<InvoiceLine> {
 		invoice_id: row.try_get("invoice_id").db()?,
 		line_no: row.try_get("line_no").db()?,
 		service_id: row.try_get("service_id").db()?,
-		caller_priced: row.try_get::<i64, _>("caller_priced").db()? != 0,
+		caller_priced: row.try_get("caller_priced").db()?,
 		description: row.try_get("description").db()?,
 		unit: row.try_get("unit").db()?,
 		qty: read_qty(row.try_get("qty").db()?)?,
@@ -409,7 +403,7 @@ pub(crate) fn line_row(row: &PgRow) -> ClResult<InvoiceLine> {
 		vat: read_money(row.try_get("vat").db()?)?,
 		gross: read_money(row.try_get("gross").db()?)?,
 		note: row.try_get("note").db()?,
-		product: flag(row, "product")?,
+		product: row.try_get("product").db()?,
 	})
 }
 
@@ -477,7 +471,7 @@ async fn mark_status(store: &PgStore, id: i64, status: InvoiceStatus) -> ClResul
 /// `idx_billing_party_default` allows one default per org, so promoting a party has to
 /// demote the incumbent in the same transaction.
 async fn clear_default_party(conn: &mut PgConnection, org_id: i64) -> ClResult<()> {
-	sqlx::query("UPDATE billing_parties SET is_default = 0 WHERE org_id = $1 AND is_default = 1")
+	sqlx::query("UPDATE billing_parties SET is_default = FALSE WHERE org_id = $1 AND is_default")
 		.bind(org_id)
 		.execute(conn)
 		.await
@@ -515,7 +509,7 @@ async fn series_used(conn: &mut PgConnection, seller_id: i64, code: &str) -> ClR
 /// checked row by row, not at statement end.
 async fn set_default_series(conn: &mut PgConnection, seller_id: i64, code: &str) -> ClResult<()> {
 	sqlx::query(
-		"INSERT INTO seller_series (seller_id, code, is_default, created_at) VALUES ($1, $2, 0, $3)
+		"INSERT INTO seller_series (seller_id, code, is_default, created_at) VALUES ($1, $2, FALSE, $3)
 		 ON CONFLICT DO NOTHING",
 	)
 	.bind(seller_id)
@@ -525,15 +519,15 @@ async fn set_default_series(conn: &mut PgConnection, seller_id: i64, code: &str)
 	.await
 	.db()?;
 	sqlx::query(
-		"UPDATE seller_series SET is_default = 0
-		  WHERE seller_id = $1 AND is_default = 1 AND code <> $2",
+		"UPDATE seller_series SET is_default = FALSE
+		  WHERE seller_id = $1 AND is_default AND code <> $2",
 	)
 	.bind(seller_id)
 	.bind(code)
 	.execute(&mut *conn)
 	.await
 	.db()?;
-	sqlx::query("UPDATE seller_series SET is_default = 1 WHERE seller_id = $1 AND code = $2")
+	sqlx::query("UPDATE seller_series SET is_default = TRUE WHERE seller_id = $1 AND code = $2")
 		.bind(seller_id)
 		.bind(code)
 		.execute(&mut *conn)
@@ -606,7 +600,7 @@ impl InvoiceStore for PgStore {
 		.bind(&s.nav_base_url)
 		.bind(&s.nav_login)
 		.bind(&s.series_code)
-		.bind(i64::from(s.test_mode))
+		.bind(s.test_mode)
 		.bind(s.created_at.0)
 		.execute(&mut *tx.lock().await?)
 		.await
@@ -637,7 +631,7 @@ impl InvoiceStore for PgStore {
 		.bind(&s.nav_base_url)
 		.bind(&s.nav_login)
 		.bind(&s.series_code)
-		.bind(i64::from(s.test_mode))
+		.bind(s.test_mode)
 		.bind(s.created_at.0)
 		.bind(s.org_id)
 		.execute(&mut *tx.lock().await?)
@@ -744,7 +738,7 @@ impl InvoiceStore for PgStore {
 			.bind(&merged.street)
 			.bind(&merged.bank_account)
 			.bind(&merged.bank_name)
-			.bind(i64::from(merged.small_business))
+			.bind(merged.small_business)
 			.bind(&merged.vat_scheme)
 			.bind(&merged.income_regime)
 			.bind(merged.expense_ratio_pct)
@@ -754,7 +748,7 @@ impl InvoiceStore for PgStore {
 			.bind(&merged.email)
 			.bind(&merged.accent)
 			.bind(&merged.logo_blob)
-			.bind(i64::from(merged.cash_accounting));
+			.bind(merged.cash_accounting);
 		q = match draft_ver {
 			Some(ver) => q.bind(ver),
 			None => q.bind(seller_id).bind(Timestamp::now().0),
@@ -890,7 +884,7 @@ impl InvoiceStore for PgStore {
 
 	async fn set_seller_test_mode(&self, seller_id: i64, test_mode: bool) -> ClResult<bool> {
 		let res = sqlx::query("UPDATE sellers SET test_mode = $1 WHERE id = $2")
-			.bind(i64::from(test_mode))
+			.bind(test_mode)
 			.bind(seller_id)
 			.execute(&mut *self.conn().await?)
 			.await
@@ -917,7 +911,7 @@ impl InvoiceStore for PgStore {
 		let tx = self.write_tx().await?;
 		sqlx::query(
 			"INSERT INTO seller_series (seller_id, code, logo_blob, is_default, created_at)
-			 VALUES ($1, $2, $3, 0, $4)",
+			 VALUES ($1, $2, $3, FALSE, $4)",
 		)
 		.bind(seller_id)
 		.bind(code)
@@ -1048,8 +1042,8 @@ impl InvoiceStore for PgStore {
 			.bind(now.0)
 			.bind(now.0)
 			.bind(&d.name_en)
-			.bind(i64::from(d.product.unwrap_or(false)))
-			.bind(d.product.map(i64::from))
+			.bind(d.product.unwrap_or(false))
+			.bind(d.product)
 			.fetch_one(&mut *conn)
 			.await
 			.db()?;
@@ -1075,14 +1069,13 @@ impl InvoiceStore for PgStore {
 
 	async fn services_by_codes(&self, org_id: i64, codes: &[&str]) -> ClResult<Vec<Service>> {
 		let mut conn = self.reader().await?;
-		let svcs = sqlx::query(
-			"SELECT * FROM services WHERE org_id = $1 AND active = 1 AND code = ANY($2)",
-		)
-		.bind(org_id)
-		.bind(codes)
-		.fetch_all(&mut *conn)
-		.await
-		.all(service_row)?;
+		let svcs =
+			sqlx::query("SELECT * FROM services WHERE org_id = $1 AND active AND code = ANY($2)")
+				.bind(org_id)
+				.bind(codes)
+				.fetch_all(&mut *conn)
+				.await
+				.all(service_row)?;
 		with_prices(&mut conn, svcs).await
 	}
 
@@ -1130,7 +1123,7 @@ impl InvoiceStore for PgStore {
 		.bind(now.0)
 		.bind(now.0)
 		.bind(&d.name_en)
-		.bind(i64::from(d.product.unwrap_or(false)))
+		.bind(d.product.unwrap_or(false))
 		.fetch_one(&mut *conn)
 		.await
 		.map_err(|e| unique_as_conflict(&e, "service code already exists"))?;
@@ -1172,13 +1165,13 @@ impl InvoiceStore for PgStore {
 		.bind(&p.unit)
 		.bind(p.unit_price.map(|m| m.0))
 		.bind(p.vat_code.map(mintworks_invoice::VatCode::as_str))
-		.bind(p.active.map(i64::from))
+		.bind(p.active)
 		.bind(Timestamp::now().0)
 		.bind(org_id)
 		.bind(uid.as_str())
 		.bind(!p.name_en.is_undefined())
 		.bind(p.name_en.value())
-		.bind(p.product.map(i64::from))
+		.bind(p.product)
 		.fetch_optional(&mut *conn)
 		.await
 		.map_err(|e| unique_as_conflict(&e, "service code already exists"))?
@@ -1207,7 +1200,7 @@ impl InvoiceStore for PgStore {
 		let pat = q.map(like_pattern);
 		let mut conn = self.reader().await?;
 		let svcs = sqlx::query(
-			"SELECT * FROM services WHERE org_id = $1 AND (NOT $2 OR active = 1)
+			"SELECT * FROM services WHERE org_id = $1 AND (NOT $2 OR active)
 			 AND ($3::TEXT IS NULL OR name ILIKE $3 ESCAPE '\\' OR code ILIKE $3 ESCAPE '\\')
 			 ORDER BY name LIMIT $4",
 		)
@@ -1253,7 +1246,7 @@ impl InvoiceStore for PgStore {
 		.bind(p.city.value())
 		.bind(p.street.value())
 		.bind(p.email.value())
-		.bind(i64::from(p.is_default.unwrap_or(false)))
+		.bind(p.is_default.unwrap_or(false))
 		.bind(p.payment_days.value())
 		.bind(p.payment_method.value().map(|m| m.as_str()))
 		.bind(p.doc_lang.value())
@@ -1354,7 +1347,7 @@ impl InvoiceStore for PgStore {
 		.bind(p.street.value())
 		.bind(!p.email.is_undefined())
 		.bind(p.email.value())
-		.bind(p.is_default.map(i64::from))
+		.bind(p.is_default)
 		.bind(!p.payment_days.is_undefined())
 		.bind(p.payment_days.value())
 		.bind(!p.payment_method.is_undefined())
@@ -1458,7 +1451,7 @@ impl InvoiceStore for PgStore {
 	) -> ClResult<Vec<(i64, CurrencyCode, Money)>> {
 		let rows: Vec<(i64, String, i64)> = sqlx::query_as(
 			"SELECT billing_party_id, currency, SUM(gross - paid_amount)::BIGINT FROM invoices
-			 WHERE org_id = $1 AND test_mode = 0 AND status = 'ISSUED' AND kind <> 'STORNO'
+			 WHERE org_id = $1 AND NOT test_mode AND status = 'ISSUED' AND kind <> 'STORNO'
 			   AND paid_amount < gross AND billing_party_id = ANY($2::BIGINT[])
 			 GROUP BY 1, 2 ORDER BY 1, 2",
 		)
@@ -1473,7 +1466,7 @@ impl InvoiceStore for PgStore {
 	}
 
 	async fn default_party(&self, org_id: i64) -> ClResult<Option<BillingParty>> {
-		sqlx::query("SELECT * FROM billing_parties WHERE org_id = $1 AND is_default = 1")
+		sqlx::query("SELECT * FROM billing_parties WHERE org_id = $1 AND is_default")
 			.bind(org_id)
 			.fetch_optional(&mut *self.reader().await?)
 			.await
@@ -1552,7 +1545,7 @@ impl InvoiceStore for PgStore {
 	) -> ClResult<InvoiceCounts> {
 		// One pass over the org's invoices. Each count is the list filter of the same name
 		// (`NAV_ERROR`, `email=problem`, overdue), so a count and the list it links to agree.
-		let live = "i.test_mode = 0 AND i.status IN ('ISSUED','PAID','STORNOED')";
+		let live = "NOT i.test_mode AND i.status IN ('ISSUED','PAID','STORNOED')";
 		let mail_problem = mail_problem("$1");
 		let sql = format!(
 			"SELECT COALESCE(SUM(CASE WHEN i.status = 'DRAFT' THEN 1 ELSE 0 END), 0)::BIGINT,
@@ -1565,7 +1558,7 @@ impl InvoiceStore for PgStore {
 			        COALESCE(SUM(CASE WHEN {mail_problem} THEN 1 ELSE 0 END), 0)::BIGINT,
 			        COALESCE(SUM(CASE WHEN i.status = 'ISSUED' AND i.kind <> 'STORNO'
 			          AND i.payment_method = 'TRANSFER' AND i.due_date IS NOT NULL
-			          AND i.due_date < $2 AND i.paid_amount < i.gross AND i.test_mode = 0
+			          AND i.due_date < $2 AND i.paid_amount < i.gross AND NOT i.test_mode
 			          THEN 1 ELSE 0 END), 0)::BIGINT
 			   FROM invoices i WHERE i.org_id = $3"
 		);
@@ -1664,7 +1657,7 @@ impl InvoiceStore for PgStore {
 
 	async fn list_invoices_page(
 		&self,
-		org_id: i64,
+		org_id: Option<i64>,
 		filter: &InvoiceFilter,
 		before_id: Option<i64>,
 		limit: i64,
@@ -1672,8 +1665,26 @@ impl InvoiceStore for PgStore {
 		invoice_doc::list_invoices_page(self, org_id, filter, before_id, limit).await
 	}
 
-	async fn count_invoices(&self, org_id: i64, filter: &InvoiceFilter) -> ClResult<i64> {
+	async fn count_invoices(&self, org_id: Option<i64>, filter: &InvoiceFilter) -> ClResult<i64> {
 		invoice_doc::count_invoices(self, org_id, filter).await
+	}
+
+	async fn buyers(&self, org_ids: &[i64]) -> ClResult<Vec<(i64, Buyer)>> {
+		let rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
+			"SELECT o.id, o.uid, o.name, a.email FROM orgs o
+			   LEFT JOIN accounts a ON a.id = o.owner_account_id
+			  WHERE o.id = ANY($1)",
+		)
+		.bind(org_ids)
+		.fetch_all(&mut *self.reader().await?)
+		.await
+		.db()?;
+		Ok(rows
+			.into_iter()
+			.map(|(id, uid, org_name, owner_email)| {
+				(id, Buyer { org_uid: OrgId::from_trusted(uid), org_name, owner_email })
+			})
+			.collect())
 	}
 
 	async fn invoice_summary(
@@ -1853,7 +1864,7 @@ impl InvoiceStore for PgStore {
 	async fn currency_enable(&self, code: &str) -> ClResult<()> {
 		sqlx::query(
 			"INSERT INTO currencies (code, price_round_step, cash_round_step, mode, fee_bp, enabled) \
-			 VALUES ($1, 1, 1, 'OFFICIAL', 0, 1) ON CONFLICT (code) DO UPDATE SET enabled = 1",
+			 VALUES ($1, 1, 1, 'OFFICIAL', 0, TRUE) ON CONFLICT (code) DO UPDATE SET enabled = TRUE",
 		)
 		.bind(code)
 		.execute(&mut *self.conn().await?)
@@ -1877,7 +1888,7 @@ impl InvoiceStore for PgStore {
 	async fn currency_list(&self, all: bool) -> ClResult<Vec<Currency>> {
 		let rows: Vec<CurrencyRow> = sqlx::query_as(
 			"SELECT code, price_round_step, cash_round_step, mode, fixed_rate_e6, fee_bp, enabled \
-			 FROM currencies WHERE $1 OR enabled = 1 ORDER BY code",
+			 FROM currencies WHERE $1 OR enabled ORDER BY code",
 		)
 		.bind(all)
 		.fetch_all(&mut *self.reader().await?)
@@ -1917,7 +1928,7 @@ impl InvoiceStore for PgStore {
 		)
 		.bind(org_id)
 		.bind(row.code.as_str())
-		.bind(i64::from(row.convert))
+		.bind(row.convert)
 		.bind(row.fee_bp)
 		.execute(&mut *self.conn().await?)
 		.await
@@ -1946,7 +1957,7 @@ impl InvoiceStore for PgStore {
 	// -- MNB rate fetch
 
 	async fn mnb_currencies(&self, base: &str) -> ClResult<Vec<String>> {
-		sqlx::query_scalar("SELECT code FROM currencies WHERE enabled = 1 AND code <> $1")
+		sqlx::query_scalar("SELECT code FROM currencies WHERE enabled AND code <> $1")
 			.bind(base)
 			.fetch_all(&mut *self.reader().await?)
 			.await
@@ -1997,7 +2008,7 @@ impl InvoiceStore for PgStore {
 		.db()?;
 		Ok(row.map(|(valid, name, address, request_id, requester, checked_at)| ViesResult {
 			eu_vat_id: full.to_owned(),
-			valid: valid != 0,
+			valid,
 			name,
 			address,
 			request_id,
@@ -2017,7 +2028,7 @@ impl InvoiceStore for PgStore {
 			 checked_at = excluded.checked_at",
 		)
 		.bind(&r.eu_vat_id)
-		.bind(i64::from(r.valid))
+		.bind(r.valid)
 		.bind(r.name.as_deref())
 		.bind(r.address.as_deref())
 		.bind(r.request_id.as_deref())

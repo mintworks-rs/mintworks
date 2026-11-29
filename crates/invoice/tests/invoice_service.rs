@@ -6042,6 +6042,14 @@ impl mintworks_invoice::FilingProbe for StubProbe {
 		Ok(self.0.lock().unwrap().clone())
 	}
 
+	async fn operator_filing(
+		&self,
+		ctx: &Ctx,
+		invoice_uid: &str,
+	) -> ClResult<Option<mintworks_invoice::FilingSummary>> {
+		mintworks_invoice::FilingProbe::filing(self, ctx, invoice_uid).await
+	}
+
 	async fn files(&self, _seller_id: i64) -> ClResult<bool> {
 		Ok(true)
 	}
@@ -6062,6 +6070,14 @@ impl mintworks_invoice::FilingProbe for FixedProbe {
 		_invoice_uid: &str,
 	) -> ClResult<Option<mintworks_invoice::FilingSummary>> {
 		if self.filing_fails { Err(Error::Unavailable("nav down".into())) } else { Ok(None) }
+	}
+
+	async fn operator_filing(
+		&self,
+		ctx: &Ctx,
+		invoice_uid: &str,
+	) -> ClResult<Option<mintworks_invoice::FilingSummary>> {
+		mintworks_invoice::FilingProbe::filing(self, ctx, invoice_uid).await
 	}
 
 	async fn files(&self, _seller_id: i64) -> ClResult<bool> {
@@ -6685,6 +6701,66 @@ async fn bulk_services_refuse_an_ambiguous_decimal_and_match_by_code() {
 	assert_eq!(statuses(&r), ["update"], "{r}");
 	let amb = invoices.service_by_code(&ctx, "AMB").await.unwrap();
 	assert_eq!((amb.name.as_str(), amb.unit_price), ("Ketes", Money(9_950)));
+}
+
+/// The operator's cross-org list and detail reach every org's invoice with its buyer; a tenant
+/// admin is refused, and `mailProblem`, a per-org window, needs an org scope.
+#[tokio::test]
+async fn the_operator_reads_every_orgs_invoices_with_their_buyer() {
+	use mintworks_core::ctx::Actor;
+
+	let db = TmpDb::new("operator-cross-org");
+	let (_app, invoices, store) = service(&db).await;
+	let other = second_org(&store).await;
+	for (id, org, role) in [(2, ROOT, "ADMIN"), (3, ORG, "ADMIN")] {
+		sqlx::query("INSERT INTO accounts (id, uid, email, created_at) VALUES (?, ?, ?, 0)")
+			.bind(id)
+			.bind(format!("acc_{id}"))
+			.bind(format!("{id}@e.st"))
+			.execute(store.write_pool())
+			.await
+			.unwrap();
+		sqlx::query(
+			"INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
+			 VALUES (?, ?, ?, 0, 0)",
+		)
+		.bind(org)
+		.bind(id)
+		.bind(role)
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	}
+	let as_actor = |actor| Ctx { actor, ..Ctx::system("test").with_org(ORG) };
+	let operator = as_actor(Actor::Operator { account_id: 2 });
+	let tenant_admin = as_actor(Actor::User { account_id: 3 });
+
+	let mine = draft(&store, None).await;
+	let theirs = store
+		.create_draft(&NewInvoice { org_id: other, ..new_invoice(None, InvoiceKind::Normal, None) })
+		.await
+		.unwrap();
+
+	let all = InvoiceFilter::default();
+	let (rows, total, _) = invoices.operator_list_page(&operator, &all, None, 10).await.unwrap();
+	assert_eq!(total, 2);
+	let buyer_of = |uid: &mintworks_core::ids::InvoiceId| {
+		let row = rows.iter().find(|r| &r.full.invoice.uid == uid).unwrap();
+		row.buyer_org.as_ref().unwrap().org_name.clone()
+	};
+	assert_eq!((buyer_of(&mine.uid), buyer_of(&theirs.uid)), ("Teszt".into(), "Masik".into()));
+
+	let err = invoices.operator_list_page(&tenant_admin, &all, None, 10).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+	let mail = InvoiceFilter { mail_problem: true, ..InvoiceFilter::default() };
+	let err = invoices.operator_list_page(&operator, &mail, None, 10).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-CORE-VALIDATION");
+
+	let detail = invoices.operator_detail(&operator, theirs.uid.as_str()).await.unwrap();
+	assert_eq!(detail.full.invoice.org_id, other);
+	assert_eq!(detail.buyer_org.unwrap().org_uid.as_str(), "org_other");
+	let err = invoices.operator_detail(&tenant_admin, theirs.uid.as_str()).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
 }
 
 // vim: ts=4

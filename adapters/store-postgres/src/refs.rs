@@ -16,7 +16,7 @@ use crate::{
 /// By `uid`: a deleted draft's id must not be adopted by the next one.
 macro_rules! orphan {
 	() => {
-		"held = 1 AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.uid = ref_uses.invoice_uid)"
+		"held AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.uid = ref_uses.invoice_uid)"
 	};
 }
 const ORPHAN: &str = orphan!();
@@ -206,7 +206,7 @@ impl RefStore for PgStore {
 		.bind(org_id)
 		.bind(now.0)
 		.bind(hold)
-		.bind(i64::from(hold.is_some()))
+		.bind(hold.is_some())
 		.fetch_one(&mut *tx.lock().await?)
 		.await
 		.db()?;
@@ -217,8 +217,8 @@ impl RefStore for PgStore {
 
 	async fn ref_use_settle(&self, invoice_id: i64) -> ClResult<()> {
 		sqlx::query(
-			"UPDATE ref_uses SET held = 0
-			 WHERE invoice_uid = (SELECT uid FROM invoices WHERE id = $1) AND held = 1",
+			"UPDATE ref_uses SET held = FALSE
+			 WHERE invoice_uid = (SELECT uid FROM invoices WHERE id = $1) AND held",
 		)
 		.bind(invoice_id)
 		.execute(&mut *self.conn().await?)

@@ -42,7 +42,7 @@ fn submission_row(row: &PgRow) -> ClResult<NavSubmission> {
 			.transpose()?,
 		error_code: row.try_get("error_code").db()?,
 		error_msg: row.try_get("error_msg").db()?,
-		electronic: row.try_get::<Option<i64>, _>("electronic").db()?.map(|e| e != 0),
+		electronic: row.try_get("electronic").db()?,
 		adopt_checked_at: row.try_get::<Option<i64>, _>("adopt_checked_at").db()?.map(Timestamp),
 		adopt_result: row
 			.try_get::<Option<String>, _>("adopt_result")
@@ -139,7 +139,7 @@ async fn insert_active(
 	op: NavOp,
 	batch_id: i64,
 	idx: Option<i64>,
-	electronic: Option<i64>,
+	electronic: Option<bool>,
 	at: Timestamp,
 ) -> ClResult<bool> {
 	let done = sqlx::query(
@@ -192,7 +192,7 @@ struct Moved {
 	batch_id: i64,
 	state: RowState,
 	has_verdict: bool,
-	electronic: Option<i64>,
+	electronic: Option<bool>,
 	seller_id: i64,
 	batch_state: BatchState,
 }
@@ -291,7 +291,7 @@ macro_rules! close_over_storno_pairs {
 	() => {
 		"
 	SELECT id FROM invoices
-	 WHERE number IS NOT NULL AND seller_id = $1 AND test_mode = 0
+	 WHERE number IS NOT NULL AND seller_id = $1 AND NOT test_mode
 	   AND (id IN (SELECT id FROM sel)
 	     OR original_invoice_id IN (SELECT id FROM sel)
 	     OR id IN (SELECT original_invoice_id FROM invoices
@@ -307,7 +307,7 @@ macro_rules! close_over_storno_pairs {
 /// Binds, in order: `seller_id`, `limit`. `pub` for adapter tests only; not store API.
 #[doc(hidden)]
 pub const UNFILED: &str = "SELECT i.id FROM invoices i
-	 WHERE i.seller_id = $1 AND i.number IS NOT NULL AND i.test_mode = 0
+	 WHERE i.seller_id = $1 AND i.number IS NOT NULL AND NOT i.test_mode
 	   AND NOT EXISTS (SELECT 1 FROM nav_submissions s WHERE s.invoice_id = i.id)
 	 ORDER BY i.id ASC LIMIT $2";
 
@@ -317,7 +317,7 @@ pub const UNFILED: &str = "SELECT i.id FROM invoices i
 ///
 /// Binds: `limit`.
 const ORPHANED: &str = "SELECT i.id FROM invoices i
-	 WHERE i.number IS NOT NULL AND i.test_mode = 0
+	 WHERE i.number IS NOT NULL AND NOT i.test_mode
 	   AND NOT EXISTS (SELECT 1 FROM nav_submissions s WHERE s.invoice_id = i.id)
 	   AND NOT EXISTS (SELECT 1 FROM jobs j
 	                    WHERE j.dedup_key = 'nav:invoice:' || i.id
@@ -328,16 +328,16 @@ const ORPHANED: &str = "SELECT i.id FROM invoices i
 /// `nav_submissions` row at all" shape as [`UNFILED`], narrowed to `kind = 'NORMAL'` — a storno
 /// waits for the invoice it cancels to be filed, so it can never ride in an arbitrary batch — and
 /// excluding the invoice being assembled for, which the job adds to the claim itself. The third
-/// bind is `require_document` as 0/1.
+/// bind is `require_document`.
 ///
 /// Binds, in order: `seller_id`, `exclude_invoice_id`, `require_document`, `limit`.
 #[doc(hidden)]
 pub const BATCH_CANDIDATES: &str = "SELECT i.id FROM invoices i
 	 WHERE i.seller_id = $1 AND i.number IS NOT NULL AND i.kind = 'NORMAL'
-	   AND i.test_mode = 0
+	   AND NOT i.test_mode
 	   AND i.id <> $2
 	   AND NOT EXISTS (SELECT 1 FROM nav_submissions s WHERE s.invoice_id = i.id)
-	   AND ($3 = 0 OR EXISTS (SELECT 1 FROM invoice_documents d WHERE d.invoice_id = i.id))
+	   AND (NOT $3 OR EXISTS (SELECT 1 FROM invoice_documents d WHERE d.invoice_id = i.id))
 	 ORDER BY i.id ASC LIMIT $4";
 
 /// `from`/`to` are the half-open instant range `numbering::utc_span` makes of Budapest days.
@@ -347,7 +347,7 @@ pub const BATCH_CANDIDATES: &str = "SELECT i.id FROM invoices i
 pub const BY_DATE: &str = concat!(
 	"WITH sel AS (
 	   SELECT id FROM invoices
-	    WHERE seller_id = $1 AND number IS NOT NULL AND test_mode = 0
+	    WHERE seller_id = $1 AND number IS NOT NULL AND NOT test_mode
 	      AND issued_at >= $2 AND issued_at < $3
 	 )",
 	close_over_storno_pairs!()
@@ -362,7 +362,7 @@ pub const BY_DATE: &str = concat!(
 pub const BY_NUMBER: &str = concat!(
 	"WITH sel AS (
 	   SELECT id FROM invoices
-	    WHERE seller_id = $1 AND number IS NOT NULL AND test_mode = 0
+	    WHERE seller_id = $1 AND number IS NOT NULL AND NOT test_mode
 	      AND (length(number), number COLLATE \"C\") >= (length($2), $2 COLLATE \"C\")
 	      AND (length(number), number COLLATE \"C\") <= (length($3), $3 COLLATE \"C\")
 	 )",
@@ -383,7 +383,7 @@ impl NavStore for PgStore {
 		let tx = self.write_tx().await?;
 		let now = Timestamp::now();
 		let batch = insert_batch(&tx, seller_id, op, None, now).await?;
-		let electronic = Some(i64::from(electronic));
+		let electronic = Some(electronic);
 		let mut got = Vec::with_capacity(invoice_ids.len());
 		for &invoice_id in invoice_ids {
 			if insert_active(&tx, invoice_id, op, batch.id, None, electronic, now).await? {
@@ -579,7 +579,7 @@ impl NavStore for PgStore {
 		let Some(spent) = spent else {
 			return refuse(tx, None).await;
 		};
-		let rows: Vec<(i64, Option<i64>)> = sqlx::query(
+		let rows: Vec<(i64, Option<bool>)> = sqlx::query(
 			"UPDATE nav_submissions
 			    SET state = 'FAILED', verdict = 'FAILED', error_code = $1, error_msg = $2,
 			        done_at = $3, resolved_at = $4
@@ -1064,7 +1064,7 @@ impl NavStore for PgStore {
 		sqlx::query_scalar(BATCH_CANDIDATES)
 			.bind(seller_id)
 			.bind(exclude_invoice_id)
-			.bind(i64::from(require_document))
+			.bind(require_document)
 			.bind(limit)
 			.fetch_all(&mut *self.reader().await?)
 			.await
@@ -1113,7 +1113,7 @@ impl NavStore for PgStore {
 		// `begin_post` stamps the one on leaving the other, and `posted_at` never clears.
 		sqlx::query_scalar(
 			"SELECT (SELECT COUNT(*) FROM invoices i
-			          WHERE i.seller_id = $1 AND i.number IS NOT NULL AND i.test_mode = 0
+			          WHERE i.seller_id = $1 AND i.number IS NOT NULL AND NOT i.test_mode
 			            AND NOT EXISTS (SELECT 1 FROM nav_submissions s
 			                             WHERE s.invoice_id = i.id))
 			      + (SELECT COUNT(*) FROM nav_submissions s

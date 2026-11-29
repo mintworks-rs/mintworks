@@ -29,8 +29,9 @@ tables live in the app database, `./data/booking-script/app.db` (`APP_DB_PATH` o
 older `script.db` there is renamed to `app.db` on boot.
 
 `.env` is gitignored. The copy here documents every key. The app's own keys are `APP_`-prefixed
-(`APP_SELLER_NAME`, `APP_NAV_LOGIN`, `APP_BASE_URL`, …): a script's `env::get` sees no other name,
-so `app-rust/`'s unprefixed `SELLER_*` do not carry over.
+(`APP_SELLER_NAME`, `APP_BASE_URL`, …): a script's `env::get` sees no other name,
+so `app-rust/`'s unprefixed `SELLER_*` do not carry over. The seller's NAV login is the
+framework's `NAV_LOGIN` setting, beside `NAV_TECH_PASSWORD`/`NAV_SIGN_KEY`/`NAV_EXCHANGE_KEY`.
 
 `legal/` is a symlink to `../app-rust/legal`. `mintworks` publishes
 `<app-dir>/legal/{terms,privacy}.md` at boot, versioned by each file's own sha256, and without

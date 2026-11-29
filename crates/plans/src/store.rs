@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use mintworks_core::error::ClResult;
-use mintworks_core::ids::{InvoiceId, OfferId, OrgId, PaymentId, SubscriptionId};
+use mintworks_core::ids::{InvoiceId, OfferId, PaymentId, SubscriptionId};
 use mintworks_core::money::{CurrencyCode, Money};
 use mintworks_core::prelude::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -219,13 +219,15 @@ pub struct NextPeriodEnd {
 	pub year: Timestamp,
 }
 
-/// A [`Subscription`] in the operator's cross-org list, which needs the org it belongs to.
+/// A [`Subscription`] in the operator's cross-org list, which needs the org it belongs to,
+/// who that is, and the offer by code.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminSubscription {
 	#[serde(flatten)]
 	pub sub: Subscription,
-	pub org_uid: OrgId,
+	pub buyer_org: mintworks_invoice::store::Buyer,
+	pub offer_code: String,
 }
 
 #[derive(Clone, Debug)]

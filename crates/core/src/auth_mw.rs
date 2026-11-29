@@ -618,7 +618,8 @@ async fn verify_token(
 	let validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
 	let claims = jsonwebtoken::decode::<Claims>(
 		token,
-		&jsonwebtoken::DecodingKey::from_secret(&key),
+		&jsonwebtoken::DecodingKey::from_secret(&key)
+			.map_err(|_| token_error("no signing key configured"))?,
 		&validation,
 	)
 	.map_err(|_| token_error("invalid or expired token"))?

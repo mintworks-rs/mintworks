@@ -846,6 +846,17 @@ impl Nav {
 		Ok(found)
 	}
 
+	/// [`Self::filing`] of any org's invoice, unblanked: operator only.
+	pub async fn operator_filing(
+		&self,
+		ctx: &Ctx,
+		invoice_uid: &str,
+	) -> ClResult<Option<NavFiling>> {
+		auth_mw::require_operator(&self.app, ctx).await?;
+		let invoice = self.any_invoice(invoice_uid).await?;
+		self.nav()?.filing_by_invoice(invoice.id).await
+	}
+
 	/// The archived NAV exchanges for this invoice, newest first, one per filing with an archive: a
 	/// retry opens a new row, and the XML NAV rejected on the old one is what a dispute reads.
 	///
@@ -1090,12 +1101,10 @@ impl Nav {
 			nav.oldest_open_fault(seller.id),
 			nav.seller_hold(seller.id),
 		)?;
+		let login = crate::auth::login_of(&self.app, seller).await?;
 		Ok(NavCredentialsStatus {
-			connected: seller.nav_login.is_some()
-				&& tech_password.set
-				&& sign_key.set
-				&& exchange_key.set,
-			login: seller.nav_login.clone(),
+			connected: login.is_some() && tech_password.set && sign_key.set && exchange_key.set,
+			login,
 			unreported,
 			credentials_refused: fault.as_deref() == Some("E-NAV-CREDENTIALS"),
 			held: hold.map(|h| NavHeld { code: h.code, since: h.held_at }),

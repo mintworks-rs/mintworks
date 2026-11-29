@@ -32,10 +32,10 @@ use crate::numbering::{
 };
 use crate::pricing;
 use crate::store::{
-	BillingParty, Invoice, InvoiceDocument, InvoiceFilter, InvoiceKind, InvoiceLine, InvoiceMail,
-	InvoicePatch, InvoiceStatus, InvoiceStore, InvoiceSummary, InvoiceVatGroup, ListedParty,
-	MailCaps, MailKind, MailProblem, MailQueued, MailStatus, NavState, NewInvoice, NewMail,
-	OrgCurrency, PartyFilter, PartyPatch, PaymentMethod, ResendCaps, RevenueMonth, Seller,
+	BillingParty, Buyer, Invoice, InvoiceDocument, InvoiceFilter, InvoiceKind, InvoiceLine,
+	InvoiceMail, InvoicePatch, InvoiceStatus, InvoiceStore, InvoiceSummary, InvoiceVatGroup,
+	ListedParty, MailCaps, MailKind, MailProblem, MailQueued, MailStatus, NavState, NewInvoice,
+	NewMail, OrgCurrency, PartyFilter, PartyPatch, PaymentMethod, ResendCaps, RevenueMonth, Seller,
 	SellerSeries, SellerVersion, SellerVersionPatch, SeriesPatch, Service, ServiceDef,
 	ServicePatch,
 };
@@ -50,6 +50,17 @@ use crate::vat::VatCode;
 /// through here rather than being generic over the store.
 pub fn store(app: &App) -> ClResult<Arc<dyn InvoiceStore>> {
 	app.extensions.get::<Arc<dyn InvoiceStore>>().cloned().ok_or_else(no_store)
+}
+
+/// The [`Buyer`] of each org in `org_ids`, keyed by org id; duplicates are fine.
+pub async fn buyers_by_org(
+	app: &App,
+	org_ids: impl IntoIterator<Item = i64>,
+) -> ClResult<HashMap<i64, Buyer>> {
+	let mut ids: Vec<i64> = org_ids.into_iter().collect();
+	ids.sort_unstable();
+	ids.dedup();
+	Ok(store(app)?.buyers(&ids).await?.into_iter().collect())
 }
 
 fn no_store() -> Error {
@@ -451,6 +462,15 @@ pub struct FullInvoice {
 	pub can_storno: Option<storno::StornoCheck>,
 }
 
+/// An invoice in the operator's cross-org view, with the org it was billed to.
+#[derive(Clone, Debug)]
+pub struct OperatorInvoice {
+	pub full: FullInvoice,
+	pub buyer_org: Option<Buyer>,
+	/// On [`Invoices::operator_detail`] only.
+	pub nav_filing: Option<FilingSummary>,
+}
+
 pub(crate) fn conflict(code: &'static str, msg: &'static str) -> Error {
 	Error::coded(StatusCode::CONFLICT, code, msg)
 }
@@ -662,15 +682,17 @@ impl Invoices {
 		ctx: &Ctx,
 		inv: &Invoice,
 	) -> Option<ClResult<Option<FilingSummary>>> {
-		let probe = self.probe.as_ref()?;
-		if inv.test_mode
-			|| !matches!(
+		Some(self.probe_for(inv)?.filing(ctx, inv.uid.as_str()).await)
+	}
+
+	/// The probe, when `inv` has a filing to ask about: issued, live or stornoed, not test mode.
+	fn probe_for(&self, inv: &Invoice) -> Option<&Arc<dyn FilingProbe>> {
+		let filed = !inv.test_mode
+			&& matches!(
 				inv.status,
 				InvoiceStatus::Issued | InvoiceStatus::Paid | InvoiceStatus::Stornoed
-			) {
-			return None;
-		}
-		Some(probe.filing(ctx, inv.uid.as_str()).await)
+			);
+		self.probe.as_ref().filter(|_| filed)
 	}
 
 	/// The filing (`None` on a probe error, so a read never breaks) and the storno gate's
@@ -1634,15 +1656,19 @@ impl Invoices {
 	}
 
 	/// After a committed issue or storno: queue its mail, or opt it out; `send: None` follows
-	/// the seller org's `invoice.mail.auto`. The issue stands either way, so a failure here is
-	/// logged, not raised.
+	/// the seller org's `invoice.mail.auto`, and an explicit `Some(true)` clears the opt-out. The
+	/// issue stands either way, so a failure here is logged, not raised.
 	async fn after_issue(&self, ctx: &Ctx, inv: &Invoice, send: Option<bool>) {
 		let done = async {
+			let explicit = send.is_some();
 			let send = match send {
 				Some(s) => s,
 				None => self.mail_auto_on(inv).await?,
 			};
 			if send {
+				if explicit {
+					self.store()?.set_mail_optout(inv.id, false).await?;
+				}
 				self.mail_auto(ctx, inv.uid.as_str()).await.map(drop)
 			} else {
 				self.store()?.set_mail_optout(inv.id, true).await
@@ -1983,6 +2009,18 @@ impl Invoices {
 		cursor: Option<&str>,
 		limit: i64,
 	) -> ClResult<Vec<FullInvoice>> {
+		self.list_in(ctx, Some(ctx.org()?), filter, cursor, limit).await
+	}
+
+	/// [`Self::list_full`] in `scope`, `None` being every org (the operator's view only).
+	async fn list_in(
+		&self,
+		ctx: &Ctx,
+		scope: Option<i64>,
+		filter: &InvoiceFilter,
+		cursor: Option<&str>,
+		limit: i64,
+	) -> ClResult<Vec<FullInvoice>> {
 		// Offset paging belongs to a sorted view; the uid cursor only means something under the
 		// default `id DESC`, so the two never mix.
 		if cursor.is_some() && (filter.sort.is_some() || filter.offset.is_some()) {
@@ -1992,21 +2030,21 @@ impl Invoices {
 			return Err(Error::validation("offset must not be negative"));
 		}
 		let filter = &self.mail_window(ctx, filter).await?;
-		if let Some(party) = &filter.party {
-			self.store()?.party_by_uid(ctx.org()?, party).await?.ok_or(Error::NotFound)?;
+		if let (Some(party), Some(org)) = (&filter.party, scope) {
+			self.store()?.party_by_uid(org, party).await?.ok_or(Error::NotFound)?;
 		}
 		let before_id = match cursor {
 			Some(c) => {
 				let bad = || Error::validation("cursor is not a page cursor");
 				let uid = InvoiceId::parse(c).map_err(|_| bad())?;
-				let row = self.store()?.invoice_by_uid(Some(ctx.org()?), &uid).await?;
+				let row = self.store()?.invoice_by_uid(scope, &uid).await?;
 				Some(row.ok_or_else(bad)?.id)
 			}
 			None => None,
 		};
 		Ok(self
 			.store()?
-			.list_invoices_page(ctx.org()?, filter, before_id, limit.clamp(1, MAX_PAGE_LIMIT))
+			.list_invoices_page(scope, filter, before_id, limit.clamp(1, MAX_PAGE_LIMIT))
 			.await?
 			.into_iter()
 			.map(|r| FullInvoice {
@@ -2036,12 +2074,99 @@ impl Invoices {
 		cursor: Option<&str>,
 		limit: i64,
 	) -> ClResult<(Vec<FullInvoice>, u64, Option<String>)> {
+		self.page_in(ctx, Some(ctx.org()?), filter, cursor, limit).await
+	}
+
+	/// The operator's seller-side list: [`Self::list_page`] over every org. A plans checkout
+	/// writes the invoice in the *buyer's* org, so the seller's own org lists none of them.
+	pub async fn operator_list_page(
+		&self,
+		ctx: &Ctx,
+		filter: &InvoiceFilter,
+		cursor: Option<&str>,
+		limit: i64,
+	) -> ClResult<(Vec<OperatorInvoice>, u64, Option<String>)> {
+		mintworks_core::auth_mw::require_operator(&self.app, ctx).await?;
+		// Both are per org: a party uid and the mail window resolve in one.
+		if filter.party.is_some() || filter.mail_problem {
+			return Err(Error::validation("party and mailProblem need an org scope"));
+		}
+		let (rows, total, next) = self.page_in(ctx, None, filter, cursor, limit).await?;
+		let buyers = buyers_by_org(&self.app, rows.iter().map(|f| f.invoice.org_id)).await?;
+		let items = rows
+			.into_iter()
+			.map(|full| OperatorInvoice {
+				buyer_org: buyers.get(&full.invoice.org_id).cloned(),
+				full,
+				nav_filing: None,
+			})
+			.collect();
+		Ok((items, total, next))
+	}
+
+	/// Any org's invoice with its buyer and NAV filing, without lines: operator only.
+	pub async fn operator_detail(&self, ctx: &Ctx, uid: &str) -> ClResult<OperatorInvoice> {
+		let invoice = self.operator_invoice(ctx, uid).await?;
+		let owner = ctx.clone().with_org(invoice.org_id);
+		self.audit(&owner, "invoice", Some(invoice.uid.as_str()), "OPERATOR_VIEW").await;
+		// An error reads as no filing, as on every other reader.
+		let nav_filing = match self.probe_for(&invoice) {
+			Some(p) => p.operator_filing(ctx, invoice.uid.as_str()).await.ok().flatten(),
+			None => None,
+		};
+		let mut buyers = buyers_by_org(&self.app, [invoice.org_id]).await?;
+		let buyer_org = buyers.remove(&invoice.org_id);
+		let full = FullInvoice {
+			invoice,
+			party_uid: None,
+			original_invoice_uid: None,
+			storno_invoice_uid: None,
+			lines: None,
+			groups: None,
+			document: None,
+			nav_state: None,
+			mail_problem: None,
+			service_codes: HashMap::new(),
+			can_storno: None,
+		};
+		Ok(OperatorInvoice { full, buyer_org, nav_filing })
+	}
+
+	/// Any org's invoice, for the operator.
+	pub async fn operator_invoice(&self, ctx: &Ctx, uid: &str) -> ClResult<Invoice> {
+		mintworks_core::auth_mw::require_operator(&self.app, ctx).await?;
+		let uid = InvoiceId::parse(uid)?;
+		self.store()?.invoice_by_uid(None, &uid).await?.ok_or(Error::NotFound)
+	}
+
+	/// [`Self::download`] of any org's invoice, for the operator.
+	pub async fn operator_download(
+		&self,
+		ctx: &Ctx,
+		uid: &str,
+	) -> ClResult<(Invoice, InvoiceDocument, Vec<u8>)> {
+		let (invoice, doc, path) = self.document_of(self.operator_invoice(ctx, uid).await?).await?;
+		let bytes = read_document(&path).await?;
+		// Logged in the owning org, so it shows in that org's audit trail.
+		let owner = ctx.clone().with_org(invoice.org_id);
+		self.audit_download(&owner, &invoice, &doc, "operator").await;
+		Ok((invoice, doc, bytes))
+	}
+
+	async fn page_in(
+		&self,
+		ctx: &Ctx,
+		scope: Option<i64>,
+		filter: &InvoiceFilter,
+		cursor: Option<&str>,
+		limit: i64,
+	) -> ClResult<(Vec<FullInvoice>, u64, Option<String>)> {
 		let filter = &self.mail_window(ctx, filter).await?;
-		let mut items = self.list_full(ctx, filter, cursor, limit).await?;
-		if filter.mail_problem && !items.is_empty() {
+		let mut items = self.list_in(ctx, scope, filter, cursor, limit).await?;
+		if let Some(org) = scope.filter(|_| filter.mail_problem && !items.is_empty()) {
 			let ids: Vec<i64> = items.iter().map(|f| f.invoice.id).collect();
 			let since = filter.mail_since.unwrap_or(Timestamp(0));
-			let rows = self.store()?.mail_problems(ctx.org()?, &ids, since).await?;
+			let rows = self.store()?.mail_problems(org, &ids, since).await?;
 			// Newest first, so the first row seen per invoice wins.
 			for (id, p) in rows {
 				if let Some(f) =
@@ -2051,7 +2176,7 @@ impl Invoices {
 				}
 			}
 		}
-		let total = self.store()?.count_invoices(ctx.org()?, filter).await?;
+		let total = self.store()?.count_invoices(scope, filter).await?;
 		let full_page = filter.sort.is_none()
 			&& filter.offset.is_none()
 			&& i64::try_from(items.len()).unwrap_or(i64::MAX) == limit.clamp(1, MAX_PAGE_LIMIT);
@@ -2834,7 +2959,9 @@ impl Invoices {
 	}
 
 	/// [`Self::issue`], with `send` overriding `invoice.mail.auto`; `Some(false)` also opts the
-	/// invoice (and its storno) out.
+	/// invoice (and its storno) out, `Some(true)` opts it back in. On an already-issued invoice
+	/// only `Some(true)` acts: it queues the automatic mail if the invoice has no mail row yet. A
+	/// `FAILED`/`NO_EMAIL` row stays as it is; [`Self::mail_resend`] retries those.
 	pub async fn issue_with(&self, ctx: &Ctx, uid: &str, send: Option<bool>) -> ClResult<Invoice> {
 		let invoice = self.invoice(ctx, uid).await?;
 		self.require_seller_role(ctx, &self.seller_of_invoice(&invoice).await?, Role::Admin)
@@ -2849,9 +2976,11 @@ impl Invoices {
 		let was_open = matches!(invoice.status, InvoiceStatus::Draft | InvoiceStatus::Pending);
 		let store = self.store()?;
 		let issued = issue::run(&self.app, store.as_ref(), invoice).await?;
-		self.try_audit(ctx, "invoice", Some(issued.uid.as_str()), "ISSUE").await?;
 		if was_open {
+			self.try_audit(ctx, "invoice", Some(issued.uid.as_str()), "ISSUE").await?;
 			event::emit(&self.app, Event::InvoiceIssued { invoice: issued.uid.clone() });
+		}
+		if was_open || send == Some(true) {
 			self.after_issue(ctx, &issued, send).await;
 		}
 		Ok(issued)

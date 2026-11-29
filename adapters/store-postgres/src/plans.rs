@@ -35,7 +35,7 @@ fn offer_row(row: &PgRow) -> ClResult<Offer> {
 		interval_count: row.try_get("interval_count").db()?,
 		validity_days: row.try_get("validity_days").db()?,
 		trial_days: row.try_get("trial_days").db()?,
-		active: row.try_get::<i64, _>("active").db()? != 0,
+		active: row.try_get("active").db()?,
 		prices: Vec::new(),
 		entitlements: Vec::new(),
 		created_at: Timestamp(row.try_get("created_at").db()?),
@@ -59,7 +59,7 @@ fn entitlement_row(row: &PgRow) -> ClResult<(i64, OfferEntitlement)> {
 		OfferEntitlement {
 			key: row.try_get("key").db()?,
 			amount: row.try_get("amount").db()?,
-			per_seat: row.try_get::<i64, _>("per_seat").db()? != 0,
+			per_seat: row.try_get("per_seat").db()?,
 		},
 	))
 }
@@ -77,7 +77,7 @@ fn sub_row(row: &PgRow) -> ClResult<Subscription> {
 		price: read_money(row.try_get("price").db()?)?,
 		period_start: Timestamp(row.try_get("period_start").db()?),
 		period_end: Timestamp(row.try_get("period_end").db()?),
-		cancel_at_period_end: row.try_get::<i64, _>("cancel_at_period_end").db()? != 0,
+		cancel_at_period_end: row.try_get("cancel_at_period_end").db()?,
 		next_offer_id: row.try_get("next_offer_id").db()?,
 		next_qty: row.try_get("next_qty").db()?,
 		pay_method: row.try_get::<String, _>("pay_method").db()?.parse()?,
@@ -159,12 +159,12 @@ impl PlanStore for PgStore {
 		let id: Option<i64> = sqlx::query_scalar(
 			"INSERT INTO offers (uid, seller_org_id, code, name, kind, service_id, family, rank,
 			 \"interval\", interval_count, validity_days, trial_days, active, created_at, updated_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, $13, $13)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, TRUE, $13, $13)
 			 ON CONFLICT (seller_org_id, code) DO UPDATE SET
 				name = excluded.name, kind = excluded.kind, service_id = excluded.service_id,
 				family = excluded.family, rank = excluded.rank, \"interval\" = excluded.\"interval\",
 				interval_count = excluded.interval_count, validity_days = excluded.validity_days,
-				trial_days = excluded.trial_days, active = 1, updated_at = excluded.updated_at
+				trial_days = excluded.trial_days, active = TRUE, updated_at = excluded.updated_at
 			 WHERE offers.name IS DISTINCT FROM excluded.name
 				OR offers.kind IS DISTINCT FROM excluded.kind
 				OR offers.service_id IS DISTINCT FROM excluded.service_id
@@ -173,7 +173,7 @@ impl PlanStore for PgStore {
 				OR offers.\"interval\" IS DISTINCT FROM excluded.\"interval\"
 				OR offers.interval_count IS DISTINCT FROM excluded.interval_count
 				OR offers.validity_days IS DISTINCT FROM excluded.validity_days
-				OR offers.trial_days IS DISTINCT FROM excluded.trial_days OR offers.active = 0
+				OR offers.trial_days IS DISTINCT FROM excluded.trial_days OR NOT offers.active
 			 RETURNING id",
 		)
 		.bind(new.uid.as_str())
@@ -229,7 +229,7 @@ impl PlanStore for PgStore {
 			.bind(id)
 			.bind(&e.key)
 			.bind(e.amount)
-			.bind(i64::from(e.per_seat))
+			.bind(e.per_seat)
 			.execute(&mut *tx.lock().await?)
 			.await
 			.db()?;
@@ -242,8 +242,8 @@ impl PlanStore for PgStore {
 
 	async fn offers_deactivate_except(&self, seller_org_id: i64, keep: &[String]) -> ClResult<u64> {
 		let hit = sqlx::query(
-			"UPDATE offers SET active = 0, updated_at = $1
-			 WHERE seller_org_id = $2 AND active = 1 AND code <> ALL($3)",
+			"UPDATE offers SET active = FALSE, updated_at = $1
+			 WHERE seller_org_id = $2 AND active AND code <> ALL($3)",
 		)
 		.bind(Timestamp::now().0)
 		.bind(seller_org_id)
@@ -278,7 +278,7 @@ impl PlanStore for PgStore {
 	async fn offers_active(&self, seller_org_id: i64) -> ClResult<Vec<Offer>> {
 		let mut conn = self.reader().await?;
 		let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-			"SELECT * FROM offers WHERE seller_org_id = $1 AND active = 1 {OFFER_ORDER}"
+			"SELECT * FROM offers WHERE seller_org_id = $1 AND active {OFFER_ORDER}"
 		)))
 		.bind(seller_org_id)
 		.fetch_all(&mut *conn)
@@ -309,7 +309,7 @@ impl PlanStore for PgStore {
 			.bind(s.price.0)
 			.bind(s.period_start.0)
 			.bind(s.period_end.0)
-			.bind(i64::from(s.cancel_at_period_end))
+			.bind(s.cancel_at_period_end)
 			.bind(s.next_offer_id)
 			.bind(s.next_qty)
 			.bind(s.pay_method.as_str())
@@ -428,7 +428,7 @@ impl PlanStore for PgStore {
 			.bind(s.price.0)
 			.bind(s.period_start.0)
 			.bind(s.period_end.0)
-			.bind(i64::from(s.cancel_at_period_end))
+			.bind(s.cancel_at_period_end)
 			.bind(s.next_offer_id)
 			.bind(s.next_qty)
 			.bind(s.pay_method.as_str())

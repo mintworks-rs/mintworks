@@ -29,11 +29,11 @@ use mintworks_invoice::draft::Priced;
 use mintworks_invoice::mnb;
 use mintworks_invoice::store::parse_emails;
 use mintworks_invoice::store::{
-	BillingParty, Invoice, InvoiceCounts, InvoiceDocument, InvoiceFilter, InvoiceLine, InvoiceMail,
-	InvoicePatch, InvoiceSortKey, InvoiceStatus, InvoiceStore, InvoiceSummary, InvoiceVatGroup,
-	IssueInvoice, ListedInvoice, MailCaps, MailQueued, MailReason, MailStatus, MonthBucket,
-	NavState, NewInvoice, NewInvoiceLine, NewMail, OrgCurrency, OverdueBucket, PartyFilter,
-	PartyPatch, PartySortKey, RevenueMonth, Seller, SellerSeries, SellerVersion,
+	BillingParty, Buyer, Invoice, InvoiceCounts, InvoiceDocument, InvoiceFilter, InvoiceLine,
+	InvoiceMail, InvoicePatch, InvoiceSortKey, InvoiceStatus, InvoiceStore, InvoiceSummary,
+	InvoiceVatGroup, IssueInvoice, ListedInvoice, MailCaps, MailQueued, MailReason, MailStatus,
+	MonthBucket, NavState, NewInvoice, NewInvoiceLine, NewMail, OrgCurrency, OverdueBucket,
+	PartyFilter, PartyPatch, PartySortKey, RevenueMonth, Seller, SellerSeries, SellerVersion,
 	SellerVersionPatch, SellerVersionStatus, SeriesPatch, Service, ServiceDef, ServicePatch,
 	ServicePrice, StatusBucket, default_series_locked, render_kind_number, series_kind,
 	series_used_error, unknown_series,
@@ -343,9 +343,15 @@ const MAIL_PROBLEM: &str = "EXISTS (SELECT 1 FROM invoice_emails e WHERE e.invoi
 
 /// The `WHERE` of `list_invoices_page` and `count_invoices` over `invoices i` and its party
 /// `p`. Every bind is a value; the clause text holds only fixed SQL and `?`s.
-fn list_where(org_id: i64, f: &InvoiceFilter, before_id: Option<i64>) -> (String, Vec<Arg>) {
-	let mut sql = String::from("i.org_id = ?");
-	let mut args = vec![Arg::Int(org_id)];
+fn list_where(
+	org_id: Option<i64>,
+	f: &InvoiceFilter,
+	before_id: Option<i64>,
+) -> (String, Vec<Arg>) {
+	let (mut sql, mut args) = match org_id {
+		Some(org) => (String::from("i.org_id = ?"), vec![Arg::Int(org)]),
+		None => (String::from("1"), Vec::new()),
+	};
 	if let Some(id) = before_id {
 		sql.push_str(" AND i.id < ?");
 		args.push(Arg::Int(id));
@@ -2577,7 +2583,7 @@ impl InvoiceStore for SqliteStore {
 
 	async fn list_invoices_page(
 		&self,
-		org_id: i64,
+		org_id: Option<i64>,
 		filter: &InvoiceFilter,
 		before_id: Option<i64>,
 		limit: i64,
@@ -2613,7 +2619,7 @@ impl InvoiceStore for SqliteStore {
 			.all(listed_invoice_row)
 	}
 
-	async fn count_invoices(&self, org_id: i64, filter: &InvoiceFilter) -> ClResult<i64> {
+	async fn count_invoices(&self, org_id: Option<i64>, filter: &InvoiceFilter) -> ClResult<i64> {
 		let (cond, args) = list_where(org_id, filter, None);
 		let sql = format!(
 			"SELECT COUNT(*) FROM invoices i
@@ -2625,6 +2631,30 @@ impl InvoiceStore for SqliteStore {
 			.await
 			.db()?;
 		row.try_get(0).db()
+	}
+
+	async fn buyers(&self, org_ids: &[i64]) -> ClResult<Vec<(i64, Buyer)>> {
+		if org_ids.is_empty() {
+			return Ok(Vec::new());
+		}
+		let sql = format!(
+			"SELECT o.id, o.uid, o.name, a.email FROM orgs o
+			   LEFT JOIN accounts a ON a.id = o.owner_account_id
+			  WHERE o.id IN ({})",
+			placeholders(org_ids.len())
+		);
+		let mut q =
+			sqlx::query_as::<_, (i64, String, String, Option<String>)>(sqlx::AssertSqlSafe(sql));
+		for id in org_ids {
+			q = q.bind(id);
+		}
+		let rows = q.fetch_all(&mut *self.reader().await?).await.db()?;
+		Ok(rows
+			.into_iter()
+			.map(|(id, uid, org_name, owner_email)| {
+				(id, Buyer { org_uid: OrgId::from_trusted(uid), org_name, owner_email })
+			})
+			.collect())
 	}
 
 	async fn invoice_summary(

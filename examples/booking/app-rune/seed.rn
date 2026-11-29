@@ -18,7 +18,6 @@ pub async fn seed(ctx) {
 		// Blank on purpose: it falls back to `settings['nav.base_url']`, so a deployment's NAV
 		// endpoint stays configuration instead of being baked into the row.
 		navBaseUrl: "",
-		navLogin: env_opt("APP_NAV_LOGIN"),
 	}).await?;
 
 	// The statutory half, re-read on every boot. `sync_seller` publishes a version only when the

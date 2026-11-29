@@ -538,9 +538,9 @@ async fn nav_seed(app: &App) -> ClResult<()> {
 		return Ok(());
 	}
 	if mintworks_nav::auth::deployment_seller(app).await?.is_some() {
-		let mut ready = true;
+		let mut ready = !app.settings.text("nav.login").await?.is_empty();
 		for key in ["nav.tech_password", "nav.sign_key", "nav.exchange_key"] {
-			// Not short-circuited: all three are reported even when one is missing, so filling
+			// Not short-circuited: all four are reported even when one is missing, so filling
 			// the gap in is one restart rather than three.
 			ready &= app.secrets.status(key).await?.set;
 		}
@@ -548,7 +548,8 @@ async fn nav_seed(app: &App) -> ClResult<()> {
 		// secrets, never these.
 		if !ready {
 			tracing::warn!(
-				"global NAV secrets are incomplete — the root seller's invoices will not be filed"
+				"global NAV credentials are incomplete (NAV_LOGIN, NAV_TECH_PASSWORD, NAV_SIGN_KEY, \
+				 NAV_EXCHANGE_KEY) — the root seller's invoices will not be filed"
 			);
 		}
 	}

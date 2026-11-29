@@ -519,7 +519,7 @@ where
 		.unwrap();
 
 	let page = store
-		.list_payments(ORG, &PaymentFilter { limit: 10, ..Default::default() })
+		.list_payments(Some(ORG), &PaymentFilter { limit: 10, ..Default::default() })
 		.await
 		.unwrap();
 	assert_eq!(page.iter().map(|p| p.id).collect::<Vec<_>>(), vec![second.id, first.id]);
@@ -527,7 +527,7 @@ where
 	// org a cross-org row-volume oracle.
 	let next = store
 		.list_payments(
-			ORG,
+			Some(ORG),
 			&PaymentFilter { before: Some(&second.uid), limit: 10, ..Default::default() },
 		)
 		.await
@@ -535,11 +535,36 @@ where
 	assert_eq!(next.iter().map(|p| p.id).collect::<Vec<_>>(), vec![first.id]);
 	assert!(
 		store
-			.list_payments(ORG + 1, &PaymentFilter { limit: 10, ..Default::default() })
+			.list_payments(Some(ORG + 1), &PaymentFilter { limit: 10, ..Default::default() })
 			.await
 			.unwrap()
 			.is_empty()
 	);
+	h.exec(
+		"INSERT INTO orgs (id, uid, parent_id, kind, name, owner_account_id, created_at)
+		 VALUES (?, 'org_u', ?, 'SHARED', 'Gyerek', 1, 0)",
+		&[json!(ORG + 1), json!(ORG)],
+	)
+	.await;
+	let theirs = store
+		.create_payment(&NewPayment {
+			org_id: ORG + 1,
+			provider_ref: Some("prv-3".into()),
+			..new_payment(None, None)
+		})
+		.await
+		.unwrap();
+	// `None` is the operator's every-org list: no org predicate, so the other org's row is in it.
+	let all = store
+		.list_payments(None, &PaymentFilter { limit: 10, ..Default::default() })
+		.await
+		.unwrap();
+	assert_eq!(all.iter().map(|p| p.id).collect::<Vec<_>>(), vec![theirs.id, second.id, first.id]);
+	let mine = store
+		.list_payments(Some(ORG), &PaymentFilter { limit: 10, ..Default::default() })
+		.await
+		.unwrap();
+	assert_eq!(mine.iter().map(|p| p.id).collect::<Vec<_>>(), vec![second.id, first.id]);
 
 	// Another org's uid is `None`, which the caller turns into `E-CORE-NOTFOUND`.
 	assert!(store.payment_by_uid(Some(ORG + 1), &first.uid).await.unwrap().is_none());

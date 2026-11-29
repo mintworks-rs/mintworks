@@ -334,7 +334,65 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	// Flags become BOOLEAN. The partial indexes go first, as their `= 1` predicate fails the retype;
+	// `::int <> 0` because block 19's `schema::NAV` replay already made one column BOOLEAN.
+	if from < 26 {
+		sqlx::raw_sql(
+			"DROP INDEX idx_seller_series_default;
+			 DROP INDEX idx_billing_party_default;",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+		for (table, col, default) in FLAGS_V26 {
+			let set_default = default
+				.map(|d| format!(", ALTER COLUMN {col} SET DEFAULT {d}"))
+				.unwrap_or_default();
+			sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+				"ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_{col}_check,
+					ALTER COLUMN {col} DROP DEFAULT,
+					ALTER COLUMN {col} TYPE BOOLEAN USING {col}::int <> 0{set_default}"
+			)))
+			.execute(&mut *conn)
+			.await
+			.db()?;
+		}
+		sqlx::raw_sql(
+			"CREATE UNIQUE INDEX idx_seller_series_default ON seller_series(seller_id) WHERE is_default;
+			 CREATE UNIQUE INDEX idx_billing_party_default
+				ON billing_parties(org_id) WHERE is_default;",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
 	Ok(())
 }
+
+/// Every flag column v26 retypes, with its new default.
+const FLAGS_V26: [(&str, &str, Option<&str>); 22] = [
+	("currencies", "enabled", Some("TRUE")),
+	("consents", "granted", Some("TRUE")),
+	("ref_uses", "held", Some("FALSE")),
+	("vies_checks", "valid", None),
+	("sellers", "test_mode", Some("FALSE")),
+	("seller_series", "is_default", Some("FALSE")),
+	("seller_versions", "small_business", Some("FALSE")),
+	("seller_versions", "cash_accounting", Some("FALSE")),
+	("billing_parties", "is_default", Some("FALSE")),
+	("services", "active", Some("TRUE")),
+	("services", "product", Some("FALSE")),
+	("org_currencies", "convert", Some("FALSE")),
+	("invoices", "test_mode", Some("FALSE")),
+	("invoices", "mail_optout", Some("FALSE")),
+	("invoice_lines", "caller_priced", Some("FALSE")),
+	("invoice_lines", "product", Some("FALSE")),
+	("invoice_emails", "manual", None),
+	("nav_submissions", "electronic", None),
+	("llm_usage", "retry", None),
+	("offers", "active", Some("TRUE")),
+	("offer_entitlements", "per_seat", Some("FALSE")),
+	("subscriptions", "cancel_at_period_end", Some("FALSE")),
+];
 
 // vim: ts=4

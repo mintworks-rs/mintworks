@@ -323,7 +323,7 @@ pub(crate) async fn open_refresh(app: &App, presented: &str) -> ClResult<Claims>
 	validation.leeway = 60;
 	let claims = jsonwebtoken::decode::<Claims>(
 		presented,
-		&jsonwebtoken::DecodingKey::from_secret(&key),
+		&jsonwebtoken::DecodingKey::from_secret(&key).map_err(|_| bad_token())?,
 		&validation,
 	)
 	.map_err(|_| bad_token())?

@@ -110,6 +110,20 @@ pub(crate) fn valid_login(login: &str) -> bool {
 	(6..=15).contains(&login.len()) && login.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// `nav.login`, the deployment seller's technical-user login, against `LoginType`. Checked
+/// untrimmed: `NavAuth::load` puts the value on the wire as stored. Blank passes — a deployment
+/// need not have a seller of its own.
+///
+/// # Errors
+/// `E-CORE-SETTING` when the value is neither blank nor 6-15 ASCII alphanumerics.
+pub fn check_login(raw: &str) -> ClResult<()> {
+	if raw.is_empty() || valid_login(raw) {
+		Ok(())
+	} else {
+		Err(Error::Setting("must be 6-15 alphanumeric characters".to_owned()))
+	}
+}
+
 /// `common.xsd`'s `BankAccountNumberType`: HU `8-8-8`, HU `8-8`, or an IBAN
 /// `[A-Z]{2}[0-9]{2}[0-9A-Za-z]{11,30}`.
 fn valid_bank_account(s: &str) -> bool {
@@ -153,9 +167,21 @@ pub(crate) async fn credential_org(app: &App, seller: &Seller) -> ClResult<i64> 
 	Ok(if seller.org_id == app.store.root_org_id().await? { 0 } else { seller.org_id })
 }
 
-/// Whether a tenant seller can file at all: `nav_login` set and all three secrets stored at its
-/// org. The deployment's own seller is always `true` — a gap there is an operator fault the
-/// filing must surface, not a state to wait out.
+/// The NAV technical-user login `seller` files with. The login lives where the secrets live:
+/// for the deployment seller (credential org 0) that is the global `nav.login` setting
+/// (`NAV_LOGIN`), beside `NAV_SIGN_KEY` & co.; for a tenant, its `sellers.nav_login`, written by
+/// `set_credentials` together with its own secrets. The root seller's row value is ignored.
+pub(crate) async fn login_of(app: &App, seller: &Seller) -> ClResult<Option<String>> {
+	if credential_org(app, seller).await? == 0 {
+		let login = app.settings.text("nav.login").await?;
+		return Ok(if login.is_empty() { None } else { Some(login) });
+	}
+	Ok(seller.nav_login.clone())
+}
+
+/// Whether a tenant seller can file at all: a login ([`login_of`]) and all three secrets stored
+/// at its org. The deployment's own seller is always `true` — a gap in `nav.login` or the global
+/// secrets is an operator fault the filing must surface, not a state to wait out.
 pub(crate) async fn connected(app: &App, seller: &Seller) -> ClResult<bool> {
 	let org = credential_org(app, seller).await?;
 	if org == 0 {
@@ -283,14 +309,8 @@ pub async fn check_seller(app: &App) -> ClResult<()> {
 		}
 	}
 
-	// `common.xsd`'s `LoginType` is `[a-zA-Z0-9]{6,15}` and `NavAuth::load` puts this straight
-	// into every request. Checked untrimmed, like `postcode` and `country`: a pasted trailing
-	// space passed the gate trimmed, went on the wire raw, and broke every `tokenExchange`.
-	if let Some(login) = &seller.nav_login
-		&& !valid_login(login)
-	{
-		return Err(malformed("nav_login", "must be 6-15 alphanumeric characters".into()));
-	}
+	// No `nav_login` check: this is the deployment seller, whose row login is ignored
+	// ([`login_of`]); `nav.login`'s own `.check` ([`check_login`]) guards the one it files with.
 	Ok(())
 }
 
@@ -392,7 +412,9 @@ impl NavAuth {
 		current: &SellerVersion,
 		secrets: Credentials,
 	) -> ClResult<Self> {
-		let login = seller.nav_login.clone().ok_or_else(|| creds("seller has no nav_login"))?;
+		let login = login_of(app, seller).await?.ok_or_else(|| {
+			creds("seller has no NAV login (nav.login / NAV_LOGIN for the deployment seller)")
+		})?;
 		let tax_number: String =
 			current.tax_number.chars().filter(char::is_ascii_digit).take(8).collect();
 		if tax_number.len() != 8 {

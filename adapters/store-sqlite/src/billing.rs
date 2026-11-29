@@ -398,7 +398,7 @@ impl BillingStore for SqliteStore {
 
 	async fn list_payments(
 		&self,
-		org_id: i64,
+		org_id: Option<i64>,
 		filter: &PaymentFilter<'_>,
 	) -> ClResult<Vec<Payment>> {
 		// One statement for every combination: each filter is `(?n IS NULL OR …)`, so the first
@@ -407,7 +407,7 @@ impl BillingStore for SqliteStore {
 		// comes back empty, never an error that would tell the caller which uids exist.
 		sqlx::query(
 			"SELECT p.* FROM payments p
-			  WHERE p.org_id = ?1
+			  WHERE (?1 IS NULL OR p.org_id = ?1)
 			    AND (?2 IS NULL OR p.id < (SELECT id FROM payments WHERE uid = ?2))
 			    AND (?4 IS NULL OR p.status = ?4)
 			    AND (?5 IS NULL OR p.kind = ?5)

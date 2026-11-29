@@ -366,7 +366,7 @@ pub async fn forge(app: &App, claims: &Claims) -> String {
 		jsonwebtoken::encode(
 			&jsonwebtoken::Header::default(),
 			&claims,
-			&jsonwebtoken::EncodingKey::from_secret(&key),
+			&jsonwebtoken::EncodingKey::from_secret(&key).unwrap(),
 		)
 		.unwrap()
 	})

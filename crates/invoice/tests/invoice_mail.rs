@@ -262,6 +262,55 @@ async fn auto_mail_off_issues_quietly_unless_the_caller_asks() {
 }
 
 #[tokio::test]
+async fn an_issue_retry_queues_a_missing_mail_once_and_only_on_send() {
+	let fx = fixture("issue-retry").await;
+	let inv = fx.issued_unsent().await;
+	let uid = inv.uid.as_str();
+	fx.inv.issue_with(&fx.sys, uid, None).await.unwrap();
+	fx.inv.issue_with(&fx.sys, uid, Some(false)).await.unwrap();
+	assert!(fx.rows(&inv).await.is_empty());
+	assert!(!fx.store.mail_optout(inv.id).await.unwrap(), "a retry does not opt out");
+	fx.inv.issue_with(&fx.sys, uid, Some(true)).await.unwrap();
+	fx.inv.issue_with(&fx.sys, uid, Some(true)).await.unwrap();
+	assert_eq!(fx.rows(&inv).await, [(MailStatus::Queued, None)]);
+	let issues: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM audit_logs WHERE action = 'ISSUE' AND entity_id = ?",
+	)
+	.bind(uid)
+	.fetch_one(fx.store.write_pool())
+	.await
+	.unwrap();
+	assert_eq!(issues, 1, "a retry is not another issuance");
+}
+
+#[tokio::test]
+async fn an_issue_retry_with_send_opts_an_opted_out_invoice_back_in() {
+	let fx = fixture("issue-retry-optout").await;
+	let d = fx.draft().await;
+	let inv = fx.inv.issue_with(&fx.sys, d.uid.as_str(), Some(false)).await.unwrap();
+	assert!(fx.store.mail_optout(inv.id).await.unwrap());
+	fx.inv.issue_with(&fx.sys, inv.uid.as_str(), Some(true)).await.unwrap();
+	assert_eq!(fx.rows(&inv).await, [(MailStatus::Queued, None)]);
+	assert!(!fx.store.mail_optout(inv.id).await.unwrap());
+}
+
+#[tokio::test]
+async fn an_issue_retry_leaves_a_failed_mail_to_resend() {
+	let fx = fixture("issue-retry-failed").await;
+	fx.set("invoice.mail.daily_max", "0").await;
+	let inv = fx.issued().await;
+	let failed = [(MailStatus::Failed, Some(MailReason::DailyLimit))];
+	assert_eq!(fx.rows(&inv).await, failed);
+	fx.inv.issue_with(&fx.sys, inv.uid.as_str(), Some(true)).await.unwrap();
+	assert_eq!(fx.rows(&inv).await, failed);
+	let st = fx.inv.storno(&fx.sys, inv.uid.as_str(), "t").await.unwrap();
+	let before = fx.rows(&st).await;
+	assert_eq!(before.len(), 1);
+	fx.inv.issue_with(&fx.sys, st.uid.as_str(), Some(true)).await.unwrap();
+	assert_eq!(fx.rows(&st).await, before);
+}
+
+#[tokio::test]
 async fn the_mail_names_the_seller_the_invoice_was_issued_under() {
 	let fx = fixture("frozen-seller").await;
 	let inv = fx.issued().await;

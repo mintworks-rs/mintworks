@@ -1612,23 +1612,23 @@ where
 
 	let of = |statuses: Vec<InvoiceStatus>| InvoiceFilter { statuses, ..Default::default() };
 	let all = store
-		.list_invoices_page(ORG, &InvoiceFilter::default(), None, 50)
+		.list_invoices_page(Some(ORG), &InvoiceFilter::default(), None, 50)
 		.await
 		.unwrap();
 	assert_eq!(all.len(), 2);
 
 	let rows = store
-		.list_invoices_page(ORG, &of(vec![InvoiceStatus::Draft]), None, 50)
+		.list_invoices_page(Some(ORG), &of(vec![InvoiceStatus::Draft]), None, 50)
 		.await
 		.unwrap();
 	assert_eq!(rows.len(), 1);
 	assert_eq!(rows[0].invoice.status, InvoiceStatus::Draft);
 
 	let two = of(vec![InvoiceStatus::Draft, InvoiceStatus::Issued]);
-	assert_eq!(store.list_invoices_page(ORG, &two, None, 50).await.unwrap().len(), 2);
+	assert_eq!(store.list_invoices_page(Some(ORG), &two, None, 50).await.unwrap().len(), 2);
 
 	let none = of(vec![InvoiceStatus::Paid]);
-	assert!(store.list_invoices_page(ORG, &none, None, 50).await.unwrap().is_empty());
+	assert!(store.list_invoices_page(Some(ORG), &none, None, 50).await.unwrap().is_empty());
 }
 
 pub async fn list_filters_by_number_and_buyer_name<H: Harness>()
@@ -1646,11 +1646,11 @@ where
 
 	let q = |s: &str| InvoiceFilter { q: Some(s.to_owned()), ..Default::default() };
 	// SQLite's `LIKE` folds ASCII, so the lowercase needle finds the capitalised snapshot.
-	let rows = store.list_invoices_page(ORG, &q("kovacs"), None, 50).await.unwrap();
+	let rows = store.list_invoices_page(Some(ORG), &q("kovacs"), None, 50).await.unwrap();
 	assert_eq!(rows.len(), 1);
 
 	let number = rows[0].invoice.number.clone().expect("an issued invoice has a number");
-	let by_number = store.list_invoices_page(ORG, &q(&number), None, 50).await.unwrap();
+	let by_number = store.list_invoices_page(Some(ORG), &q(&number), None, 50).await.unwrap();
 	assert_eq!(by_number.len(), 1);
 	assert_eq!(by_number[0].invoice.number, Some(number));
 }
@@ -1686,7 +1686,7 @@ where
 	draft(store, Some("other")).await;
 
 	let f = InvoiceFilter { q: Some("nagy".into()), ..Default::default() };
-	let rows = store.list_invoices_page(ORG, &f, None, 50).await.unwrap();
+	let rows = store.list_invoices_page(Some(ORG), &f, None, 50).await.unwrap();
 	assert_eq!(rows.len(), 1);
 	assert_eq!(rows[0].party_uid, Some(party.uid));
 }
@@ -1721,9 +1721,9 @@ where
 	draft(store, Some("plain")).await;
 
 	let q = |s: &str| InvoiceFilter { q: Some(s.to_owned()), ..Default::default() };
-	assert_eq!(store.list_invoices_page(ORG, &q("100%"), None, 50).await.unwrap().len(), 1);
-	assert_eq!(store.list_invoices_page(ORG, &q("%"), None, 50).await.unwrap().len(), 1);
-	assert!(store.list_invoices_page(ORG, &q("_"), None, 50).await.unwrap().is_empty());
+	assert_eq!(store.list_invoices_page(Some(ORG), &q("100%"), None, 50).await.unwrap().len(), 1);
+	assert_eq!(store.list_invoices_page(Some(ORG), &q("%"), None, 50).await.unwrap().len(), 1);
+	assert!(store.list_invoices_page(Some(ORG), &q("_"), None, 50).await.unwrap().is_empty());
 }
 
 /// An issued invoice of `net` fillér at 27%, under its own `request_id`.
@@ -1752,9 +1752,9 @@ where
 		sort: Some(InvoiceSort { key: InvoiceSortKey::Gross, desc }),
 		..Default::default()
 	};
-	let asc = store.list_invoices_page(ORG, &sort(false), None, 50).await.unwrap();
+	let asc = store.list_invoices_page(Some(ORG), &sort(false), None, 50).await.unwrap();
 	assert_eq!(ids(&asc), [b.id, c.id, a.id]);
-	let desc = store.list_invoices_page(ORG, &sort(true), None, 50).await.unwrap();
+	let desc = store.list_invoices_page(Some(ORG), &sort(true), None, 50).await.unwrap();
 	assert_eq!(ids(&desc), [a.id, c.id, b.id]);
 }
 
@@ -1795,7 +1795,7 @@ where
 				sort: Some(InvoiceSort { key, desc: desc_flag }),
 				..Default::default()
 			};
-			let rows = store.list_invoices_page(ORG, &f, None, 50).await.unwrap();
+			let rows = store.list_invoices_page(Some(ORG), &f, None, 50).await.unwrap();
 			assert_eq!(ids(&rows), want, "{key:?} desc={desc_flag}");
 		}
 	}
@@ -1852,7 +1852,7 @@ where
 		assert_eq!(total, 1, "parties {q}");
 		let f = InvoiceFilter { q: Some(q.to_owned()), ..Default::default() };
 		assert_eq!(
-			store.list_invoices_page(ORG, &f, None, 50).await.unwrap().len(),
+			store.list_invoices_page(Some(ORG), &f, None, 50).await.unwrap().len(),
 			1,
 			"invoices {q}"
 		);
@@ -1898,11 +1898,11 @@ where
 		offset: Some(2),
 		..Default::default()
 	};
-	let rows = store.list_invoices_page(ORG, &f, None, 2).await.unwrap();
+	let rows = store.list_invoices_page(Some(ORG), &f, None, 2).await.unwrap();
 	assert_eq!(ids(&rows), [a.id]);
-	assert_eq!(store.count_invoices(ORG, &f).await.unwrap(), 3);
-	assert_eq!(store.count_invoices(ORG, &InvoiceFilter::default()).await.unwrap(), 4);
-	assert_eq!(store.count_invoices(ORG + 1, &InvoiceFilter::default()).await.unwrap(), 0);
+	assert_eq!(store.count_invoices(Some(ORG), &f).await.unwrap(), 3);
+	assert_eq!(store.count_invoices(Some(ORG), &InvoiceFilter::default()).await.unwrap(), 4);
+	assert_eq!(store.count_invoices(Some(ORG + 1), &InvoiceFilter::default()).await.unwrap(), 0);
 }
 
 /// Counts are the acting org's alone, even with a second org invoicing under the same seller.
@@ -1926,6 +1926,15 @@ where
 	}
 	assert_eq!(store.invoice_counts(ORG, "2026-03-01", None).await.unwrap().drafts, 1);
 	assert_eq!(store.invoice_counts(2, "2026-03-01", None).await.unwrap().drafts, 2);
+	// `None` is the operator's every-org list, and `buyers` names the org each row is billed to.
+	let all = InvoiceFilter::default();
+	assert_eq!(store.list_invoices_page(None, &all, None, 50).await.unwrap().len(), 3);
+	assert_eq!(store.count_invoices(None, &all).await.unwrap(), 3);
+	let buyers = store.buyers(&[2]).await.unwrap();
+	assert_eq!(buyers.len(), 1);
+	assert_eq!((buyers[0].0, buyers[0].1.org_uid.as_str()), (2, "org_u"));
+	assert_eq!(buyers[0].1.org_name, "Gyerek");
+	assert!(buyers[0].1.owner_email.is_some());
 }
 
 /// The NAV state is the newest `nav_submissions` row's verdict, and only for issued invoices:
@@ -1949,14 +1958,20 @@ where
 	assert!(store.record_batch_fault(batch, "SCHEMA_VIOLATION", "bad", at).await.unwrap());
 
 	let of = |s: NavState| InvoiceFilter { nav_states: vec![s], ..Default::default() };
-	let err = store.list_invoices_page(ORG, &of(NavState::Rejected), None, 50).await.unwrap();
+	let err = store
+		.list_invoices_page(Some(ORG), &of(NavState::Rejected), None, 50)
+		.await
+		.unwrap();
 	assert_eq!(ids(&err), [faulted.id, rejected.id]);
-	assert_eq!(store.count_invoices(ORG, &of(NavState::Rejected)).await.unwrap(), 2);
-	let pending = store.list_invoices_page(ORG, &of(NavState::Pending), None, 50).await.unwrap();
+	assert_eq!(store.count_invoices(Some(ORG), &of(NavState::Rejected)).await.unwrap(), 2);
+	let pending = store
+		.list_invoices_page(Some(ORG), &of(NavState::Pending), None, 50)
+		.await
+		.unwrap();
 	assert_eq!(ids(&pending), [unfiled.id]);
 	assert!(
 		store
-			.list_invoices_page(ORG, &of(NavState::Accepted), None, 50)
+			.list_invoices_page(Some(ORG), &of(NavState::Accepted), None, 50)
 			.await
 			.unwrap()
 			.is_empty()
@@ -1964,7 +1979,7 @@ where
 
 	// AND'd with the status group.
 	let paid = InvoiceFilter { statuses: vec![InvoiceStatus::Paid], ..of(NavState::Rejected) };
-	assert!(store.list_invoices_page(ORG, &paid, None, 50).await.unwrap().is_empty());
+	assert!(store.list_invoices_page(Some(ORG), &paid, None, 50).await.unwrap().is_empty());
 
 	// A number NAV already holds is an error until a person acknowledges it.
 	let held = issued_net(store, "e", 100_000).await;
@@ -1974,21 +1989,27 @@ where
 	assert!(store.begin_post(batch, "<InvoiceData/>", &[(row, 1)], at).await.unwrap());
 	assert!(store.set_sent(batch, "TX-HELD").await.unwrap());
 	assert!(store.finish_held(row, "INVOICE_NUMBER_NOT_UNIQUE", "dup", at).await.unwrap());
-	let err = store.list_invoices_page(ORG, &of(NavState::Rejected), None, 50).await.unwrap();
+	let err = store
+		.list_invoices_page(Some(ORG), &of(NavState::Rejected), None, 50)
+		.await
+		.unwrap();
 	assert_eq!(ids(&err), [held.id, faulted.id, rejected.id]);
 
 	assert!(store.resolve(row, at).await.unwrap());
-	let err = store.list_invoices_page(ORG, &of(NavState::Rejected), None, 50).await.unwrap();
+	let err = store
+		.list_invoices_page(Some(ORG), &of(NavState::Rejected), None, 50)
+		.await
+		.unwrap();
 	assert_eq!(ids(&err), [faulted.id, rejected.id]);
 	let ack = store
-		.list_invoices_page(ORG, &of(NavState::Acknowledged), None, 50)
+		.list_invoices_page(Some(ORG), &of(NavState::Acknowledged), None, 50)
 		.await
 		.unwrap();
 	assert_eq!(ids(&ack), [held.id]);
 
 	// The unfiltered list carries each invoice's state; a draft has none.
 	let all = store
-		.list_invoices_page(ORG, &InvoiceFilter::default(), None, 50)
+		.list_invoices_page(Some(ORG), &InvoiceFilter::default(), None, 50)
 		.await
 		.unwrap();
 	let shown: Vec<Option<NavState>> = all.iter().map(|l| l.nav_state).collect();
@@ -2056,12 +2077,18 @@ where
 
 	let range = |from, to| InvoiceFilter::default().narrow(None, None, from, to, None).unwrap();
 	let jan10 = range(Some("2026-01-05"), Some("2026-01-10"));
-	assert_eq!(ids(&store.list_invoices_page(ORG, &jan10, None, 50).await.unwrap()), [ids_at[0]]);
+	assert_eq!(
+		ids(&store.list_invoices_page(Some(ORG), &jan10, None, 50).await.unwrap()),
+		[ids_at[0]]
+	);
 	let since = range(Some("2026-01-11"), None);
-	assert_eq!(ids(&store.list_invoices_page(ORG, &since, None, 50).await.unwrap()), [ids_at[1]]);
+	assert_eq!(
+		ids(&store.list_invoices_page(Some(ORG), &since, None, 50).await.unwrap()),
+		[ids_at[1]]
+	);
 	// Either bound excludes the draft, which has no issue date.
 	let until = range(None, Some("2026-12-31"));
-	assert_eq!(store.count_invoices(ORG, &until).await.unwrap(), 2);
+	assert_eq!(store.count_invoices(Some(ORG), &until).await.unwrap(), 2);
 }
 
 pub async fn list_filters_by_party<H: Harness>()
@@ -2093,14 +2120,17 @@ where
 	draft(store, Some("other")).await;
 
 	let f = InvoiceFilter { party: Some(party.uid), ..Default::default() };
-	assert_eq!(ids(&store.list_invoices_page(ORG, &f, None, 50).await.unwrap()), [mine.id]);
-	assert_eq!(store.count_invoices(ORG, &f).await.unwrap(), 1);
+	assert_eq!(ids(&store.list_invoices_page(Some(ORG), &f, None, 50).await.unwrap()), [mine.id]);
+	assert_eq!(store.count_invoices(Some(ORG), &f).await.unwrap(), 1);
 }
 
 /// Asserts `f` lists exactly `want` (newest first) and `count_invoices` agrees.
 async fn lists<S: InvoiceStore>(store: &S, f: &InvoiceFilter, want: &[i64]) {
-	assert_eq!(ids(&store.list_invoices_page(ORG, f, None, 50).await.unwrap()), want);
-	assert_eq!(store.count_invoices(ORG, f).await.unwrap(), i64::try_from(want.len()).unwrap());
+	assert_eq!(ids(&store.list_invoices_page(Some(ORG), f, None, 50).await.unwrap()), want);
+	assert_eq!(
+		store.count_invoices(Some(ORG), f).await.unwrap(),
+		i64::try_from(want.len()).unwrap()
+	);
 }
 
 pub async fn list_filters_by_kind<H: Harness>()
@@ -2142,7 +2172,7 @@ where
 		statuses,
 		..Default::default()
 	};
-	let all = ids(&store.list_invoices_page(ORG, &on_a(Vec::new()), None, 50).await.unwrap());
+	let all = ids(&store.list_invoices_page(Some(ORG), &on_a(Vec::new()), None, 50).await.unwrap());
 	assert_eq!(all.len(), 2);
 	assert!(all.contains(&a.id) && all.contains(&b.id));
 	lists(store, &on_a(vec![InvoiceStatus::Draft]), &[b.id]).await;
@@ -2175,7 +2205,7 @@ where
 	let store = h.store();
 	let live = issued_net(store, "a", 100_000).await;
 	let test = issued_net(store, "b", 100_000).await;
-	h.exec("UPDATE invoices SET test_mode = 1 WHERE id = ?", &[json!(test.id)])
+	h.exec("UPDATE invoices SET test_mode = TRUE WHERE id = ?", &[json!(test.id)])
 		.await;
 	lists(store, &InvoiceFilter { test_mode: Some(true), ..Default::default() }, &[test.id]).await;
 	lists(store, &InvoiceFilter { test_mode: Some(false), ..Default::default() }, &[live.id]).await;
@@ -2198,7 +2228,7 @@ where
 	h.exec("UPDATE invoices SET paid_amount = 1 WHERE id = ?", &[json!(partly.id)])
 		.await;
 	let test = issued_net(store, "test", 100_000).await;
-	h.exec("UPDATE invoices SET test_mode = 1 WHERE id = ?", &[json!(test.id)])
+	h.exec("UPDATE invoices SET test_mode = TRUE WHERE id = ?", &[json!(test.id)])
 		.await;
 	let not_due = issued_net(store, "notdue", 100_000).await;
 	h.exec("UPDATE invoices SET due_date = '2026-03-02' WHERE id = ?", &[json!(not_due.id)])
@@ -2325,7 +2355,7 @@ where
 		issued_net(store, "d", 100).await,
 	);
 	h.exec("UPDATE invoices SET org_id = 2 WHERE id = ?", &[json!(b.id)]).await;
-	h.exec("UPDATE invoices SET test_mode = 1 WHERE id = ?", &[json!(test_inv.id)])
+	h.exec("UPDATE invoices SET test_mode = TRUE WHERE id = ?", &[json!(test_inv.id)])
 		.await;
 	let other = issued_second(store, ver).await;
 	written(
@@ -2641,14 +2671,20 @@ where
 		v.sort_unstable();
 		v
 	};
-	let typed = store.list_invoices_page(ORG, &q("12345678-2-42"), None, 50).await.unwrap();
+	let typed = store
+		.list_invoices_page(Some(ORG), &q("12345678-2-42"), None, 50)
+		.await
+		.unwrap();
 	assert_eq!(hit(typed), [made[0], made[1]]);
-	let stem = store.list_invoices_page(ORG, &q("12345678"), None, 50).await.unwrap();
+	let stem = store.list_invoices_page(Some(ORG), &q("12345678"), None, 50).await.unwrap();
 	assert_eq!(hit(stem), [made[0], made[1]]);
-	let other = store.list_invoices_page(ORG, &q("8765 4321 2 42"), None, 50).await.unwrap();
+	let other = store
+		.list_invoices_page(Some(ORG), &q("8765 4321 2 42"), None, 50)
+		.await
+		.unwrap();
 	assert_eq!(hit(other), [made[1], made[2]]);
 	// A bare substring of the stored number still matches without a stem.
-	let part = store.list_invoices_page(ORG, &q("4321242"), None, 50).await.unwrap();
+	let part = store.list_invoices_page(Some(ORG), &q("4321242"), None, 50).await.unwrap();
 	assert_eq!(hit(part), [made[1], made[2]]);
 }
 
@@ -2674,13 +2710,13 @@ where
 	let mut cursor = None;
 	let mut seen = Vec::new();
 	for _ in 0..3 {
-		let page = store.list_invoices_page(ORG, &f, cursor, 1).await.unwrap();
+		let page = store.list_invoices_page(Some(ORG), &f, cursor, 1).await.unwrap();
 		assert_eq!(page.len(), 1);
 		cursor = Some(page[0].invoice.id);
 		seen.push(page[0].invoice.id);
 	}
 	assert!(seen.windows(2).all(|w| w[0] > w[1]), "id DESC");
-	assert!(store.list_invoices_page(ORG, &f, cursor, 1).await.unwrap().is_empty());
+	assert!(store.list_invoices_page(Some(ORG), &f, cursor, 1).await.unwrap().is_empty());
 }
 
 pub async fn seller_by_uid_finds_a_seller_and_answers_none_for_a_stranger<H: Harness>()
@@ -2848,9 +2884,7 @@ where
 	// A new default created in one call demotes the old one too.
 	store.create_series(SELLER, "C", &promote).await.unwrap();
 	assert_eq!(store.seller_by_id(SELLER).await.unwrap().unwrap().series_code, "C");
-	let defaults = h
-		.scalar_i64("SELECT COUNT(*) FROM seller_series WHERE is_default = 1", &[])
-		.await;
+	let defaults = h.scalar_i64("SELECT COUNT(*) FROM seller_series WHERE is_default", &[]).await;
 	assert_eq!(defaults, 1);
 }
 
@@ -3614,7 +3648,7 @@ where
 	);
 	assert!(chf.enabled);
 
-	h.exec("UPDATE currencies SET enabled = 0, fee_bp = 250 WHERE code = 'CHF'", &[])
+	h.exec("UPDATE currencies SET enabled = FALSE, fee_bp = 250 WHERE code = 'CHF'", &[])
 		.await;
 	store.currency_enable("CHF").await.unwrap();
 	let chf = store.currency_get("CHF").await.unwrap().unwrap();

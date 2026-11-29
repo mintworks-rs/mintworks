@@ -54,6 +54,13 @@ pub static SETTINGS: &[SettingDef] = &[
 		"Explicit NAV endpoint; blank derives it from deployment.env.",
 	),
 	SettingDef::text(
+		"nav.login",
+		"",
+		"The deployment (root-org) seller's NAV technical-user login; tenants store their own.",
+	)
+	.range(0, 15)
+	.check(auth::check_login),
+	SettingDef::text(
 		"nav.software_id",
 		"",
 		"NAV-registered software id: 18 characters of [0-9A-Z-].",
@@ -248,7 +255,8 @@ pub static SETTINGS: &[SettingDef] = &[
 	.range(0, 2_592_000),
 ];
 
-/// The three NAV credentials, in `secrets`. Declared so the unprefixed environment namespace
+/// The three NAV credentials, in `secrets`. The deployment seller's sit at the global level
+/// beside its login, the `nav.login` setting; a tenant's at its own org. Declared so the unprefixed environment namespace
 /// cannot collide with a setting's variable.
 pub static SECRETS: &[&str] = &["nav.tech_password", "nav.sign_key", "nav.exchange_key"];
 
@@ -286,6 +294,20 @@ impl FilingProbe for NavProbe {
 			)
 		})?;
 		let found = Nav::new(app.clone()).filing(ctx, invoice_uid).await?;
+		Ok(found.map(|f| (&f).into()))
+	}
+
+	async fn operator_filing(
+		&self,
+		ctx: &mintworks_core::ctx::Ctx,
+		invoice_uid: &str,
+	) -> mintworks_core::prelude::ClResult<Option<FilingSummary>> {
+		let app = self.app.get().ok_or_else(|| {
+			mintworks_core::prelude::Error::internal(
+				"mintworks-nav: the filing probe was never attached",
+			)
+		})?;
+		let found = Nav::new(app.clone()).operator_filing(ctx, invoice_uid).await?;
 		Ok(found.map(|f| (&f).into()))
 	}
 

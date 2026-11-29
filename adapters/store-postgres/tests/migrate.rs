@@ -63,7 +63,7 @@ async fn a_fresh_database_gets_the_framework_schema_and_a_rerun_is_a_no_op() {
 
 static SEEN: AtomicI64 = AtomicI64::new(-1);
 
-/// Undoes blocks 12–25 of `migrations.rs` and stamps v11. A new block needs its undo added here.
+/// Undoes blocks 12–26 of `migrations.rs` and stamps v11. A new block needs its undo added here.
 /// Block 19 rebuilds the filing tables, so the stubs carry only what blocks 13 and 17 touch.
 async fn rewind_to_v11(store: &PgStore) {
 	sqlx::raw_sql(
@@ -88,6 +88,7 @@ async fn rewind_to_v11(store: &PgStore) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v26(store).await;
 	sqlx::query("UPDATE schema_version SET version = 11 WHERE module = $1")
 		.bind(schema::MODULE_NAME)
 		.execute(store.write_pool())
@@ -95,14 +96,93 @@ async fn rewind_to_v11(store: &PgStore) {
 		.unwrap();
 }
 
-/// Every column and index, one sorted line each; ordinal position is left out, because `ADD
-/// COLUMN` can only append.
+// Copy of migrations.rs's list; the v26 round-trip test fails if they drift.
+const FLAGS_V26: [(&str, &str, Option<&str>); 22] = [
+	("currencies", "enabled", Some("TRUE")),
+	("consents", "granted", Some("TRUE")),
+	("ref_uses", "held", Some("FALSE")),
+	("vies_checks", "valid", None),
+	("sellers", "test_mode", Some("FALSE")),
+	("seller_series", "is_default", Some("FALSE")),
+	("seller_versions", "small_business", Some("FALSE")),
+	("seller_versions", "cash_accounting", Some("FALSE")),
+	("billing_parties", "is_default", Some("FALSE")),
+	("services", "active", Some("TRUE")),
+	("services", "product", Some("FALSE")),
+	("org_currencies", "convert", Some("FALSE")),
+	("invoices", "test_mode", Some("FALSE")),
+	("invoices", "mail_optout", Some("FALSE")),
+	("invoice_lines", "caller_priced", Some("FALSE")),
+	("invoice_lines", "product", Some("FALSE")),
+	("invoice_emails", "manual", None),
+	("nav_submissions", "electronic", None),
+	("llm_usage", "retry", None),
+	("offers", "active", Some("TRUE")),
+	("offer_entitlements", "per_seat", Some("FALSE")),
+	("subscriptions", "cancel_at_period_end", Some("FALSE")),
+];
+
+/// Undoes block 26: the flags still present back to BIGINT 0/1, skipping the ones an earlier
+/// undo already dropped.
+async fn undo_v26(store: &PgStore) {
+	sqlx::raw_sql(
+		"DROP INDEX idx_seller_series_default;
+		 DROP INDEX idx_billing_party_default;",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	for (table, col, default) in FLAGS_V26 {
+		let present: bool = sqlx::query_scalar(
+			"SELECT EXISTS (SELECT 1 FROM information_schema.columns
+			  WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2)",
+		)
+		.bind(table)
+		.bind(col)
+		.fetch_one(store.write_pool())
+		.await
+		.unwrap();
+		if !present {
+			continue;
+		}
+		let set_default = default
+			.map(|d| match d {
+				"TRUE" => format!(", ALTER COLUMN {col} SET DEFAULT 1"),
+				"FALSE" => format!(", ALTER COLUMN {col} SET DEFAULT 0"),
+				other => panic!("unexpected flag default {other}"),
+			})
+			.unwrap_or_default();
+		sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+			"ALTER TABLE {table} ALTER COLUMN {col} DROP DEFAULT,
+				ALTER COLUMN {col} TYPE BIGINT USING {col}::int{set_default},
+				ADD CHECK ({col} IN (0,1))"
+		)))
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	}
+	sqlx::raw_sql(
+		"CREATE UNIQUE INDEX idx_seller_series_default ON seller_series(seller_id)
+			WHERE is_default = 1;
+		 CREATE UNIQUE INDEX idx_billing_party_default ON billing_parties(org_id)
+			WHERE is_default = 1;",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+}
+
+/// Every column, index and CHECK, one sorted line each; ordinal position is left out, because
+/// `ADD COLUMN` can only append.
 async fn shape(store: &PgStore) -> Vec<String> {
 	sqlx::query_scalar(
 		"SELECT concat_ws(' ', table_name, column_name, data_type, is_nullable, column_default)
 		   FROM information_schema.columns WHERE table_schema = current_schema()
 		 UNION ALL
 		 SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema()
+		 UNION ALL
+		 SELECT conrelid::regclass || ' ' || pg_get_constraintdef(oid) FROM pg_constraint
+		  WHERE contype = 'c' AND connamespace = current_schema()::regnamespace
 		 ORDER BY 1",
 	)
 	.fetch_all(store.read_pool())
@@ -129,6 +209,33 @@ async fn an_upgraded_database_reaches_the_same_shape_as_a_fresh_install() {
 		missing.is_empty() && extra.is_empty(),
 		"upgraded != fresh install: missing {missing:#?}, unexpected {extra:#?}"
 	);
+}
+
+#[tokio::test]
+async fn a_v25_database_keeps_its_flag_values_as_booleans() {
+	let db = test_db!();
+	let store = db.open().await;
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v26(&store).await;
+	sqlx::query("UPDATE schema_version SET version = 25 WHERE module = $1")
+		.bind(schema::MODULE_NAME)
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+
+	sqlx::query("INSERT INTO currencies (code) VALUES ('CHF')")
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	let enabled: Vec<(String, bool)> = sqlx::query_as(
+		"SELECT code, enabled FROM currencies WHERE code IN ('HUF', 'EUR', 'CHF') ORDER BY code",
+	)
+	.fetch_all(store.read_pool())
+	.await
+	.unwrap();
+	// The seeds were 1 and 0; CHF takes the restored default.
+	assert_eq!(enabled, [("CHF".into(), true), ("EUR".into(), false), ("HUF".into(), true)]);
 }
 
 /// Block 20 runs only from v19: older databases get the columns from block 19's `schema::NAV`.

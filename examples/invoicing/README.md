@@ -30,7 +30,7 @@ tenants file with). The `nav.software_*` identity of this invoicing programme, w
 feature requires, is compiled into `app/main.rn` for `DEPLOYMENT_ENV=test` only; for production,
 fill in the `NAV_SOFTWARE_PROD` template there or set `NAV_SOFTWARE_*` to the identity NAV
 registered. The global
-`NAV_TECH_PASSWORD`/`NAV_SIGN_KEY`/`NAV_EXCHANGE_KEY` only matter for a root-org seller; tenants
+`NAV_LOGIN`/`NAV_TECH_PASSWORD`/`NAV_SIGN_KEY`/`NAV_EXCHANGE_KEY` only matter for a root-org seller; tenants
 store their own. The copy in `app/` documents each one.
 
 **Upgrading from the seeded version:** the `APP_SELLER_*` values and `APP_NAV_LOGIN` are no

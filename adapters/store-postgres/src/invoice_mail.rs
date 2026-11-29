@@ -30,7 +30,7 @@ fn mail_row(row: &PgRow) -> ClResult<InvoiceMail> {
 			.map(|r| r.parse())
 			.transpose()?,
 		at: Timestamp(row.try_get("at").db()?),
-		manual: row.try_get::<i64, _>("manual").db()? != 0,
+		manual: row.try_get("manual").db()?,
 	})
 }
 
@@ -88,7 +88,7 @@ pub(crate) async fn mail_queue(s: &PgStore, m: &NewMail, caps: &MailCaps) -> ClR
 	.bind(&cc)
 	.bind(reason.map(MailReason::as_str))
 	.bind(m.at.0)
-	.bind(i64::from(m.manual))
+	.bind(m.manual)
 	.fetch_one(&mut *c)
 	.await
 	.db()?;
@@ -175,7 +175,7 @@ pub(crate) async fn mail_pending(s: &PgStore, limit: i64) -> ClResult<Vec<Invoic
 
 pub(crate) async fn set_mail_optout(s: &PgStore, invoice_id: i64, on: bool) -> ClResult<()> {
 	sqlx::query("UPDATE invoices SET mail_optout = $1 WHERE id = $2")
-		.bind(i64::from(on))
+		.bind(on)
 		.bind(invoice_id)
 		.execute(&mut *s.conn().await?)
 		.await
@@ -184,12 +184,12 @@ pub(crate) async fn set_mail_optout(s: &PgStore, invoice_id: i64, on: bool) -> C
 }
 
 pub(crate) async fn mail_optout(s: &PgStore, invoice_id: i64) -> ClResult<bool> {
-	let on: Option<i64> = sqlx::query_scalar("SELECT mail_optout FROM invoices WHERE id = $1")
+	let on: Option<bool> = sqlx::query_scalar("SELECT mail_optout FROM invoices WHERE id = $1")
 		.bind(invoice_id)
 		.fetch_optional(&mut *s.reader().await?)
 		.await
 		.db()?;
-	Ok(on.unwrap_or(0) != 0)
+	Ok(on.unwrap_or(false))
 }
 
 fn problem_row(row: &PgRow) -> ClResult<(i64, MailProblem)> {

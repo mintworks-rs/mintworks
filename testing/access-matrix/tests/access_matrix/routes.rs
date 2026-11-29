@@ -332,6 +332,12 @@ pub fn routes() -> Vec<RouteSpec> {
 			.scope("invoice")
 			.gated()
 			.obj(K::IssuedInvoice),
+		// invoice::operator (unscoped)
+		r(M::GET, "/api/admin/invoices", Operator).gated().lists(K::DraftInvoice),
+		r(M::GET, "/api/admin/invoices/{uid}", Operator).gated().obj(K::DraftInvoice),
+		r(M::GET, "/api/admin/invoices/{uid}/pdf", Operator)
+			.gated()
+			.obj(K::IssuedInvoice),
 		r(M::GET, "/api/invoices/{uid}/plan", SellerAdmin)
 			.scope("invoice")
 			.gated()
@@ -541,7 +547,7 @@ pub fn routes() -> Vec<RouteSpec> {
 			.stepup()
 			.gated()
 			.obj(K::Seller),
-		// billing::public / org / operator
+		// billing::public / org / operator (unscoped)
 		r(M::POST, "/api/webhook/{provider}", Public).scope("billing").obj(K::Provider),
 		r(M::POST, "/api/invoices/{uid}/pay", OrgMember)
 			.scope("billing")
@@ -559,20 +565,21 @@ pub fn routes() -> Vec<RouteSpec> {
 			.gated()
 			.obj(K::Payment),
 		r(M::GET, "/api/payment-providers", Authenticated).scope("billing").gated(),
+		r(M::GET, "/api/admin/payments", Operator).gated().lists(K::Payment),
+		r(M::POST, "/api/admin/invoices/{uid}/refresh", Operator)
+			.gated()
+			.obj(K::DraftInvoice),
 		r(M::POST, "/api/admin/payments", Operator)
 			.stepup()
-			.scope("billing")
 			.gated()
 			.body(manual_payment_body),
 		r(M::POST, "/api/admin/payments/{uid}/allocations", Operator)
 			.stepup()
-			.scope("billing")
 			.gated()
 			.obj(K::Payment)
 			.body(allocation_body),
 		r(M::POST, "/api/admin/payments/{uid}/refund", Operator)
 			.stepup()
-			.scope("billing")
 			.gated()
 			.obj(K::Payment),
 		// pdf::routes (not consent-gated)

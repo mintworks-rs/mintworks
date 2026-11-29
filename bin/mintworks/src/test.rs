@@ -443,7 +443,7 @@ async fn seed(app: &App, store: &dyn FrameworkStore) -> ClResult<Json> {
 	for kind in gating.iter().chain(required) {
 		let sql = "INSERT INTO consents
 		   (account_id, kind, legal_doc_id, doc_version, doc_sha256, granted, at)
-		 SELECT a.id, d.kind, d.id, d.version, d.sha256, 1, 0
+		 SELECT a.id, d.kind, d.id, d.version, d.sha256, TRUE, 0
 		   FROM accounts a, legal_docs d
 		  WHERE a.uid = 'acc_01JCZ5X8K9N7QW3M6R2T4V8Y0A'
 		    AND d.id = (SELECT p.id FROM legal_docs p WHERE p.kind = d.kind
@@ -492,7 +492,8 @@ async fn token(app: &App, org: &str) -> ClResult<String> {
 	jsonwebtoken::encode(
 		&jsonwebtoken::Header::default(),
 		&claims,
-		&jsonwebtoken::EncodingKey::from_secret(&key),
+		&jsonwebtoken::EncodingKey::from_secret(&key)
+			.map_err(|e| Error::internal(format!("minting the test token: {e}")))?,
 	)
 	.map_err(|e| Error::internal(format!("minting the test token: {e}")))
 }

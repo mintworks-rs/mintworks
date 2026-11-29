@@ -240,7 +240,7 @@ pub const ROWS: &[Row] = &[
 	row("CU-79", "key_revoked", "GET /api/auth/me", None, KEY_REVOKED, "liveness precedes scope (D-2 order)"),
 	row("CU-80", "key_a_all", "GET /api/invoices/{uid}", canon(DraftInvoice, OB), NOTFOUND, "cross-tenant"),
 	row("CU-81", "key_operator", "GET /api/admin/subscriptions", None, SCOPE, "an unscoped operator route"),
-	row("CU-82", "key_operator", "POST /api/admin/payments", None, IMPOSSIBLE, "a root admin's key is operator-grade, but a key never satisfies step-up (api-surface §API keys)"),
+	row("CU-82", "key_operator", "POST /api/admin/payments", None, SCOPE, "the scope check precedes step-up on an unscoped bundle"),
 	row("CU-83", "key_a_all", "POST /api/api-keys", None, SCOPE, "a key cannot mint a key (unscoped)"),
 	// 9. List visibility
 	row("CU-84", "member_a1", "GET /api/invoices", new(DraftInvoice, A1), ALLOW, "workspace filter: A1's own invoices (§invoices)").listed(true),
@@ -358,6 +358,17 @@ pub const ROWS: &[Row] = &[
 	row("CU-189", "operator", "POST /api/admin/nav-submissions/{uid}/resolve", new(IssuedInvoice, A), NOTFOUND, "no filing to resolve (design §12, `NONE`)"),
 	row("CU-190", "impersonation", "POST /api/invoices/{uid}/nav/confirm-ours", new(IssuedInvoice, A), FORBIDDEN, "only the target's role applies, and it is MEMBER; level precedes step-up"),
 	row("CU-191", "impersonation", "POST /api/invoices/{uid}/nav/acknowledge", new(IssuedInvoice, A), FORBIDDEN, "only the target's role applies, and it is MEMBER; level precedes step-up"),
+	row("CU-192", "impersonation", "GET /api/admin/invoices", None, FORBIDDEN, "operator routes re-read the target's root membership (§1.8)"),
+	row("CU-193", "key_operator", "GET /api/admin/invoices", None, SCOPE, "an unscoped operator route"),
+	row("CU-194", "impersonation", "GET /api/admin/invoices/{uid}", new(IssuedInvoice, A), FORBIDDEN, "operator routes re-read the target's root membership (§1.8)"),
+	row("CU-195", "key_operator", "GET /api/admin/invoices/{uid}", new(IssuedInvoice, A), SCOPE, "an unscoped operator route"),
+	row("CU-196", "impersonation", "GET /api/admin/invoices/{uid}/pdf", new(IssuedInvoice, A), FORBIDDEN, "operator routes re-read the target's root membership (§1.8)"),
+	row("CU-197", "key_operator", "GET /api/admin/invoices/{uid}/pdf", new(IssuedInvoice, A), SCOPE, "an unscoped operator route"),
+	row("CU-198", "impersonation", "POST /api/admin/invoices/{uid}/refresh", new(IssuedInvoice, A), FORBIDDEN, "operator routes re-read the target's root membership (§1.8)"),
+	row("CU-199", "key_operator", "POST /api/admin/invoices/{uid}/refresh", new(IssuedInvoice, A), SCOPE, "an unscoped operator route"),
+	row("CU-200", "impersonation", "GET /api/admin/payments", None, FORBIDDEN, "operator routes re-read the target's root membership (§1.8)"),
+	row("CU-201", "key_operator", "GET /api/admin/payments", None, SCOPE, "an unscoped operator route"),
+	row("CU-202", "impersonation", "POST /api/admin/payments", None, FORBIDDEN, "level precedes step-up (D-2)"),
 ];
 
 /// What a row's object resolved to.

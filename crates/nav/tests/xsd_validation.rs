@@ -104,7 +104,8 @@ pub fn validate(xml: &str, schema: &str) -> Result<(), String> {
 	let _guard = LIBXML.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
 	let path = resolvable_schema_dir().join(schema);
-	let mut parser = SchemaParserContext::from_file(path.to_str().unwrap());
+	let mut parser = SchemaParserContext::try_from_file(path.to_str().unwrap())
+		.map_err(|errs| format!("{schema} did not open:\n{}", render(&errs)))?;
 	let mut validator = SchemaValidationContext::from_parser(&mut parser)
 		.map_err(|errs| format!("{schema} did not compile:\n{}", render(&errs)))?;
 	let doc = Parser::default()
@@ -603,7 +604,9 @@ impl Drop for EnvelopeDb {
 }
 
 /// The six `nav.software_*` keys `invoiceApi.xsd` requires, all populated.
-const SOFTWARE_SETTINGS: [(&str, &str); 6] = [
+const SOFTWARE_SETTINGS: [(&str, &str); 7] = [
+	// The deployment seller's login: `auth::login_of` reads it here, never off the row.
+	("nav.login", "tesztuser"),
 	("nav.software_id", "HU12345678MINTWRKS"),
 	("nav.software_name", "Mintworks"),
 	("nav.software_operation", "LOCAL_SOFTWARE"),

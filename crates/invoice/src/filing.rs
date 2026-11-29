@@ -39,6 +39,16 @@ pub struct FilingSummary {
 pub trait FilingProbe: Send + Sync + 'static {
 	async fn filing(&self, ctx: &Ctx, invoice_uid: &str) -> ClResult<Option<FilingSummary>>;
 
+	/// [`Self::filing`] of any org's invoice; refuses anyone but an operator.
+	/// Default: no filing, as readers treat any probe miss.
+	async fn operator_filing(
+		&self,
+		_ctx: &Ctx,
+		_invoice_uid: &str,
+	) -> ClResult<Option<FilingSummary>> {
+		Ok(None)
+	}
+
 	/// Whether the seller (`sellers.id`) files with NAV at all. `false` lets a storno through
 	/// with no filing to wait for: a seller that never connected has none coming.
 	async fn files(&self, seller_id: i64) -> ClResult<bool>;

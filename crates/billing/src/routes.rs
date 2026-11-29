@@ -218,6 +218,20 @@ fn hydrate_all(
 		.collect()
 }
 
+/// [`hydrate_all`] with each payment's buyer org attached.
+fn hydrate_operator(
+	rows: Vec<Payment>,
+	allocations: Vec<crate::store::PaymentAllocation>,
+	buyers: &HashMap<i64, mintworks_invoice::store::Buyer>,
+) -> Vec<OperatorPaymentView> {
+	let orgs: Vec<i64> = rows.iter().map(|p| p.org_id).collect();
+	hydrate_all(rows, allocations)
+		.into_iter()
+		.zip(orgs)
+		.map(|(payment, org)| OperatorPaymentView { payment, buyer_org: buyers.get(&org).cloned() })
+		.collect()
+}
+
 async fn pay(
 	State(app): State<App>,
 	ctx: Ctx,
@@ -240,11 +254,8 @@ async fn pay(
 	Ok((StatusCode::CREATED, Json(PayResponse { payment, redirect_url })))
 }
 
-async fn list(
-	State(app): State<App>,
-	ctx: Ctx,
-	Query(q): Query<ListQuery>,
-) -> ClResult<Json<Page<PaymentView>>> {
+/// The [`ListQuery`] as a store filter, and its clamped limit.
+fn payment_filter(q: &ListQuery) -> ClResult<(crate::store::PaymentFilter<'_>, i64)> {
 	let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 	// Mapped here, not in `FromStr`: this is the one place the value is client text, and
 	// `PaymentState::FromStr` answers `Error::internal` — a 500 on a typed query string.
@@ -263,13 +274,67 @@ async fn list(
 		received_from: q.received_from,
 		received_to: q.received_to,
 	};
-	let (rows, allocations) = allocate::list(&app, &ctx, &filter).await?;
-	// The `uid`, never `p.id`: ids are global rather than per org, so a sequential cursor
-	// handed any org a cross-org row-volume oracle (`mintworks_core::ids`).
-	let next_cursor = (i64::try_from(rows.len()).unwrap_or(i64::MAX) == limit)
+	Ok((filter, limit))
+}
+
+/// The `uid`, never `p.id`: ids are global rather than per org, so a sequential cursor handed
+/// any org a cross-org row-volume oracle (`mintworks_core::ids`).
+fn next_cursor(rows: &[Payment], limit: i64) -> Option<String> {
+	(i64::try_from(rows.len()).unwrap_or(i64::MAX) == limit)
 		.then(|| rows.last().map(|p| p.uid.to_string()))
-		.flatten();
+		.flatten()
+}
+
+async fn list(
+	State(app): State<App>,
+	ctx: Ctx,
+	Query(q): Query<ListQuery>,
+) -> ClResult<Json<Page<PaymentView>>> {
+	let (filter, limit) = payment_filter(&q)?;
+	let (rows, allocations) = allocate::list(&app, &ctx, &filter).await?;
+	let next_cursor = next_cursor(&rows, limit);
 	Ok(Json(Page { items: hydrate_all(rows, allocations), next_cursor }))
+}
+
+/// `GET /api/admin/payments`: `org`, a buyer org uid, beside [`ListQuery`]. A second extractor
+/// rather than `#[serde(flatten)]`, which turns every urlencoded value into a string and fails
+/// the numeric fields.
+#[derive(Debug, Default, Deserialize)]
+pub struct OrgQuery {
+	#[serde(default)]
+	pub org: Option<OrgId>,
+}
+
+/// A payment in the operator's cross-org list, with the org that paid it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorPaymentView {
+	#[serde(flatten)]
+	pub payment: PaymentView,
+	pub buyer_org: Option<mintworks_invoice::store::Buyer>,
+}
+
+async fn operator_list(
+	State(app): State<App>,
+	ctx: Ctx,
+	Query(q): Query<ListQuery>,
+	Query(OrgQuery { org }): Query<OrgQuery>,
+) -> ClResult<Json<Page<OperatorPaymentView>>> {
+	let (filter, limit) = payment_filter(&q)?;
+	let (rows, allocations, buyers) =
+		allocate::operator_list(&app, &ctx, org.as_ref(), &filter).await?;
+	let next_cursor = next_cursor(&rows, limit);
+	Ok(Json(Page { items: hydrate_operator(rows, allocations, &buyers), next_cursor }))
+}
+
+/// `POST /api/admin/invoices/{uid}/refresh`
+async fn operator_refresh(
+	State(app): State<App>,
+	ctx: Ctx,
+	Path(uid): Path<InvoiceId>,
+) -> ClResult<Json<Page<allocate::RefreshedPayment>>> {
+	let items = allocate::operator_refresh_invoice(&app, &ctx, &uid).await?;
+	Ok(Json(Page { items, next_cursor: None }))
 }
 
 async fn get_payment(
@@ -426,7 +491,8 @@ pub fn org_manage(gate: &RouteGate) -> Router<App> {
 /// handles directly is still gated.
 pub fn operator(gate: &RouteGate) -> Router<App> {
 	let bundle = Router::new()
-		.route("/api/admin/payments", post(manual))
+		.route("/api/admin/payments", post(manual).get(operator_list))
+		.route("/api/admin/invoices/{uid}/refresh", post(operator_refresh))
 		.route("/api/admin/payments/{uid}/allocations", post(add_allocation))
 		.route("/api/admin/payments/{uid}/refund", post(refund))
 		.layer(axum::middleware::from_fn_with_state(
