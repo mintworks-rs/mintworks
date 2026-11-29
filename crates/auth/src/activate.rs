@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use mintworks_core::ctx::Ctx;
 
-use crate::org::MemberRoles;
+use crate::org::{AccountRoles, MemberRoles};
 use crate::service_api::Auth;
 use crate::store::{Account, AccountStatus, AuthStore, OrgKind, Role};
 use crate::{pow, register, routes, token};
@@ -120,6 +120,9 @@ pub(crate) async fn redeem(
 	if let Some((r, _)) = admitted.as_ref().filter(|(r, _)| r.ref_type == "org_invite") {
 		joined = join(&app, store.as_ref(), r, &account).await?;
 	}
+	if let Some((r, _)) = admitted.as_ref().filter(|(r, _)| r.ref_type == "role_invite") {
+		grant_invited_role(&app, store.as_ref(), r, &account).await?;
+	}
 
 	// `false` means the account was not `PENDING` any more: the token verified against a
 	// status that has since moved on, so it is spent.
@@ -180,8 +183,9 @@ pub(crate) async fn personal_org(store: &dyn AuthStore, account_id: i64) -> ClRe
 /// Judges the account's pending ref under `auth.registration` and redeems it into
 /// `personal_id`. `open` admits without a ref and drops a spent one or a non-admitting type
 /// (a coupon is never spent at activation) but admits an app-defined type with
-/// `params.admits`; `invite` needs a `signup`, an `org_invite` or a
-/// root-owned `affiliate` with `params.admits`; `closed` only an `org_invite`.
+/// `params.admits`; `invite` needs a `signup`, an `org_invite`, a root `role_invite` or a
+/// root-owned `affiliate` with `params.admits`; `closed` only an `org_invite` or a root
+/// `role_invite`.
 async fn admit(
 	app: &App,
 	store: &dyn AuthStore,
@@ -258,7 +262,8 @@ pub(crate) fn invite_expired() -> Error {
 /// Whether `r`'s type admits a registration under `mode`. Any org admin mints affiliates, so
 /// `params.admits` counts only on the operator's own (`root`).
 pub(crate) fn admits(mode: &str, root: i64, r: &Ref) -> bool {
-	let invite = r.ref_type == "org_invite";
+	// A `role_invite` only ever comes from `Auth::invite_account_role`, on the operator's org.
+	let invite = r.ref_type == "org_invite" || (r.ref_type == "role_invite" && r.org_id == root);
 	match mode {
 		"closed" => invite,
 		"invite" => {
@@ -270,11 +275,21 @@ pub(crate) fn admits(mode: &str, root: i64, r: &Ref) -> bool {
 		}
 		_ => {
 			invite || r.ref_type == "signup" || r.ref_type == "affiliate" || {
-				!matches!(r.ref_type.as_str(), "coupon" | "signup" | "org_invite" | "affiliate")
-					&& r.params.get("admits") == Some(&json!(true))
+				!matches!(
+					r.ref_type.as_str(),
+					"coupon" | "signup" | "org_invite" | "role_invite" | "affiliate"
+				) && r.params.get("admits") == Some(&json!(true))
 			}
 		}
 	}
+}
+
+pub(crate) fn invite_email() -> Error {
+	Error::coded(
+		StatusCode::FORBIDDEN,
+		"E-AUTH-INVITE-EMAIL",
+		"this invitation is addressed to another account",
+	)
 }
 
 pub(crate) fn invite_required() -> Error {
@@ -324,6 +339,66 @@ pub(crate) async fn join(
 		return Err(Error::conflict("the owner's role cannot be changed"));
 	}
 	Ok(Some(org.uid))
+}
+
+/// The account role a `role_invite` carries (`params.accountRole`), granted by the ref's minter.
+/// A missing or undeclared role, another email, or a minter no longer an operator grants
+/// nothing (logged); the account still activates, as its admission was valid at the mint.
+async fn grant_invited_role(
+	app: &App,
+	store: &dyn AuthStore,
+	r: &Ref,
+	account: &Account,
+) -> ClResult<()> {
+	let skip = |reason: &str| {
+		tracing::warn!(
+			r#ref = r.uid.as_str(),
+			account = account.uid.as_str(),
+			reason,
+			"role_invite not honoured"
+		);
+		Ok(())
+	};
+	let Some(role) = r.params.get("accountRole").and_then(Value::as_str) else {
+		return skip("no accountRole");
+	};
+	if !AccountRoles::declared(app, role) {
+		return skip("undeclared role");
+	}
+	if r.email.as_deref() != Some(account.email.as_str()) {
+		return skip("email mismatch");
+	}
+	// The `require_operator` rule (ADMIN+ on root), re-checked: a demoted operator's
+	// outstanding invite must not still grant.
+	let granted_by = match r.created_by {
+		Some(id) => {
+			let root = app.store.root_org_id().await?;
+			if store.membership_role(root, id).await?.is_none_or(|k| k < Role::Admin) {
+				return skip("minter no longer an operator");
+			}
+			store.account_by_id(id).await?.map(|a| a.uid)
+		}
+		None => None,
+	};
+	if store
+		.set_account_role(&account.uid, role, true, granted_by.as_ref(), Timestamp::now())
+		.await?
+	{
+		mintworks_core::audit::log(
+			&app.store,
+			&Ctx::public("auth.activate").as_user(account.id),
+			"account",
+			Some(account.uid.as_str()),
+			"ACCOUNT_ROLE_GRANTED",
+			Some(json!({
+				"role": role,
+				"ref": r.uid.as_str(),
+				"grantedBy": granted_by.as_ref().map(mintworks_core::ids::AccountId::as_str),
+			})),
+		)
+		.await;
+	}
+	Ok(())
 }
 
 /// `POST /api/auth/resend-activation`. Always `204`, whatever the address, so it cannot be

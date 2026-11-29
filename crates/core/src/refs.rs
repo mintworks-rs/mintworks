@@ -202,9 +202,9 @@ pub fn validate_slug(raw: &str) -> ClResult<String> {
 	Ok(s)
 }
 
-/// Ref types only their own crate mints, through its own authorization: `signup` and
-/// `org_invite` in `mintworks-auth`, `invoice_download` in `mintworks-invoice`.
-pub const RESERVED_TYPES: &[&str] = &["signup", "org_invite", "invoice_download"];
+/// Ref types only their own crate mints, through its own authorization: `signup`,
+/// `org_invite` and `role_invite` in `mintworks-auth`, `invoice_download` in `mintworks-invoice`.
+pub const RESERVED_TYPES: &[&str] = &["signup", "org_invite", "role_invite", "invoice_download"];
 
 /// 12 Crockford base32 chars: the random tail of a fresh ULID (its first 10 are the clock).
 fn random_code() -> String {

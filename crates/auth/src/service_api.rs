@@ -81,6 +81,15 @@ use crate::{
 };
 use webauthn_rs::prelude::PublicKeyCredential;
 
+/// What [`Auth::invite_account_role`] did: granted the role to an existing account, or mailed
+/// a `role_invite` to an unregistered address.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InviteOutcome {
+	Granted,
+	Invited,
+}
+
 /// What [`Auth::org_by_slug`] reveals: no more than a public landing page would.
 #[derive(Debug, serde::Serialize)]
 pub struct OrgPublic {
@@ -476,7 +485,8 @@ impl Auth {
 	/// # Errors
 	/// `403 E-AUTH-CLOSED` under `auth.registration = closed`, `403 E-AUTH-INVITE-REQUIRED`
 	/// under `invite`, when no ref is given or the given one is unknown, spent or of a type the
-	/// mode does not admit. An addressed ref does not restrict the registering email.
+	/// mode does not admit. An addressed ref does not restrict the registering email, except a
+	/// usable `role_invite`: `403 E-AUTH-INVITE-EMAIL` for any other address, as it carries a privilege.
 	pub async fn register(&self, ctx: &Ctx, req: &Registration) -> ClResult<()> {
 		let mode = Self::registration_mode(&self.app).await?;
 		let refused = || activate::refusal(&mode);
@@ -547,6 +557,12 @@ impl Auth {
 				let ok = r.as_ref().is_some_and(|r| activate::admits_now(&mode, root, r));
 				if !ok && let Some(e) = refused() {
 					return Err(e);
+				}
+				if ok
+					&& r.as_ref().is_some_and(|r| {
+						r.ref_type == "role_invite" && r.email.as_deref() != Some(email.as_str())
+					}) {
+					return Err(activate::invite_email());
 				}
 				r.map(|r| r.id)
 			}
@@ -1421,6 +1437,31 @@ impl Auth {
 		// check, so a non-admin hammering the route still burns it — which is why it is not the
 		// 3/h/ip `register` bucket self-service registration uses.
 		let (admin, org, _role) = self.admin_of(ctx).await?;
+		self.invite_member(ctx, &admin, &org, email, role).await
+	}
+
+	/// [`Auth::add_member`] into the named org rather than the active one: effective `ADMIN` on
+	/// `org_uid` ([`Auth::admin_on`]). `POST /api/orgs/{uid}/members`.
+	pub async fn add_member_on(
+		&self,
+		ctx: &Ctx,
+		org_uid: &OrgId,
+		email: &str,
+		role: Role,
+	) -> ClResult<()> {
+		let org = self.admin_on(ctx, org_uid).await?;
+		let admin = self.actor_account(ctx).await?;
+		self.invite_member(ctx, &admin, &org, email, role).await
+	}
+
+	async fn invite_member(
+		&self,
+		ctx: &Ctx,
+		admin: &Account,
+		org: &Org,
+		email: &str,
+		role: Role,
+	) -> ClResult<()> {
 		// A personal org has exactly one membership, and `export_account`/`anonymize_account`
 		// scope by `kind = 'P'` on that basis: a second member would land in the owner's GDPR
 		// export and erasure. `set_member_role`/`remove_member` close the same invariant.
@@ -1445,25 +1486,33 @@ impl Auth {
 			expires_at: Some(Timestamp(Timestamp::now().0 + ttl * 86_400)),
 			..CreateRef::default()
 		};
-		let r = self.mint_gated(ctx, &req).await?;
+		// `mint` files the ref on `ctx.org()`: the named org, not necessarily the active one.
+		let r = self.mint_gated(&ctx.clone().with_org(org.id), &req).await?;
 		let mail = SendEmail {
 			to: email,
 			template: "org_invite".to_owned(),
 			// The inviter's: the invitee has no stated preference yet.
 			lang: admin.locale.clone(),
 			vars: json!({
-				"inviter": register::display_name(&admin),
+				"inviter": register::display_name(admin),
 				"org_name": org.name,
-				"link": format!(
-					"{}/invite/{}",
-					self.app.config.base_url.trim_end_matches('/'),
-					r.code
-				),
+				"link": self.link(&format!("/invite/{}", r.code)),
 			}),
 			..Default::default()
 		};
-		// Logged, not propagated: a 500 would hide a minted invitation, which the admin can
-		// see in `GET /api/org/invites` and revoke.
+		let detail = json!({ "org": org.uid.as_str(), "role": role.as_str() });
+		self.send_invite(ctx, &r, mail, "MEMBER_INVITED", detail).await;
+		Ok(())
+	}
+
+	/// `{base_url}{path}`, the link shape every auth mail uses.
+	fn link(&self, path: &str) -> String {
+		format!("{}{path}", self.app.config.base_url.trim_end_matches('/'))
+	}
+
+	/// Queues an invitation mail for `r` and audits `action` on the ref. The mail failure is
+	/// logged, not propagated: the ref is minted either way and can be seen and revoked.
+	async fn send_invite(&self, ctx: &Ctx, r: &Ref, mail: SendEmail, action: &str, detail: Value) {
 		if let Err(e) = mintworks_email::job::enqueue(&self.app.store, &mail).await {
 			tracing::error!(error = %e, r#ref = r.uid.as_str(), "could not queue the invitation mail");
 		}
@@ -1472,11 +1521,10 @@ impl Auth {
 			ctx,
 			"ref",
 			Some(r.uid.as_str()),
-			"MEMBER_INVITED",
-			Some(json!({ "org": org.uid.as_str(), "role": role.as_str() })),
+			action,
+			Some(detail),
 		)
 		.await;
-		Ok(())
 	}
 
 	/// `POST /api/org/invites/{code}/accept`: an existing account redeems an `org_invite`
@@ -1493,11 +1541,7 @@ impl Auth {
 			.filter(|r| r.ref_type == "org_invite")
 			.ok_or(Error::NotFound)?;
 		if r.email.as_deref().is_some_and(|e| e != account.email) {
-			return Err(Error::coded(
-				StatusCode::FORBIDDEN,
-				"E-AUTH-INVITE-EMAIL",
-				"this invitation is addressed to another account",
-			));
+			return Err(activate::invite_email());
 		}
 		// Before the redeem, so the owner's refused join does not spend the invite.
 		if store.membership_role(r.org_id, account.id).await? == Some(Role::Owner) {
@@ -1955,6 +1999,66 @@ impl Auth {
 		)
 		.await;
 		Ok(())
+	}
+
+	/// Invite `email` to the declared account role `role` — operator or System only, refused
+	/// while impersonating. A registered address (not anonymized; `PENDING` and `SUSPENDED`
+	/// included) is granted the role at once (`granted`, no mail); it is usable only once the
+	/// address owner activates. Otherwise a single-use, email-bound `role_invite` is minted on the
+	/// ROOT org (`auth.invite_ttl_days`) and mailed as `{base}/register?ref={code}` (`invited`);
+	/// activating an account registered with it grants the role while the minter is still an
+	/// operator.
+	///
+	/// # Errors
+	/// `E-AUTH-APP-ROLE` for an undeclared name, `E-CORE-VALIDATION` for a malformed address.
+	pub async fn invite_account_role(
+		&self,
+		ctx: &Ctx,
+		email: &str,
+		role: &str,
+	) -> ClResult<InviteOutcome> {
+		refuse_impersonation(ctx)?;
+		require_operator(&self.app, ctx).await?;
+		if !AccountRoles::declared(&self.app, role) {
+			return Err(unknown_app_role());
+		}
+		let email = email.trim().to_lowercase();
+		register::validate(&email)?;
+		let store = self.store()?;
+		let existing = store.account_by_email(&email).await?;
+		if let Some(target) = existing.filter(|a| a.status != AccountStatus::Anonymized) {
+			self.set_account_role(ctx, &target.uid, role, true).await?;
+			return Ok(InviteOutcome::Granted);
+		}
+		let root = self.app.store.root_org_id().await?;
+		let ttl = self.app.settings.int("auth.invite_ttl_days").await?;
+		let req = CreateRef {
+			ref_type: "role_invite".to_owned(),
+			email: Some(email.clone()),
+			params: Some(json!({ "accountRole": role })),
+			uses_left: Some(1),
+			expires_at: Some(Timestamp(Timestamp::now().0 + ttl * 86_400)),
+			..CreateRef::default()
+		};
+		// Not `mint_gated`: an operator's grant is not an invite quota's business.
+		let r = Refs::from_app(&self.app)?.mint(&ctx.clone().with_org(root), &req).await?;
+		let inviter = match ctx.actor.account_id() {
+			Some(id) => store.account_by_id(id).await?,
+			None => None,
+		};
+		let mail = SendEmail {
+			to: email,
+			template: "role_invite".to_owned(),
+			lang: inviter.as_ref().map_or_else(|| DEFAULT_LOCALE.to_owned(), |a| a.locale.clone()),
+			vars: json!({
+				"inviter": inviter.as_ref().map(register::display_name),
+				"role": role,
+				"link": self.link(&format!("/register?ref={}", r.code)),
+			}),
+			..Default::default()
+		};
+		self.send_invite(ctx, &r, mail, "ROLE_INVITED", json!({ "role": role })).await;
+		Ok(InviteOutcome::Invited)
 	}
 
 	/// The account roles `account` holds, sorted; `None` reads the caller's own, so `System`

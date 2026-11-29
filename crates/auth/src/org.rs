@@ -286,6 +286,19 @@ pub async fn add_member(
 	Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /api/orgs/{uid}/members` — `ADMIN` on that org, active or not. Otherwise
+/// [`add_member`]: `204`, no body.
+pub async fn add_member_on(
+	State(app): State<App>,
+	Path(uid): Path<String>,
+	ctx: Ctx,
+	Json(req): Json<InviteRequest>,
+) -> ClResult<StatusCode> {
+	let uid = OrgId::parse(&uid).map_err(|_| Error::NotFound)?;
+	Auth::new(app).add_member_on(&ctx, &uid, &req.email, req.role).await?;
+	Ok(StatusCode::NO_CONTENT)
+}
+
 /// `GET /api/org/invites` — org-admin. The org's `org_invite` refs.
 pub async fn invites(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Items<Ref>>> {
 	Ok(Json(Items { items: Auth::new(app).invites(&ctx).await? }))

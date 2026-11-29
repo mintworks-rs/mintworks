@@ -22,7 +22,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use mintworks_auth::consent::PublishLegalDoc;
-use mintworks_auth::service_api::{Auth, ConsentGrant, Credentials, LoginOutcome, Registration};
+use mintworks_auth::service_api::{
+	Auth, ConsentGrant, Credentials, InviteOutcome, LoginOutcome, Registration,
+};
 use mintworks_auth::store::{
 	AccountStatus, AuthStore, NewAccount, NewApiKey, NewTotpCredential, NewWebauthnCredential,
 	OrgKind, OrgStatus, Role,
@@ -7934,6 +7936,207 @@ async fn an_account_role_is_granted_only_by_an_operator_or_system_and_audits_onl
 	assert_eq!(actions, ["ACCOUNT_ROLE_GRANTED", "ACCOUNT_ROLE_REVOKED"]);
 	let detail: serde_json::Value = serde_json::from_str(&audits[0].1).unwrap();
 	assert_eq!(detail, serde_json::json!({ "role": "teacher" }));
+}
+
+/// The `link` var of the newest queued `SEND_EMAIL` with `template`.
+async fn queued_mail_link(store: &SqliteStore, template: &str) -> String {
+	let payloads: Vec<String> =
+		sqlx::query_scalar("SELECT payload FROM jobs WHERE kind = 'SEND_EMAIL' ORDER BY id DESC")
+			.fetch_all(store.read_pool())
+			.await
+			.unwrap();
+	payloads
+		.iter()
+		.map(|p| serde_json::from_str::<serde_json::Value>(p).unwrap())
+		.find(|m| m["template"] == template)
+		.and_then(|m| m["vars"]["link"].as_str().map(str::to_owned))
+		.expect("no such mail queued")
+}
+
+/// An unregistered address gets an email-bound `role_invite`; registering with it under any
+/// mode but by that address only, then activating, grants the role. A registered address is
+/// granted at once. Only an operator or System invites, and only to a declared role.
+#[tokio::test]
+async fn a_role_invite_grants_the_account_role_at_activation() {
+	let db = TmpDb::new("role-invite");
+	let (app, store) = account_roles_setup(&db).await;
+	publish_legal(&store, LegalKind::Tos, "1").await;
+	publish_legal(&store, LegalKind::Privacy, "1").await;
+	let auth = Auth::new(app.clone());
+	let boss = account(&store, "boss@e.st").await;
+	let op = make_operator(&store, &boss).await;
+	let a = account(&store, "a@e.st").await;
+
+	let err = auth.invite_account_role(&ctx_for(&a), "new@e.st", "teacher").await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+	let err = auth.invite_account_role(&op, "new@e.st", "student").await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-APP-ROLE");
+	let err = auth.invite_account_role(&op, "not-an-address", "teacher").await.unwrap_err();
+	assert_eq!(err.parts().0, StatusCode::BAD_REQUEST);
+
+	let out = auth.invite_account_role(&op, " A@e.st ", "teacher").await.unwrap();
+	assert_eq!(out, InviteOutcome::Granted);
+	assert_eq!(auth.account_roles(&ctx_for(&a), None).await.unwrap(), ["teacher"]);
+
+	// A PENDING account is granted at once; the role is usable once it activates.
+	app.settings.set("auth.registration", "open", None).await.unwrap();
+	auth.register(&Ctx::system("test"), &signup_with("pend@e.st", None))
+		.await
+		.unwrap();
+	let out = auth.invite_account_role(&op, "pend@e.st", "teacher").await.unwrap();
+	assert_eq!(out, InviteOutcome::Granted);
+	let token = link_from_queued_mail(&app, &store, "activation_link").await;
+	auth.activate(&Ctx::system("test"), &token, Some(PASSWORD.to_owned()))
+		.await
+		.unwrap();
+	let pend = store.account_by_email("pend@e.st").await.unwrap().unwrap();
+	assert_eq!(auth.account_roles(&ctx_for(&pend), None).await.unwrap(), ["teacher"]);
+
+	for mode in ["open", "closed", "invite"] {
+		app.settings.set("auth.registration", mode, None).await.unwrap();
+		let email = format!("{mode}@e.st");
+		let out = auth.invite_account_role(&op, &email, "teacher").await.unwrap();
+		assert_eq!(out, InviteOutcome::Invited);
+		let link = queued_mail_link(&store, "role_invite").await;
+		let code = link.split_once("/register?ref=").expect("a register link").1;
+
+		let err = auth
+			.register(&Ctx::system("test"), &signup_with("other@e.st", Some(code)))
+			.await
+			.unwrap_err();
+		assert_eq!(err.parts(), (StatusCode::FORBIDDEN, "E-AUTH-INVITE-EMAIL"), "{mode}");
+		assert!(store.account_by_email("other@e.st").await.unwrap().is_none());
+
+		// Upper-cased: the binding compares the normalised address.
+		auth.register(&Ctx::system("test"), &signup_with(&email.to_uppercase(), Some(code)))
+			.await
+			.unwrap();
+		let token = link_from_queued_mail(&app, &store, "activation_link").await;
+		auth.activate(&Ctx::system("test"), &token, Some(PASSWORD.to_owned()))
+			.await
+			.unwrap();
+		let invitee = store.account_by_email(&email).await.unwrap().unwrap();
+		assert_eq!(auth.account_roles(&ctx_for(&invitee), None).await.unwrap(), ["teacher"]);
+
+		// A spent invite is a dead code like any other, not someone else's invitation.
+		if mode == "closed" {
+			let err = auth
+				.register(&Ctx::system("test"), &signup_with("late@e.st", Some(code)))
+				.await
+				.unwrap_err();
+			assert_eq!(err.parts().1, "E-AUTH-CLOSED");
+		}
+	}
+	let by_ref = role_audits(&store)
+		.await
+		.iter()
+		.map(|(_, d)| serde_json::from_str::<serde_json::Value>(d).unwrap())
+		.filter(|d| d["role"] == "teacher" && d["ref"].is_string())
+		.count();
+	assert_eq!(by_ref, 3, "every activation grant is audited");
+
+	// Not mintable through `POST /api/refs`, even by an operator on the ROOT org.
+	let root = store.root_org_id().await.unwrap();
+	let req = mintworks_core::refs::CreateRef {
+		ref_type: "role_invite".to_owned(),
+		..Default::default()
+	};
+	let err = mintworks_core::refs::Refs::from_app(&app)
+		.unwrap()
+		.create(&op.clone().with_org(root), &req)
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-CORE-REF-TYPE");
+}
+
+/// An operator demoted after minting a `role_invite` no longer grants through it; the invitee
+/// still activates, as its admission was valid at the mint.
+#[tokio::test]
+async fn a_demoted_operators_role_invite_grants_nothing() {
+	let db = TmpDb::new("role-invite-demoted");
+	let (app, store) = account_roles_setup(&db).await;
+	publish_legal(&store, LegalKind::Tos, "1").await;
+	publish_legal(&store, LegalKind::Privacy, "1").await;
+	let auth = Auth::new(app.clone());
+	let boss = account(&store, "boss@e.st").await;
+	let op = make_operator(&store, &boss).await;
+	app.settings.set("auth.registration", "closed", None).await.unwrap();
+
+	auth.invite_account_role(&op, "new@e.st", "teacher").await.unwrap();
+	let link = queued_mail_link(&store, "role_invite").await;
+	let code = link.split_once("/register?ref=").expect("a register link").1;
+	sqlx::query(
+		"UPDATE memberships SET role = 'MEMBER'
+		 WHERE account_id = ? AND org_id = (SELECT id FROM orgs WHERE kind = 'ROOT')",
+	)
+	.bind(boss.id)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+
+	auth.register(&Ctx::system("test"), &signup_with("new@e.st", Some(code)))
+		.await
+		.unwrap();
+	let token = link_from_queued_mail(&app, &store, "activation_link").await;
+	auth.activate(&Ctx::system("test"), &token, Some(PASSWORD.to_owned()))
+		.await
+		.unwrap();
+	let invitee = store.account_by_email("new@e.st").await.unwrap().unwrap();
+	assert!(auth.account_roles(&ctx_for(&invitee), None).await.unwrap().is_empty());
+	assert!(role_audits(&store).await.is_empty());
+}
+
+/// `POST /api/orgs/{uid}/members` invites into the named org, whatever the caller's active org:
+/// a ROOT admin working in their personal org mints an `org_invite` on ROOT. A non-member is 404.
+#[tokio::test]
+async fn an_admin_invites_into_a_named_org() {
+	let db = TmpDb::new("invite-named-org");
+	let (app, store) = setup(&db).await;
+	let boss = account(&store, "boss@e.st").await;
+	make_operator(&store, &boss).await;
+	gate_satisfied(&store, &boss).await;
+	let nobody = account(&store, "nobody@e.st").await;
+	for kind in [LegalKind::Tos, LegalKind::Privacy] {
+		accept_current(&store, &nobody, kind).await;
+	}
+	let member = account(&store, "member@e.st").await;
+	for kind in [LegalKind::Tos, LegalKind::Privacy] {
+		accept_current(&store, &member, kind).await;
+	}
+	let root = store.root_org_id().await.unwrap();
+	sqlx::query(
+		"INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
+		 VALUES (?, ?, 'MEMBER', 0, 0)",
+	)
+	.bind(root)
+	.bind(member.id)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	let root_uid = store.org_by_id(root).await.unwrap().unwrap().uid;
+
+	let router = mintworks_auth::routes::authenticated()
+		.layer(axum::Extension(app.clone()))
+		.with_state(app.clone());
+	let path = format!("/api/orgs/{root_uid}/members");
+	let body = serde_json::json!({ "email": "newadmin@e.st", "role": "ADMIN" });
+
+	let token = access_token(&app, "nobody@e.st").await;
+	let (status, out) = call(&router, "POST", &path, &token, Some(body.clone())).await;
+	assert_eq!(status, StatusCode::NOT_FOUND, "{out}");
+
+	let token = access_token(&app, "member@e.st").await;
+	let (status, out) = call(&router, "POST", &path, &token, Some(body.clone())).await;
+	assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+
+	let token = access_token(&app, "boss@e.st").await;
+	let (status, out) = call(&router, "POST", &path, &token, Some(body)).await;
+	assert_eq!(status, StatusCode::NO_CONTENT, "{out}");
+	let refs = mintworks_core::refs::Refs::from_app(&app).unwrap();
+	let minted = refs.of_org(root, Some("org_invite")).await.unwrap();
+	let invite = minted.iter().find(|r| r.email.as_deref() == Some("newadmin@e.st")).unwrap();
+	assert_eq!(invite.params["role"], "ADMIN");
+	assert!(queued_mail_link(&store, "org_invite").await.ends_with(&invite.code));
 }
 
 #[tokio::test]

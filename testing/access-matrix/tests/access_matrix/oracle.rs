@@ -166,6 +166,17 @@ fn level(s: &SubjectFacts, r: &RouteSpec, o: Option<&Obj>) -> Option<&'static st
 			}
 		}
 		Level::Public | Level::Authenticated | Level::Secret => None,
+		// `admin_on` judges the named org (a fresh child of `o.org`, so the parent's effective
+		// role), whatever the acting one: a non-member, or a key bound elsewhere, is NOTFOUND.
+		Level::OrgAdmin if r.path == "/api/orgs/{uid}/members" => {
+			let Some(o) = o else { return FORBIDDEN };
+			match role(s, o.org) {
+				_ if is_key(s) => Some("E-CORE-NOTFOUND"),
+				None => Some("E-CORE-NOTFOUND"),
+				Some(r) if r >= Role::Admin => None,
+				Some(_) => FORBIDDEN,
+			}
+		}
 		// The PERSONAL org has no seller.
 		_ if s.personal && r.level == Level::SellerAdmin => Some("E-CORE-NOTFOUND"),
 		// `counts` aggregates the whole seller, so it takes Member on the seller's own org: a
@@ -245,7 +256,7 @@ fn object(s: &SubjectFacts, r: &RouteSpec, o: Option<&Obj>) -> Option<&'static s
 	if r.path == "/api/org/invites/{code}/accept" {
 		return None;
 	}
-	if matches!(r.level, Level::Operator | Level::OrgOwner) {
+	if matches!(r.level, Level::Operator | Level::OrgOwner) || r.path == "/api/orgs/{uid}/members" {
 		return None;
 	}
 	(!sees(s, r, o.org)).then_some("E-CORE-NOTFOUND")

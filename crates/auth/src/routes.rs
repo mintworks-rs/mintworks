@@ -252,6 +252,10 @@ fn consent_gated() -> Router<App> {
 				.merge(delete(org::remove_member_by_email))
 				.merge(post(org::add_member).layer(from_fn_with_state("invite", scoped_ip_mw))),
 		)
+		.route(
+			"/api/orgs/{uid}/members",
+			post(org::add_member_on).layer(from_fn_with_state("invite", scoped_ip_mw)),
+		)
 		.route("/api/org/invites", get(org::invites))
 		.route("/api/org/invites/{code}/accept", post(org::accept_invite))
 		.route(

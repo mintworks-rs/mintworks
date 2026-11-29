@@ -772,6 +772,7 @@ pub async fn main(app) {
 	app.get("/api/create-invite-code", create_invite_code);
 	app.get("/api/invite-codes", invite_codes);
 	app.get("/api/set-account-role", set_account_role);
+	app.get("/api/invite-account-role", invite_account_role);
 	app.get("/api/accounts-with-role", accounts_with_role);
 	app.get("/api/account-roles", account_roles);
 	app.get("/api/accounts", accounts);
@@ -806,6 +807,11 @@ pub async fn invite_codes(ctx, req) {
 
 pub async fn set_account_role(ctx, req) {
 	auth::set_account_role(sys::escalate(ctx)?, #{ account: "acc_01JCZ5X8K9N7QW3M6R2T4V8Y0E", role: "x", on: true }).await?;
+	#{ ok: true }
+}
+
+pub async fn invite_account_role(ctx, req) {
+	auth::invite_account_role(sys::escalate(ctx)?, #{ email: "x@e.st", role: "x" }).await?;
 	#{ ok: true }
 }
 
@@ -856,6 +862,7 @@ pub async fn org(ctx, req) {
 		"/api/create-invite-code",
 		"/api/invite-codes",
 		"/api/set-account-role",
+		"/api/invite-account-role",
 		"/api/accounts-with-role",
 		"/api/account-roles",
 		"/api/accounts",

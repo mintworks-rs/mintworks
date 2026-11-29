@@ -1752,6 +1752,26 @@ mod auth {
 		auth.set_account_role(&ctx, &account, &a.role, a.on).await.map_err(ScriptError)
 	}
 
+	#[derive(serde::Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct InviteAccountRole {
+		email: String,
+		role: String,
+	}
+
+	/// `auth::invite_account_role(ctx, #{email, role}) -> "granted" | "invited"` —
+	/// `Auth::invite_account_role`, operator or System only. A core-DB write, so it joins
+	/// `tx::with`.
+	#[rune::function]
+	pub async fn invite_account_role(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
+		tx::outside_app_tx("auth::invite_account_role")?;
+		let a: InviteAccountRole = de(&args, "auth::invite_account_role")?;
+		let (auth, ctx) = handle(&c)?;
+		drop(c);
+		not_escalated(&ctx)?;
+		out(&auth.invite_account_role(&ctx, &a.email, &a.role).await.map_err(ScriptError)?)
+	}
+
 	/// `auth::handles(ctx, [uid…]) -> [#{uid, handle}]` — `Auth::handles`, for any uid. Malformed
 	/// uids and accounts without a handle are dropped; more than 500 uids is `E-AUTH-TOO-MANY`.
 	#[rune::function]
@@ -1849,6 +1869,7 @@ mod auth {
 		m.function_meta(accounts_with_role)?;
 		m.function_meta(account_lookup)?;
 		m.function_meta(set_account_role)?;
+		m.function_meta(invite_account_role)?;
 		m.function_meta(consents)?;
 		Ok(m)
 	}

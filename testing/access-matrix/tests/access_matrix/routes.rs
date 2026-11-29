@@ -266,6 +266,11 @@ pub fn routes() -> Vec<RouteSpec> {
 		r(M::DELETE, "/api/org/members", OrgAdmin)
 			.body(|_| Some(json!({ "email": "m@matrix.invalid" })))
 			.gated(),
+		// ADMIN on the named org, not the acting one (`Auth::admin_on`): the oracle special-cases it.
+		r(M::POST, "/api/orgs/{uid}/members", OrgAdmin)
+			.body(|_| Some(json!({ "email": "m@matrix.invalid", "role": "MEMBER" })))
+			.gated()
+			.obj(K::Org),
 		r(M::GET, "/api/org/invites", OrgAdmin).gated().lists(K::Invite),
 		r(M::POST, "/api/org/invites/{code}/accept", Authenticated)
 			.gated()

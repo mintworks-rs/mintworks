@@ -1,0 +1,11 @@
+---
+layout: default
+subject: "Your invitation: {{role}}"
+---
+Hello,
+
+{{#if inviter}}{{inviter}} invited you{{else}}You are invited{{/if}} to create an account with the role {{role}}. The invitation is bound to this email address. Open this link to create your account:
+
+{{link}}
+
+If you were not expecting this invitation, simply ignore this message.
