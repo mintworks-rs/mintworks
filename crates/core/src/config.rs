@@ -55,12 +55,18 @@ impl Config {
 			db_path,
 			data_dir: env::var("DATA_DIR").unwrap_or_else(|_| "data".to_string()),
 			listen: env::var("LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".to_string()),
-			base_url: env::var("BASE_URL").unwrap_or_else(|_| "http://localhost:8080".to_string()),
+			base_url: base_url(env::var("BASE_URL").ok().as_deref()),
 			jobs_workers: env::var("JOBS_WORKERS")
 				.ok()
 				.map(|v| parse_workers(&v).unwrap_or_else(|e| panic!("{e}"))),
 		}
 	}
+}
+
+/// `BASE_URL` without its trailing `/`: callers append `/api/…`, and `https://x//api/webhook`
+/// matches no route (a payment gateway's callback then fails silently).
+fn base_url(v: Option<&str>) -> String {
+	v.unwrap_or("http://localhost:8080").trim_end_matches('/').to_string()
 }
 
 /// Renames the SQLite database `legacy` (with its `-wal`/`-shm`) to `path` when only the legacy
@@ -125,6 +131,13 @@ mod tests {
 		for bad in ["o", "", "-1", "65", "2.5"] {
 			assert!(parse_workers(bad).is_err(), "{bad}");
 		}
+	}
+
+	#[test]
+	fn base_url_drops_the_trailing_slash() {
+		assert_eq!(base_url(Some("https://x/")), "https://x");
+		assert_eq!(base_url(Some("https://x")), "https://x");
+		assert_eq!(base_url(None), "http://localhost:8080");
 	}
 
 	fn tmp_dir(name: &str) -> PathBuf {
