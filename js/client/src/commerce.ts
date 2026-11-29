@@ -8,6 +8,8 @@
 import { api } from './http'
 import type {
 	AdminCancelReq,
+	AdminInvoice,
+	AdminPayment,
 	AdminSubscription,
 	Checkout,
 	CreateRef,
@@ -16,12 +18,14 @@ import type {
 	Member,
 	MoneyWire,
 	OfferView,
+	Page,
 	PayMethod,
 	PaymentView,
 	Quote,
 	QuoteReq,
 	Ref,
 	RefPreview,
+	RefreshedPayment,
 	RegisterBody,
 	Subscription,
 	SubscriptionView,
@@ -130,23 +134,72 @@ export const payInvoice = (uid: string, body: { provider: string; returnUrl: str
 
 // --- operator (crates/plans/src/admin.rs) ---
 
+const qs = (path: string, params: Record<string, string | number | undefined>) => {
+	const p = new URLSearchParams()
+	for (const [k, v] of Object.entries(params)) {
+		if (v !== undefined && v !== '') p.set(k, String(v))
+	}
+	const s = p.toString()
+	return s ? `${path}?${s}` : path
+}
+
 export const adminSubscriptions = (
 	filter: { status?: SubStatus; org?: string } = {},
 	signal?: AbortSignal
-) => {
-	const p = new URLSearchParams()
-	if (filter.status) p.set('status', filter.status)
-	if (filter.org) p.set('org', filter.org)
-	const qs = p.toString()
-	return api.get<{ items: AdminSubscription[] }>(
-		qs ? `/api/admin/subscriptions?${qs}` : '/api/admin/subscriptions',
+) =>
+	api.get<{ items: AdminSubscription[] }>(
+		qs('/api/admin/subscriptions', { status: filter.status, org: filter.org }),
 		signal
 	)
-}
 
 /** Step-up gated. `immediate` cuts the period's grants now; `prorated` refunds the rest. */
 export const adminCancel = (uid: string, body: AdminCancelReq) =>
 	api.post<Subscription>(`/api/admin/subscriptions/${enc(uid)}/cancel`, body)
+
+// --- operator, seller side (invoice::routes::operator, billing::routes::operator) ---
+// A plans checkout bills the buyer's own org, so these list every org's rows.
+
+/** `GET /api/admin/invoices`: `GET /api/invoices`'s filters, minus `party` and `email`.
+ *  `status` is comma-separated; `from`/`to` are inclusive `YYYY-MM-DD` issue dates. */
+export const adminInvoices = (
+	filter: {
+		status?: string
+		q?: string
+		from?: string
+		to?: string
+		kind?: string
+		cursor?: string
+		limit?: number
+	} = {},
+	signal?: AbortSignal
+) => api.get<Page<AdminInvoice>>(qs('/api/admin/invoices', filter), signal)
+
+export const adminInvoice = (uid: string, signal?: AbortSignal) =>
+	api.get<AdminInvoice>(`/api/admin/invoices/${enc(uid)}`, signal)
+
+/** `<a href>` of any org's issued invoice PDF. */
+export const adminInvoicePdfUrl = (uid: string) => `/api/admin/invoices/${enc(uid)}/pdf`
+
+/** `GET /api/admin/payments`: `GET /api/payments`'s filters plus `org` (a buyer org uid).
+ *  `receivedFrom`/`receivedTo` are `Z`-suffixed second-precision ISO timestamps. */
+export const adminPayments = (
+	filter: {
+		status?: string
+		kind?: string
+		provider?: string
+		invoiceUid?: string
+		receivedFrom?: string
+		receivedTo?: string
+		org?: string
+		cursor?: string
+		limit?: number
+	} = {},
+	signal?: AbortSignal
+) => api.get<Page<AdminPayment>>(qs('/api/admin/payments', filter), signal)
+
+/** Re-asks the gateway about every payment on the invoice. No step-up. */
+export const adminRefreshInvoice = (uid: string) =>
+	api.post<Page<RefreshedPayment>>(`/api/admin/invoices/${enc(uid)}/refresh`, {})
 
 /** Rewrites live subscribers' price from their next renewal; answers the subscriptions it changed. */
 export const reprice = (offerCode: string, price: MoneyWire) =>

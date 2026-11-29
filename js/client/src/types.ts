@@ -376,6 +376,8 @@ export interface InvoiceView {
 	issuedAt: string | null
 	fulfilmentDate: string | null
 	dueDate: string | null
+	periodStart: string | null
+	periodEnd: string | null
 	paymentMethod: string
 	currency: string
 	hufRate: string | null
@@ -631,6 +633,21 @@ export interface NavFiling {
 	resolvedAt: string | null
 	adoptCheckedAt: string | null
 	adoptResult: NavAdoptResult | null
+	adoptDiff: NavDiff | null
+}
+
+/** `FilingSummary` in `crates/invoice/src/filing.rs`: an invoice's filing as `mintworks-invoice`
+ *  reads it through its `FilingProbe`. */
+export interface FilingSummary {
+	verdict: NavVerdict | null
+	state: FilingState | null
+	errorCode: string | null
+	errorMsg: string | null
+	createdAt: string
+	doneAt: string | null
+	resolvedAt: string | null
+	adoptResult: NavAdoptResult | null
+	adoptCheckedAt: string | null
 	adoptDiff: NavDiff | null
 }
 
@@ -1088,9 +1105,38 @@ export interface SubscriptionView extends Subscription {
 	nextPeriodEnd?: { MONTH: string; YEAR: string }
 }
 
-/** The operator's cross-org list carries the org each subscription belongs to. */
-export interface AdminSubscription extends Subscription {
+/** The org an operator listing row belongs to; `ownerEmail` is absent for the root. */
+export interface Buyer {
 	orgUid: string
+	orgName: string
+	ownerEmail: string | null
+}
+
+export interface AdminSubscription extends Subscription {
+	buyerOrg: Buyer
+	offerCode: string
+}
+
+/** An operator listing row: `GET /api/admin/invoices`, `GET /api/admin/invoices/{uid}`. */
+export interface AdminInvoice extends InvoiceView {
+	buyerOrg: Buyer | null
+	/** The NAV filing, on the detail read only; absent in test mode, before issue, or unfiled. */
+	navFiling?: FilingSummary | null
+}
+
+/** `GET /api/admin/payments`. */
+export interface AdminPayment extends PaymentView {
+	buyerOrg: Buyer | null
+}
+
+/** `POST /api/admin/invoices/{uid}/refresh`: each payment on it, re-asked at the gateway. */
+export interface RefreshedPayment {
+	uid: string
+	status: PaymentState
+	/** Still open at the gateway. */
+	live: boolean
+	/** Money moved onto an invoice. */
+	moved: boolean
 }
 
 export interface AdminCancelReq {

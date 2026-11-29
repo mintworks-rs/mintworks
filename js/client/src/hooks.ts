@@ -929,8 +929,8 @@ export function useAdminReleaseHold() {
 	})
 }
 
-/** `POST /api/admin/payments`: records a payment by hand for any org. No admin read exists,
- *  so nothing is invalidated beyond the invoices it may have paid. */
+/** `POST /api/admin/payments`: records a payment by hand for any org. Invalidates the invoices
+ *  it may have paid; a caller listing `adminPayments` invalidates its own query. */
 export function useAdminCreatePayment() {
 	const done = useInvalidateInvoices()
 	return useMutation({
