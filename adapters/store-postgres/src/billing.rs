@@ -5,12 +5,14 @@
 //! updates nothing and answers `false` rather than settling the same money twice.
 
 use async_trait::async_trait;
+use mintworks_billing::ids::PaymentId;
 use mintworks_billing::provider::PaymentState;
 use mintworks_billing::store::{
 	BillingStore, NewPayment, OverdueInvoice, Payment, PaymentAllocation, PaymentFilter,
 	RefundRecord, Settlement,
 };
 use mintworks_core::prelude::*;
+use mintworks_invoice::ids::InvoiceId;
 use sqlx::{Row, postgres::PgRow};
 
 use crate::{
@@ -163,9 +165,10 @@ fn built(new: &NewPayment, id: i64, uid: PaymentId, now: Timestamp) -> Payment {
 	}
 }
 
-/// [`BillingStore::settle`]'s body, inside the caller's transaction. `false` leaves the
-/// transaction for the caller to drop, which rolls back whatever this wrote.
-async fn settle_in(tx: &WriteTx, s: &Settlement) -> ClResult<bool> {
+/// [`BillingStore::settle`]'s body, inside the caller's transaction. `None` leaves the
+/// transaction for the caller to drop, which rolls back whatever this wrote; `Some(true)` when
+/// this settlement is the one that moved the invoice to `PAID`.
+async fn settle_in(tx: &WriteTx, s: &Settlement) -> ClResult<Option<bool>> {
 	let now = Timestamp::now();
 
 	let res = sqlx::query(
@@ -182,7 +185,7 @@ async fn settle_in(tx: &WriteTx, s: &Settlement) -> ClResult<bool> {
 	.await
 	.db()?;
 	if res.rows_affected() != 1 {
-		return Ok(false);
+		return Ok(None);
 	}
 
 	// Inside the transaction, never in the caller: the advisory lock `write_tx` holds
@@ -199,7 +202,7 @@ async fn settle_in(tx: &WriteTx, s: &Settlement) -> ClResult<bool> {
 		.db()?;
 		// Dropping `tx` rolls the status move back with it.
 		if allocated + s.amount.0 > ceiling.0 {
-			return Ok(false);
+			return Ok(None);
 		}
 	}
 
@@ -225,13 +228,19 @@ async fn settle_in(tx: &WriteTx, s: &Settlement) -> ClResult<bool> {
 		.await
 		.db()?;
 		if paid > ceiling.0 {
-			return Ok(false);
+			return Ok(None);
 		}
 	}
 
 	// Duplicates `InvoiceStore::set_paid` so the allocation and the cache it feeds commit
 	// together; this is the only writer of `PAID` on the gateway path.
-	let res = sqlx::query(
+	let before: Option<String> =
+		sqlx::query_scalar("SELECT status FROM invoices WHERE id = $1 FOR UPDATE")
+			.bind(s.invoice_id)
+			.fetch_optional(&mut *tx.lock().await?)
+			.await
+			.db()?;
+	let after: Option<String> = sqlx::query_scalar(
 		"UPDATE invoices SET
 		     paid_amount = (SELECT COALESCE(SUM(amount), 0)::BIGINT FROM payment_allocations
 		                     WHERE invoice_id = invoices.id),
@@ -242,21 +251,19 @@ async fn settle_in(tx: &WriteTx, s: &Settlement) -> ClResult<bool> {
 		                          WHERE invoice_id = invoices.id) >= gross
 		                   THEN 'PAID' ELSE 'ISSUED' END,
 		     updated_at = $2
-		  WHERE id = $3 AND status IN ('ISSUED','PAID')",
+		  WHERE id = $3 AND status IN ('ISSUED','PAID')
+		  RETURNING status",
 	)
 	.bind(s.at.0)
 	.bind(now.0)
 	.bind(s.invoice_id)
-	.execute(&mut *tx.lock().await?)
+	.fetch_optional(&mut *tx.lock().await?)
 	.await
 	.db()?;
 	// Dropping `tx` uncommitted rolls the payment row and the allocation back with it: an
 	// allocation against a draft or a cancelled invoice must land nowhere at all.
-	if res.rows_affected() != 1 {
-		return Ok(false);
-	}
-
-	Ok(true)
+	let Some(after) = after else { return Ok(None) };
+	Ok(Some(before.as_deref() != Some("PAID") && after == "PAID"))
 }
 
 #[async_trait]
@@ -364,23 +371,21 @@ impl BillingStore for PgStore {
 		Ok(res.rows_affected() == 1)
 	}
 
-	async fn settle(&self, s: &Settlement) -> ClResult<bool> {
+	async fn settle(&self, s: &Settlement) -> ClResult<Option<bool>> {
 		if s.from.is_empty() {
-			return Ok(false);
+			return Ok(None);
 		}
 		let tx = self.write_tx().await?;
-		if !settle_in(&tx, s).await? {
-			return Ok(false);
-		}
+		let Some(newly_paid) = settle_in(&tx, s).await? else { return Ok(None) };
 		tx.commit().await?;
-		Ok(true)
+		Ok(Some(newly_paid))
 	}
 
 	async fn create_settled_payment(
 		&self,
 		new: &NewPayment,
 		s: &Settlement,
-	) -> ClResult<Option<Payment>> {
+	) -> ClResult<Option<(Payment, bool)>> {
 		if s.from.is_empty() {
 			return Ok(None);
 		}
@@ -389,11 +394,13 @@ impl BillingStore for PgStore {
 		let tx = self.write_tx().await?;
 		let id = insert_payment(&tx, new, &uid, now).await?;
 		// Dropping `tx` uncommitted takes the payment row back out with the refused settle.
-		if !settle_in(&tx, &Settlement { payment_id: id, ..s.clone() }).await? {
+		let Some(newly_paid) = settle_in(&tx, &Settlement { payment_id: id, ..s.clone() }).await?
+		else {
 			return Ok(None);
-		}
+		};
 		tx.commit().await?;
-		Ok(Some(Payment { status: s.to, received_at: Some(s.at), ..built(new, id, uid, now) }))
+		let payment = Payment { status: s.to, received_at: Some(s.at), ..built(new, id, uid, now) };
+		Ok(Some((payment, newly_paid)))
 	}
 
 	async fn list_payments(

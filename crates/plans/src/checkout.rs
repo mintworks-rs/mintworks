@@ -3,11 +3,12 @@
 //! `plan_invoices`. CARD leaves the draft for `POST /api/invoices/{uid}/pay`; TRANSFER issues it.
 //! A RECURRING offer goes to [`crate::subscribe`]; a tier change is [`change`] here.
 
+use crate::ids::SubscriptionId;
 use mintworks_core::ctx::Ctx;
-use mintworks_core::event::{Event, emit};
-use mintworks_core::ids::SubscriptionId;
+use mintworks_core::hooks::emit;
 use mintworks_core::prelude::*;
 use mintworks_entitle::Source;
+use mintworks_invoice::ids::InvoiceId;
 use mintworks_invoice::{Invoice, Invoices, NewDraft, PaymentMethod};
 use serde::{Deserialize, Serialize};
 
@@ -175,7 +176,10 @@ async fn change(
 		return Err(quote::stale());
 	};
 	if transfer {
-		emit(&plans.app, Event::SubscriptionTierChanged { subscription: saved.uid.clone() });
+		emit(
+			&plans.app,
+			crate::events::SubscriptionTierChanged { subscription: saved.uid.clone() },
+		);
 	}
 	finish_upgrade(plans, ctx, req, &saved, &draft, at).await
 }

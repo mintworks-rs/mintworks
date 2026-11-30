@@ -5,9 +5,11 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
-use mintworks_core::{Ctx, Error, prelude::RunId};
+use mintworks_core::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::ids::RunId;
 
 /// The run a tool call belongs to: its actor, its uid, the memory spaces and skills it was granted.
 pub struct ToolRun<'a> {

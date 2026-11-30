@@ -22,8 +22,9 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use mintworks_core::{
-	App, AppBuilder, config::Config, error::StatusCode, ids::SellerId, prelude::*, store::CoreStore,
+	App, AppBuilder, config::Config, error::StatusCode, prelude::*, store::CoreStore,
 };
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::store::{Seller, SellerVersion, SellerVersionStatus};
 use mintworks_nav::{
 	NavOp,

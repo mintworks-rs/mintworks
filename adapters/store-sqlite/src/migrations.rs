@@ -974,6 +974,78 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	// mintworks-spend takes over the ledger: the open `kind` CHECK and nullable `model` force a
+	// rebuild that keeps `id`; the budget tables and the two settings keys only move.
+	if from < 55 {
+		sqlx::raw_sql(
+			"CREATE TABLE spend_ledger (
+				id		INTEGER NOT NULL PRIMARY KEY,
+				at		INTEGER NOT NULL,
+				ref_uid		TEXT,
+				account_id	INTEGER,
+				org_id		INTEGER,
+				subject		TEXT,
+				step		TEXT NOT NULL,
+				kind		TEXT NOT NULL CHECK (kind <> ''),
+				provider	TEXT NOT NULL,
+				model		TEXT,
+				units_in	INTEGER NOT NULL,
+				units_out	INTEGER NOT NULL,
+				cost_micro_eur	INTEGER NOT NULL,
+				retry		INTEGER NOT NULL CHECK (retry IN (0,1))
+			 );
+			 INSERT INTO spend_ledger (id, at, ref_uid, account_id, org_id, subject, step, kind,
+				provider, model, units_in, units_out, cost_micro_eur, retry)
+			 SELECT id, at, run_uid, account_id, org_id, subject, step, kind, provider,
+				NULLIF(model, ''), tokens_in, tokens_out, cost_micro_eur, retry
+			   FROM llm_usage;
+			 DROP TABLE llm_usage;
+			 CREATE INDEX idx_spend_ledger_at      ON spend_ledger(at, cost_micro_eur);
+			 CREATE INDEX idx_spend_ledger_subject ON spend_ledger(subject, at) WHERE subject IS NOT NULL;
+			 ALTER TABLE llm_budgets RENAME TO spend_budgets;
+			 ALTER TABLE llm_budget_windows RENAME TO spend_budget_windows;
+			 INSERT OR IGNORE INTO settings (org_id, account_id, key, value, updated_at, updated_by)
+				SELECT org_id, account_id, 'spend.' || substr(key, 5), value, updated_at, updated_by
+				FROM settings
+				WHERE key IN ('llm.daily_ceiling_micro_eur', 'llm.alert_loaded_cost_micro_eur');
+			 DELETE FROM settings
+				WHERE key IN ('llm.daily_ceiling_micro_eur', 'llm.alert_loaded_cost_micro_eur');",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
+	if from < 56 {
+		sqlx::raw_sql(
+			"ALTER TABLE invoices ADD COLUMN keep_draft INTEGER NOT NULL DEFAULT 0
+				CHECK (keep_draft IN (0,1))",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
+	if from < 57 {
+		// oauth_identities: a new table, nothing to backfill.
+		sqlx::raw_sql(
+			"CREATE TABLE oauth_identities (
+					id		INTEGER NOT NULL PRIMARY KEY,
+					uid		TEXT NOT NULL UNIQUE,		-- 'oid_<ULID>'
+					account_id	INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+					provider	TEXT NOT NULL,			-- the app-registered provider name
+					subject		TEXT NOT NULL,			-- the provider's user id
+					email		TEXT,				-- as reported at link time
+					email_verified	INTEGER NOT NULL DEFAULT 0 CHECK (email_verified IN (0,1)),
+					created_at	INTEGER NOT NULL,
+					last_login_at	INTEGER,
+					UNIQUE (provider, subject)
+				);
+
+				CREATE INDEX idx_oauth_identities_account ON oauth_identities(account_id);",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
 	Ok(())
 }
 

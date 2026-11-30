@@ -2,11 +2,9 @@
 //! `mintworks-agent`'s thread store: the app-DB module `agent` and `impl ThreadStore for PgAppDb`.
 
 use async_trait::async_trait;
+use mintworks_agent::ids::ThreadId;
 use mintworks_agent::store::{Message, NewMessage, Thread, ThreadStore};
-use mintworks_core::{
-	ClResult,
-	prelude::{ThreadId, Timestamp},
-};
+use mintworks_core::{ClResult, prelude::Timestamp};
 use sqlx::PgConnection;
 
 use crate::{Fut, Module, PgAppDb, util::DbExt};

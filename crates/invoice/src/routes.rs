@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog;
 use crate::currency::Currency;
 use crate::draft::{Line, NewDraft, Party};
+use crate::ids::{InvoiceId, PartyId};
 use crate::issue::IssuePlan;
 use crate::manage::{Correction, IssueOpts, Timeline};
 use crate::money::discount_of;
@@ -271,6 +272,8 @@ pub struct InvoiceView {
 	/// prints exactly this.
 	pub vat_notes: Vec<String>,
 	pub notes: Option<String>,
+	/// Exempt from the `invoice.draft_ttl_days` sweep while `DRAFT`.
+	pub keep_draft: bool,
 	/// The invoice-level discount as asked for. The resolved figure is apportioned into each
 	/// line's `discountAmount`.
 	pub discount_kind: Option<DiscountKind>,
@@ -357,6 +360,7 @@ impl InvoiceView {
 			paid_at: i.paid_at,
 			vat_notes: vat_notes(i.vat_note.as_deref()).into_iter().map(str::to_owned).collect(),
 			notes: i.notes,
+			keep_draft: i.keep_draft,
 			discount_kind: i.discount_kind,
 			discount_value: i
 				.discount_value
@@ -505,6 +509,9 @@ pub struct NewDraftBody {
 	/// `hu`, `en` or `hu-en`; absent takes the billing party's.
 	#[serde(default)]
 	pub doc_lang: Option<String>,
+	/// Exempts the draft from the `invoice.draft_ttl_days` sweep.
+	#[serde(default)]
+	pub keep_draft: bool,
 }
 
 impl NewDraftBody {
@@ -531,6 +538,7 @@ impl NewDraftBody {
 			notes: self.notes,
 			series_code: self.series_code,
 			doc_lang: self.doc_lang,
+			keep_draft: self.keep_draft,
 		})
 	}
 }
@@ -563,6 +571,9 @@ pub struct InvoicePatchBody {
 	/// the draft keep the catalogue names they were resolved with.
 	#[serde(default)]
 	pub doc_lang: Patch<String>,
+	/// Draft-only, like every field but `notes`.
+	#[serde(default)]
+	pub keep_draft: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -812,6 +823,7 @@ pub async fn patch_invoice(
 		notes: body.notes,
 		series_code: body.series_code,
 		doc_lang: body.doc_lang,
+		keep_draft: body.keep_draft,
 		..Default::default()
 	};
 	let updated = inv

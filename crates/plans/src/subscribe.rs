@@ -2,11 +2,11 @@
 //! Subscribing: the RECURRING checkout (with or without a trial), cancel/resume, the period
 //! grants, and the CAS status update every subscription write goes through.
 
+use crate::ids::SubscriptionId;
 use mintworks_core::app::App;
 use mintworks_core::ctx::Ctx;
 use mintworks_core::error::StatusCode;
-use mintworks_core::event::{Event, emit};
-use mintworks_core::ids::SubscriptionId;
+use mintworks_core::hooks::emit;
 use mintworks_core::prelude::*;
 use mintworks_entitle::{Entitle, EntitlementRegistry, GrantReq, Kind, Source};
 use mintworks_invoice::{Invoice, Invoices};
@@ -142,7 +142,7 @@ where
 			if saved.status != cur.status {
 				emit(
 					&plans.app,
-					Event::SubscriptionChanged {
+					crate::events::SubscriptionChanged {
 						subscription: saved.uid.clone(),
 						from: cur.status.as_str().to_owned(),
 						to: saved.status.as_str().to_owned(),

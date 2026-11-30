@@ -32,8 +32,6 @@ pub mod entitle;
 pub mod invoice;
 pub mod job_claim;
 #[cfg(feature = "ai")]
-pub mod llm;
-#[cfg(feature = "ai")]
 pub mod memory;
 pub mod nav_fsm;
 pub mod objects;
@@ -43,6 +41,7 @@ pub mod refs;
 #[cfg(feature = "ai")]
 pub mod search;
 pub mod settings;
+pub mod spend;
 #[cfg(feature = "ai")]
 pub mod thread;
 pub mod tx;
@@ -142,6 +141,18 @@ pub trait AppDbHarness: Sized + 'static {
 
 fn first(rows: Vec<Vec<Value>>) -> Option<Value> {
 	rows.into_iter().next()?.into_iter().next().filter(|v| !v.is_null())
+}
+
+/// The `SWEEP_DRAFTS` loop without its hooks: every listed draft through `sweep_draft`.
+async fn sweep<S: mintworks_invoice::store::InvoiceStore + ?Sized>(
+	store: &S,
+	cutoff: mintworks_core::types::Timestamp,
+) -> u64 {
+	let mut gone = 0;
+	for id in store.sweepable_drafts(cutoff).await.unwrap() {
+		gone += u64::from(store.sweep_draft(id, cutoff).await.unwrap());
+	}
+	gone
 }
 
 /// Waits for work a `Drop` handed to the runtime. Nothing signals it, so the choice is a poll or
@@ -297,6 +308,7 @@ macro_rules! auth_tests {
 			a_key_on_a_child_org_is_live_through_an_ancestor_membership,
 			a_webauthn_credential_round_trips_and_a_duplicate_id_conflicts,
 			put_webauthn_credential_refuses_past_the_cap,
+			an_oauth_identity_round_trips_and_a_second_link_is_refused,
 			an_expired_api_key_does_not_count_against_the_live_cap,
 			deleting_an_org_takes_its_settings_and_secrets,
 			an_org_is_found_by_its_slug_in_any_case,
@@ -650,12 +662,11 @@ macro_rules! agent_tests {
 	};
 }
 
-/// The `llm` module's tests (feature `ai`); the store needs `LlmStore`.
-#[cfg(feature = "ai")]
+/// The `spend` module's tests; the store needs `SpendStore`.
 #[macro_export]
-macro_rules! llm_tests {
+macro_rules! spend_tests {
 	($h:ty) => {
-		$crate::__tests!($h, llm, [
+		$crate::__tests!($h, spend, [
 			usage_sums_by_subject_and_since,
 			usage_grouped_buckets_by_dimension_and_utc_day,
 			usage_grouped_filters_by_subject_kind_and_account,

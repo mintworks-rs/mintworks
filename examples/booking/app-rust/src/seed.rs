@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use mintworks_auth::store::{AuthStore, LegalKind, NewLegalDoc};
-use mintworks_core::ids::SellerId;
 use mintworks_core::{App, Ctx, prelude::*};
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::{
 	Invoices, Seller, VatCode,
 	store::{InvoiceStore, SellerVersionPatch, ServiceDef},

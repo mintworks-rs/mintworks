@@ -5,6 +5,7 @@
 
 pub mod direct;
 pub mod fake;
+pub mod ids;
 pub mod service;
 pub mod store;
 
@@ -12,6 +13,11 @@ pub use direct::Direct;
 pub use fake::Fixtures;
 pub use service::{Hit, Search};
 pub use store::{SearchKey, SearchStore, Source};
+
+/// Registers the [`ids`] prefix. Backends, settings and the store stay the application's.
+pub fn install(builder: mintworks_core::AppBuilder) -> mintworks_core::AppBuilder {
+	builder.id_prefix(ids::SourceId::PREFIX, "mintworks-search")
+}
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -29,6 +35,13 @@ pub const E_FAKE_EMPTY: &str = "E-SEARCH-FAKE-EMPTY";
 pub const E_BLOCKED: &str = "E-SEARCH-BLOCKED";
 /// A direct fetch of a host outside `search.direct_domains`.
 pub const E_NOT_DIRECT: &str = "E-SEARCH-NOT-DIRECT";
+/// The engine is misconfigured, not the request: no provider set, or a blank key.
+pub const E_CONFIG: &str = "E-SEARCH-CONFIG";
+
+/// The `kind` of a search's ledger row.
+pub const KIND_SEARCH: &str = "search";
+/// The `kind` of a page fetch's ledger row.
+pub const KIND_FETCH: &str = "fetch";
 
 /// One search result. Serialized as-is into `search_cache.results`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,15 +163,14 @@ pub fn bad_reply(provider: &str, e: &serde_json::Error) -> Error {
 	Error::coded(StatusCode::BAD_GATEWAY, E_REJECTED, format!("{provider} reply: {e}"))
 }
 
-/// `E-LLM-CONFIG`: the engine is misconfigured, not the request. Adapters raise it without
-/// depending on `mintworks-llm`.
+/// [`E_CONFIG`], a 503: the engine is misconfigured, not the request.
 pub fn config_error(msg: impl Into<String>) -> Error {
-	Error::coded(StatusCode::SERVICE_UNAVAILABLE, mintworks_llm::service::E_CONFIG, msg)
+	Error::coded(StatusCode::SERVICE_UNAVAILABLE, E_CONFIG, msg)
 }
 
 /// This crate's declared settings, registered with
 /// `AppBuilder::settings(mintworks_search::SETTINGS)`. The provider is its kind: search and fetch
-/// backends are linked code, not operator-named endpoints as in `mintworks-llm`, so only the base
+/// backends are linked code, not operator-named endpoints like LLM profiles, so only the base
 /// URL and the key are per-provider families.
 pub static SETTINGS: &[SettingDef] = &[
 	// Text, not a choice: the accepted values are whatever the application registered.

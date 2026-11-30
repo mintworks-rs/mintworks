@@ -17,7 +17,8 @@ use mintworks_billing::provider::{
 };
 use mintworks_billing::store::BillingStore;
 use mintworks_core::error::StatusCode;
-use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, ids::SellerId, prelude::*};
+use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, prelude::*};
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::{
 	draft::{Line, NewDraft, Party},
 	service_api::Invoices,
@@ -119,7 +120,7 @@ impl PaymentProvider for Stub {
 /// `idx_payment_provider_ref` is unique over `(provider, provider_ref)`, so the stub has to
 /// mint a distinct one per payment exactly as a real gateway does.
 fn ulid_ish() -> String {
-	mintworks_core::ids::PaymentId::generate().into_string()
+	mintworks_billing::ids::PaymentId::generate().into_string()
 }
 
 async fn setup(db: &TmpDb) -> (App, Invoices, SqliteStore) {
@@ -323,7 +324,9 @@ async fn issued(app: &App, invoices: &Invoices, store: &SqliteStore) -> Invoice 
 		)
 		.await
 		.unwrap();
-	mintworks_invoice::issue::run(app, store, d).await.unwrap()
+	mintworks_invoice::issue::run(app, &mintworks_core::ctx::Ctx::system("test"), store, d)
+		.await
+		.unwrap()
 }
 
 fn err_code(body: &serde_json::Value) -> &str {

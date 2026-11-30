@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `SearchStore`: the shared `sources` pages and the `search_cache`, in the core DB.
 
+use crate::ids::SourceId;
 use async_trait::async_trait;
-use mintworks_core::{ClResult, ids::SourceId, prelude::Timestamp};
+use mintworks_core::{ClResult, prelude::Timestamp};
 
 /// One fetched page as the model saw it. Public web content only, never user data, which is
 /// what lets one row serve every org.

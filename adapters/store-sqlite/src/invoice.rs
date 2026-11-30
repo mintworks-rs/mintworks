@@ -22,10 +22,11 @@
 
 use async_trait::async_trait;
 use mintworks_core::error::StatusCode;
-use mintworks_core::ids::SellerId;
 use mintworks_core::prelude::*;
 use mintworks_invoice::currency::{Currency, RateMode};
 use mintworks_invoice::draft::Priced;
+use mintworks_invoice::ids::SellerId;
+use mintworks_invoice::ids::{InvoiceId, PartyId, ServiceId};
 use mintworks_invoice::mnb;
 use mintworks_invoice::store::parse_emails;
 use mintworks_invoice::store::{
@@ -530,6 +531,7 @@ fn invoice_row(row: &SqliteRow) -> ClResult<Invoice> {
 
 		vat_note: row.try_get("vat_note").db()?,
 		notes: row.try_get("notes").db()?,
+		keep_draft: row.try_get("keep_draft").db()?,
 
 		discount_kind: row
 			.try_get::<Option<String>, _>("discount_kind")
@@ -971,6 +973,7 @@ async fn update_draft_row(
 			currency         = COALESCE(?, currency),
 			rate_e6          = COALESCE(?, rate_e6),
 			discount_value   = COALESCE(?, discount_value),
+			keep_draft       = COALESCE(?, keep_draft),
 			version          = version + 1,
 			updated_at       = ?
 		 WHERE id = ? AND status = 'DRAFT' RETURNING *",
@@ -994,6 +997,7 @@ async fn update_draft_row(
 	.bind(p.currency.as_ref().map(CurrencyCode::as_str))
 	.bind(p.rate_e6)
 	.bind(p.discount_value)
+	.bind(p.keep_draft)
 	.bind(Timestamp::now().0)
 	.bind(id)
 	.fetch_optional(&mut *conn)
@@ -1073,6 +1077,22 @@ async fn mark_status(store: &SqliteStore, id: i64, status: InvoiceStatus) -> ClR
 	.db()?;
 	Ok(res.rows_affected() == 1)
 }
+
+/// The sweep's predicate; its one `?` is the cutoff. `updated_at`, not `created_at`: the caller
+/// means *abandoned*. Not a draft whose payment holds money — in flight or already arrived:
+/// dropping its link row sends a payment that later succeeds into `settle_full`'s "no invoice"
+/// branch. `PENDING` is safe alongside `DRAFT` only because of that exclusion.
+const SWEEPABLE: &str = "invoices.status IN ('DRAFT','PENDING') AND invoices.updated_at < ?
+	AND invoices.keep_draft = 0
+	AND NOT EXISTS (SELECT 1 FROM payment_allocations a
+	                  JOIN payments p ON p.id = a.payment_id
+	                 WHERE a.invoice_id = invoices.id
+	                   AND p.status IN ('PENDING','AWAITING_USER','RESERVED','AUTHORIZED',
+	                                    'SUCCEEDED','PARTIALLY_SUCCEEDED'))
+	AND NOT EXISTS (SELECT 1 FROM plan_invoices pi
+	                  JOIN subscriptions s ON s.id = pi.subscription_id
+	                 WHERE pi.invoice_id = invoices.id AND pi.kind = 'RENEWAL'
+	                   AND s.status <> 'CANCELED')";
 
 #[async_trait]
 impl InvoiceStore for SqliteStore {
@@ -2356,63 +2376,52 @@ impl InvoiceStore for SqliteStore {
 		Ok(done.rows_affected() > 0)
 	}
 
-	async fn sweep_drafts(&self, cutoff: Timestamp) -> ClResult<u64> {
-		// Not a draft whose payment holds money — in flight, or already arrived: dropping the
-		// link row sends a payment that later succeeds into `settle_full`'s "no invoice" branch,
-		// and a `SUCCEEDED` one whose `issue_if_unissued` failed left the invoice `PENDING`
-		// forever, so the sweep deleted an invoice that was paid for.
-		const LIVE: &str = "AND NOT EXISTS (SELECT 1 FROM payment_allocations a
-		                      JOIN payments p ON p.id = a.payment_id
-		                     WHERE a.invoice_id = invoices.id
-		                       AND p.status IN ('PENDING','AWAITING_USER','RESERVED','AUTHORIZED',
-		                                        'SUCCEEDED','PARTIALLY_SUCCEEDED'))
-		                     AND NOT EXISTS (SELECT 1 FROM plan_invoices pi
-		                      JOIN subscriptions s ON s.id = pi.subscription_id
-		                     WHERE pi.invoice_id = invoices.id AND pi.kind = 'RENEWAL'
-		                       AND s.status <> 'CANCELED')";
-		// `updated_at`, not `created_at`: the caller means *abandoned*, and a cart opened a
-		// month ago and edited this morning is not. `idx_invoice_draft_age` is keyed on it too.
-		//
-		// `PENDING` alongside `DRAFT`, and `LIVE` above is what makes it safe: a locked invoice
-		// whose payment is still live is never reached, so what this collects is a lock nothing
-		// will ever unwind — past the sweep's horizon, no gateway is re-asked about it again.
+	async fn sweepable_drafts(&self, cutoff: Timestamp) -> ClResult<Vec<i64>> {
+		sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+			"SELECT id FROM invoices WHERE {SWEEPABLE} ORDER BY id"
+		)))
+		.bind(cutoff.0)
+		.fetch_all(&mut *self.reader().await?)
+		.await
+		.db()
+	}
+
+	async fn sweep_draft(&self, id: i64, cutoff: Timestamp) -> ClResult<bool> {
 		let tx = self.write_tx().await?;
 		// The link rows first, for the reason `delete_draft` gives.
 		sqlx::query(sqlx::AssertSqlSafe(format!(
 			"DELETE FROM payment_allocations
-			  WHERE invoice_id IN
-			        (SELECT id FROM invoices
-			          WHERE status IN ('DRAFT','PENDING') AND updated_at < ? {LIVE})"
+			  WHERE invoice_id IN (SELECT id FROM invoices WHERE id = ? AND {SWEEPABLE})"
 		)))
+		.bind(id)
 		.bind(cutoff.0)
 		.execute(&mut *tx.lock().await?)
 		.await
 		.db()?;
-		// The ext data of the drafts this sweep collects, for the reason `delete_draft` gives — and
-		// before the rows that key it, which the subquery below needs to still see.
+		// Before the row that keys the ext data, which the subquery needs to still see.
 		sqlx::query(sqlx::AssertSqlSafe(format!(
 			"DELETE FROM objects
 			  WHERE type = ?
 			    AND EXISTS (SELECT 1 FROM invoices
 			                 WHERE invoices.uid = objects.uid AND invoices.org_id = objects.org_id
-			                   AND invoices.status IN ('DRAFT','PENDING') AND invoices.updated_at < ? {LIVE})"
+			                   AND invoices.id = ? AND {SWEEPABLE})"
 		)))
 		.bind(crate::objects::ext_type("invoice"))
+		.bind(id)
 		.bind(cutoff.0)
 		.execute(&mut *tx.lock().await?)
 		.await
 		.db()?;
 		let done = sqlx::query(sqlx::AssertSqlSafe(format!(
-			"DELETE FROM invoices WHERE id IN
-			        (SELECT id FROM invoices
-			          WHERE status IN ('DRAFT','PENDING') AND updated_at < ? {LIVE})"
+			"DELETE FROM invoices WHERE id = ? AND status IN ('DRAFT','PENDING') AND {SWEEPABLE}"
 		)))
+		.bind(id)
 		.bind(cutoff.0)
 		.execute(&mut *tx.lock().await?)
 		.await
 		.db()?;
 		tx.commit().await?;
-		Ok(done.rows_affected())
+		Ok(done.rows_affected() > 0)
 	}
 
 	async fn issued_without_document(&self, limit: i64) -> ClResult<Vec<i64>> {

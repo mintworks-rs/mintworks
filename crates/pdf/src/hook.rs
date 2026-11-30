@@ -4,8 +4,7 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use mintworks_core::{ClResult, Error, account_data::AccountDataHook, ids::AccountId};
+use mintworks_core::{ClResult, Error, ids::AccountId};
 use serde_json::{Value, json};
 
 use crate::{DocumentStore, doc_path};
@@ -16,13 +15,9 @@ pub struct DocumentHook {
 	pub data_dir: String,
 }
 
-#[async_trait]
-impl AccountDataHook for DocumentHook {
-	fn name(&self) -> &'static str {
-		"documents"
-	}
-
-	async fn export(&self, acc: &AccountId) -> ClResult<Value> {
+/// Registered on `mintworks_auth::hooks` by the composition root, as export section `"documents"`.
+impl DocumentHook {
+	pub async fn export(&self, acc: &AccountId) -> ClResult<Value> {
 		let docs: Vec<Value> = self
 			.docs
 			.documents_for_account(acc)
@@ -43,7 +38,7 @@ impl AccountDataHook for DocumentHook {
 
 	/// Idempotent: files go before rows, so a failed removal leaves the rows for the retry to
 	/// find, and a file already removed is not an error.
-	async fn erase(&self, acc: &AccountId) -> ClResult<()> {
+	pub async fn erase(&self, acc: &AccountId) -> ClResult<()> {
 		for sha in self.docs.documents_orphaned_by_account(acc).await? {
 			match std::fs::remove_file(doc_path(&self.data_dir, &sha)?) {
 				Err(e) if e.kind() != std::io::ErrorKind::NotFound => {

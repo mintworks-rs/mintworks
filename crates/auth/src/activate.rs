@@ -111,17 +111,29 @@ pub(crate) async fn redeem(
 			));
 		}
 	};
+	activate_pending(&app, store.as_ref(), account, pwd_hash).await
+}
 
+/// Activate a `PENDING` account whose owner is already proven — by an activation token, or by
+/// an OAuth provider's verified email: the pending ref judged and redeemed into the personal
+/// org, the `org_invite` join or `role_invite` grant, the flip to `ACTIVE`, the welcome mail.
+/// The caller announces it ([`Auth::announce_activated`]).
+pub(crate) async fn activate_pending(
+	app: &App,
+	store: &dyn AuthStore,
+	account: Account,
+	pwd_hash: Option<String>,
+) -> ClResult<Activated> {
 	// Before the flip, so a refusal leaves the activation link live.
-	let (personal_id, personal) = personal_org(store.as_ref(), account.id).await?;
-	let admitted = admit(&app, store.as_ref(), &account, personal_id).await?;
+	let (personal_id, personal) = personal_org(store, account.id).await?;
+	let admitted = admit(app, store, &account, personal_id).await?;
 	// A retry re-admits on the account's own use of the ref, so a failed join stays retryable.
 	let mut joined = None;
 	if let Some((r, _)) = admitted.as_ref().filter(|(r, _)| r.ref_type == "org_invite") {
-		joined = join(&app, store.as_ref(), r, &account).await?;
+		joined = join(app, store, r, &account).await?;
 	}
 	if let Some((r, _)) = admitted.as_ref().filter(|(r, _)| r.ref_type == "role_invite") {
-		grant_invited_role(&app, store.as_ref(), r, &account).await?;
+		grant_invited_role(app, store, r, &account).await?;
 	}
 
 	// `false` means the account was not `PENDING` any more: the token verified against a
@@ -159,7 +171,7 @@ pub(crate) async fn redeem(
 	Ok(Activated { account, personal, ref_uid: admitted.map(|(r, _)| r.uid), joined })
 }
 
-/// What [`redeem`] activated, for the events [`Auth::activate`] emits.
+/// What [`activate_pending`] activated, for the events [`Auth::announce_activated`] emits.
 pub(crate) struct Activated {
 	pub account: Account,
 	pub personal: OrgId,

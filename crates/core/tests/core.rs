@@ -559,6 +559,26 @@ async fn a_required_setting_left_blank_refuses_to_boot() {
 	settings.check_required("email.").await.unwrap();
 }
 
+#[tokio::test]
+async fn a_clashing_id_prefix_refuses_to_boot() {
+	use mintworks_core::ids::OrgId;
+	for (name, ids) in [
+		("id-prefix-core", [(OrgId::PREFIX, "test"), ("y_", "test")]),
+		("id-prefix-twice", [("x_", "a"), ("x_", "b")]),
+	] {
+		let (db, store, _sql) = fresh(name).await;
+		let built = AppBuilder::new()
+			.config(db.config())
+			.store(Arc::clone(&store))
+			.id_prefix(ids[0].0, ids[0].1)
+			.id_prefix(ids[1].0, ids[1].1)
+			.build()
+			.await;
+		let Err(e) = built else { panic!("{name} booted") };
+		assert!(e.to_string().contains("id prefix"), "{name}: {e}");
+	}
+}
+
 /// `Runner::fail` was the only attempts ceiling, and it is reached only when a handler
 /// *returns*. A handler that killed the process left its row `PENDING` with the claim's
 /// increment already banked, so every boot re-claimed it and `attempts` climbed forever.
@@ -3065,44 +3085,49 @@ async fn an_unscoped_bundle_is_served_but_adds_no_scope() {
 	assert_eq!(app.route_scopes, BTreeSet::from(["invoice"]));
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Pinged {
+	ping_id: u32,
+}
+
+impl mintworks_core::hooks::EventKind for Pinged {
+	const NAME: &'static str = "test.pinged";
+}
+
 #[tokio::test]
 async fn an_emitted_event_reaches_handlers_past_a_failing_one() {
-	use mintworks_core::event::{Event, emit};
-	use mintworks_core::ids::InvoiceId;
+	use mintworks_core::hooks::emit;
 
 	let (db, store, _sql) = fresh("event-hook").await;
 	let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+	let named: mintworks_core::hooks::NamedEventFn =
+		Arc::new(move |_: mintworks_core::App, json: serde_json::Value| {
+			let tx = tx.clone();
+			Box::pin(async move {
+				tx.send(json).unwrap();
+				Ok(())
+			}) as std::pin::Pin<Box<dyn Future<Output = mintworks_core::ClResult<()>> + Send>>
+		});
 	let app = AppBuilder::new()
 		.config(db.config())
 		.store(Arc::clone(&store))
-		.on_event(|_, _| async { Err(Error::internal("handler failed")) })
-		.on_event(move |_, ev| {
-			let tx = tx.clone();
-			async move {
-				tx.send(ev).unwrap();
-				Ok(())
-			}
-		})
+		.on::<Pinged, _, _>(|_, _| async { Err(Error::internal("handler failed")) })
+		.on_named("test.pinged", named)
 		.build()
 		.await
 		.unwrap();
 
-	let invoice = InvoiceId::generate();
-	emit(&app, Event::InvoiceIssued { invoice: invoice.clone() });
+	emit(&app, Pinged { ping_id: 7 });
 	let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
 		.await
 		.unwrap();
-	assert_eq!(got, Some(Event::InvoiceIssued { invoice: invoice.clone() }));
-	assert_eq!(
-		got.unwrap().to_json(),
-		serde_json::json!({ "kind": "InvoiceIssued", "invoice": invoice.as_str() })
-	);
+	assert_eq!(got, Some(serde_json::json!({ "kind": "test.pinged", "pingId": 7 })));
 }
 
 #[tokio::test]
 async fn emitted_event_handlers_run_in_registration_order() {
-	use mintworks_core::event::{Event, emit};
-	use mintworks_core::ids::InvoiceId;
+	use mintworks_core::hooks::emit;
 
 	let (db, store, _sql) = fresh("event-order").await;
 	let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3110,7 +3135,7 @@ async fn emitted_event_handlers_run_in_registration_order() {
 	let app = AppBuilder::new()
 		.config(db.config())
 		.store(Arc::clone(&store))
-		.on_event(move |_, _| {
+		.on::<Pinged, _, _>(move |_, _| {
 			let tx = tx1.clone();
 			async move {
 				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -3118,7 +3143,7 @@ async fn emitted_event_handlers_run_in_registration_order() {
 				Ok(())
 			}
 		})
-		.on_event(move |_, _| {
+		.on::<Pinged, _, _>(move |_, _| {
 			let tx = tx2.clone();
 			async move {
 				tx.send(2).unwrap();
@@ -3129,7 +3154,7 @@ async fn emitted_event_handlers_run_in_registration_order() {
 		.await
 		.unwrap();
 
-	emit(&app, Event::InvoiceIssued { invoice: InvoiceId::generate() });
+	emit(&app, Pinged { ping_id: 1 });
 	let mut got = Vec::new();
 	for _ in 0..2 {
 		let n = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
@@ -3258,7 +3283,6 @@ async fn gc_restores_a_tomb_left_for_an_in_use_sha() {
 
 #[tokio::test]
 async fn blob_hook_exports_the_uploaders_blobs() {
-	use mintworks_core::account_data::AccountDataHook;
 	use mintworks_core::blob::{BlobHook, Blobs};
 	let (_db, app, sql) = blob_app("blob-export").await;
 	sqlx::query("INSERT INTO accounts (uid, email, created_at) VALUES ('acc_up', 'u@e.st', 0)")

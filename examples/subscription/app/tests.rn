@@ -32,6 +32,18 @@ pub async fn consume_until_exhausted() {
 }
 
 #[test]
+pub async fn spend_check_refuses_once_the_budget_is_booked_without_ai() {
+	let s = test::session()?;
+	let body = #{ subject: `org:${s.orgUid}` };
+	let r = test::request("POST", "/api/demo/spend-capped", Some(`${s.token}`), body.clone()).await?;
+	assert_eq!(r.status, 200);
+	assert_eq!(r.body.spent, 300);
+	let r = test::request("POST", "/api/demo/spend-capped", Some(`${s.token}`), body).await?;
+	assert_eq!(r.status, 402);
+	assert_eq!(r.body.error.errCode, "E-SPEND-BUDGET");
+}
+
+#[test]
 pub async fn retried_idem_debits_once() {
 	let s = test::session()?;
 	grant_credits(s, 20).await?;
@@ -210,7 +222,7 @@ pub async fn card_subscription_renews_by_recurring_charge() {
 	assert_eq!(sub.status, "ACTIVE");
 	// Settled: the provisional grant is extended to the period end, and the recurrence stored.
 	let e = entitlements_when(s.token, |b| match b.meters.get("ai_credits") {
-		// `()` until the async `PaymentSettled` handler lands; `() == String` raises in Rune.
+		// `()` until the async `billing.payment_settled` handler lands; `() == String` raises in Rune.
 		Some(m) => match m.nextExpiry {
 			() => false,
 			x => x == sub.periodEnd && has_feature(b, "export"),
@@ -514,7 +526,7 @@ pub async fn an_app_ref_type_admits_at_activation() {
 	let link = teacher_link(s, "TEACH-ANN").await?;
 	let pupil = test::signup(#{ email: "pupil@subscription.test", refCode: "TEACH-ANN" }).await?;
 
-	// `AccountActivated` handlers run on their own task: poll for the row.
+	// `auth.account_activated` handlers run on their own task: poll for the row.
 	let i = 0;
 	let row = loop {
 		let r = test::request("POST", "/api/demo/activation", Some(`${s.rootToken}`),

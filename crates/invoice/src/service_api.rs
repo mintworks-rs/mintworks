@@ -15,7 +15,6 @@ use mintworks_core::alert::{Alert, Severity};
 use mintworks_core::app::App;
 use mintworks_core::audit;
 use mintworks_core::ctx::Ctx;
-use mintworks_core::event::{self, Event};
 use mintworks_core::prelude::*;
 use mintworks_core::refs::{CreateRef, Refs};
 use mintworks_core::store::Role;
@@ -24,6 +23,7 @@ use crate::catalog;
 use crate::currency::{self, Currency};
 use crate::draft::{self, Line, NewDraft, Party};
 use crate::filing::{FilingProbe, FilingSummary};
+use crate::ids::{InvoiceId, PartyId, ServiceId};
 use crate::issue;
 use crate::mail;
 use crate::money::Discount;
@@ -540,6 +540,7 @@ fn patch_touches_more_than_notes(p: &InvoicePatch) -> bool {
 		fulfilment_date,
 		due_date,
 		notes: _,
+		keep_draft,
 		currency,
 		rate_e6,
 		discount_value,
@@ -553,6 +554,7 @@ fn patch_touches_more_than_notes(p: &InvoicePatch) -> bool {
 		|| currency.is_some()
 		|| rate_e6.is_some()
 		|| discount_value.is_some()
+		|| keep_draft.is_some()
 		|| !fulfilment_date.is_undefined()
 		|| !due_date.is_undefined()
 		|| !period_start.is_undefined()
@@ -1232,7 +1234,7 @@ impl Invoices {
 			None => {
 				let s = Seller {
 					id: org,
-					uid: mintworks_core::ids::SellerId::generate(),
+					uid: crate::ids::SellerId::generate(),
 					org_id: org,
 					nav_base_url: String::new(),
 					nav_login: None,
@@ -1807,7 +1809,7 @@ impl Invoices {
 		};
 		let to = self.recipients_of(inv).await?;
 		let new = NewMail {
-			uid: mintworks_core::ids::MailId::generate(),
+			uid: crate::ids::MailId::generate(),
 			org_id: inv.org_id,
 			invoice_id: inv.id,
 			kind: if inv.kind == InvoiceKind::Storno {
@@ -2290,15 +2292,17 @@ impl Invoices {
 			cur.price_round_step,
 		)?;
 
-		let dated = req.fulfilment_date.is_some()
+		let patched = req.fulfilment_date.is_some()
 			|| req.due_date.is_some()
 			|| req.period_start.is_some()
-			|| req.period_end.is_some();
-		let patch = dated.then(|| InvoicePatch {
+			|| req.period_end.is_some()
+			|| req.keep_draft;
+		let patch = patched.then(|| InvoicePatch {
 			fulfilment_date: to_patch(req.fulfilment_date.clone()),
 			due_date: to_patch(req.due_date.clone()),
 			period_start: to_patch(req.period_start.clone()),
 			period_end: to_patch(req.period_end.clone()),
+			keep_draft: req.keep_draft.then_some(true),
 			..Default::default()
 		});
 
@@ -2875,9 +2879,18 @@ impl Invoices {
 		if invoice.status == InvoiceStatus::Pending {
 			return Err(locked());
 		}
-		if !self.store()?.delete_draft(invoice.id).await? {
-			return Err(not_draft());
-		}
+		let store = self.store()?;
+		// Inside the hook's transaction, so a hook's writes roll back when nothing was deleted.
+		let delete =
+			async { if store.delete_draft(invoice.id).await? { Ok(()) } else { Err(not_draft()) } };
+		crate::hooks::in_tx::<crate::hooks::OnDelete, _, _>(
+			&self.app,
+			ctx,
+			store.as_ref(),
+			&invoice,
+			delete,
+		)
+		.await?;
 		self.audit(ctx, "invoice", Some(invoice.uid.as_str()), "DELETE").await;
 		Ok(())
 	}
@@ -2975,10 +2988,13 @@ impl Invoices {
 		}
 		let was_open = matches!(invoice.status, InvoiceStatus::Draft | InvoiceStatus::Pending);
 		let store = self.store()?;
-		let issued = issue::run(&self.app, store.as_ref(), invoice).await?;
+		let issued = issue::run(&self.app, ctx, store.as_ref(), invoice).await?;
 		if was_open {
 			self.try_audit(ctx, "invoice", Some(issued.uid.as_str()), "ISSUE").await?;
-			event::emit(&self.app, Event::InvoiceIssued { invoice: issued.uid.clone() });
+			mintworks_core::hooks::emit(
+				&self.app,
+				crate::events::Issued { invoice: issued.uid.clone() },
+			);
 		}
 		if was_open || send == Some(true) {
 			self.after_issue(ctx, &issued, send).await;
@@ -3240,7 +3256,7 @@ impl Invoices {
 			return Err(storno_blocked(reason));
 		}
 		let store = self.store()?;
-		let cancelled = storno::run(&self.app, store.as_ref(), &original, reason).await?;
+		let cancelled = storno::run(&self.app, ctx, store.as_ref(), &original, reason).await?;
 		self.try_audit(ctx, "invoice", Some(cancelled.uid.as_str()), "STORNO").await?;
 		self.after_issue(ctx, &cancelled, send).await;
 		Ok(cancelled)
@@ -3316,10 +3332,13 @@ impl Invoices {
 		// A retried `request_id` hands back the already-issued row; that must not emit twice.
 		let was_open = matches!(invoice.status, InvoiceStatus::Draft | InvoiceStatus::Pending);
 		let store = self.store()?;
-		let issued = issue::run(&self.app, store.as_ref(), invoice).await?;
+		let issued = issue::run(&self.app, ctx, store.as_ref(), invoice).await?;
 		self.try_audit(ctx, "invoice", Some(issued.uid.as_str()), "ISSUE").await?;
 		if was_open {
-			event::emit(&self.app, Event::InvoiceIssued { invoice: issued.uid.clone() });
+			mintworks_core::hooks::emit(
+				&self.app,
+				crate::events::Issued { invoice: issued.uid.clone() },
+			);
 			self.after_issue(ctx, &issued, None).await;
 		}
 		Ok(issued)

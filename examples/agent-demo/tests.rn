@@ -112,7 +112,7 @@ pub async fn llm_temperature_is_bounded_and_usage_reports_by_step_and_day() {
 }
 
 #[test]
-pub async fn llm_usage_report_refuses_a_plain_member() {
+pub async fn spend_usage_report_refuses_a_plain_member() {
 	let a = test::signup(#{ email: "owner@agent-demo.test" }).await?;
 	let b = test::signup(#{ email: "member@agent-demo.test" }).await?;
 	let r = test::request("POST", "/api/orgs", Some(`${a.token}`), #{ name: "Team" }).await?;
@@ -299,7 +299,7 @@ pub async fn agent_run_refused_up_front_writes_no_turn() {
 		.await?;
 	assert_eq!(r.status, 200);
 	let text = run_events(s, `${r.body.run}`).await?;
-	assert!(text.contains("E-LLM-BUDGET"));
+	assert!(text.contains("E-SPEND-BUDGET"));
 
 	let r = test::request("GET", `/api/app/agent/${r.body.thread}/messages`, Some(`${s.token}`),
 		()).await?;
@@ -535,7 +535,7 @@ pub async fn llm_budget_windows_refuse_past_the_cap_and_lift() {
 		accountUid: `${s.accountUid}`, text: "hi",
 	}).await?;
 	assert_eq!(r.status, 402);
-	assert_eq!(r.body.error.errCode, "E-LLM-BUDGET");
+	assert_eq!(r.body.error.errCode, "E-SPEND-BUDGET");
 
 	let r = test::request("POST", "/api/app/llm/windows", Some(`${s.token}`), #{
 		subject: `${subject}`, op: "lift",

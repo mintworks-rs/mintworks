@@ -2,9 +2,12 @@
 //! `GET`/`PUT /api/account/settings/{key}` reads and writes the caller's own value of an `app.*`
 //! key the application declared with `Scope::Account`, written only if declared `user_writable`.
 //! `PATCH /api/account` sets the caller's handle, display name and locale.
+//! `/api/account/oauth…` lists, connects and unlinks the caller's OAuth identities.
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{CACHE_CONTROL, SET_COOKIE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use mintworks_core::app::App;
 use mintworks_core::ctx::Ctx;
 use mintworks_core::prelude::*;
@@ -12,6 +15,8 @@ use mintworks_core::settings::SettingValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ids::OauthIdentityId;
+use crate::oauth::{self, IdentityView};
 use crate::service_api::Auth;
 use crate::store::{AccountStatus, OrgKind, Role};
 use crate::token::AccountBody;
@@ -153,6 +158,44 @@ pub async fn patch(
 	Json(req): Json<AccountPatch>,
 ) -> ClResult<Json<AccountBody>> {
 	Ok(Json(Auth::new(app).update_account(&ctx, &req).await?))
+}
+
+/// `GET /api/account/oauth`.
+pub async fn oauth_list(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Vec<IdentityView>>> {
+	Ok(Json(oauth::oauth_identities(&app, &ctx).await?))
+}
+
+#[derive(Deserialize)]
+pub struct ConnectQuery {
+	/// Where the callback lands once linked; same-origin path, else `/`.
+	pub next: Option<String>,
+}
+
+/// `POST /api/account/oauth/{provider}/connect?next=` — `{"url": …}` for the SPA to navigate to,
+/// with the flow's state cookie set on this response.
+pub async fn oauth_connect(
+	State(app): State<App>,
+	Path(provider): Path<String>,
+	Query(q): Query<ConnectQuery>,
+	ctx: Ctx,
+) -> ClResult<Response> {
+	let (url, cookie) = oauth::oauth_connect(&app, &ctx, &provider, q.next).await?;
+	let cookie = HeaderValue::from_str(&cookie)
+		.map_err(|e| Error::internal(format!("oauth cookie: {e}")))?;
+	let mut resp = Json(serde_json::json!({ "url": url })).into_response();
+	resp.headers_mut().append(SET_COOKIE, cookie);
+	resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+	Ok(resp)
+}
+
+/// `DELETE /api/account/oauth/{uid}`.
+pub async fn oauth_unlink(
+	State(app): State<App>,
+	Path(uid): Path<String>,
+	ctx: Ctx,
+) -> ClResult<StatusCode> {
+	oauth::oauth_unlink(&app, &ctx, &OauthIdentityId::parse(&uid)?).await?;
+	Ok(StatusCode::NO_CONTENT)
 }
 
 // vim: ts=4

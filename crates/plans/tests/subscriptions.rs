@@ -14,11 +14,12 @@ use mintworks_billing::provider::{
 };
 use mintworks_billing::store::BillingStore;
 use mintworks_billing::{Allocation, ManualPayment, StartRequest, allocate};
-use mintworks_core::ids::SubscriptionId;
 use mintworks_core::refs::RefStore;
-use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, ids::SellerId, prelude::*};
+use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, prelude::*};
 use mintworks_entitle::{EntitleStore, EntitlementDef, EntitlementRegistry};
+use mintworks_invoice::ids::{InvoiceId, SellerId};
 use mintworks_invoice::store::{Invoice, InvoiceStatus, InvoiceStore, Seller, SellerVersionPatch};
+use mintworks_plans::ids::SubscriptionId;
 use mintworks_plans::{
 	AdminCancelReq, CheckoutReq, Interval, LinkKind, OfferDef, PayMethod, PlanStore, Plans,
 	QuoteReq, RefundMode, RepriceReq, SubStatus, SubsFilter, Subscription, reconcile_with,
@@ -966,7 +967,7 @@ async fn suspended(app: &App, store: &SqliteStore) -> (Subscription, Invoice) {
 async fn paying_a_suspended_sub_restores_active() {
 	let db = TmpDb::new("suspended-paid");
 	let (app, store) = setup(&db).await;
-	let (s, overdue) = suspended(&app, &store).await;
+	let (s, overdue) = Box::pin(suspended(&app, &store)).await;
 	pay(&app, &overdue).await;
 	for _ in 0..100 {
 		if sub(&store, &s.uid).await.status == SubStatus::Active {
@@ -1016,7 +1017,7 @@ async fn paying_only_the_latest_of_two_unpaid_periods_stays_past_due() {
 async fn a_late_payment_restarts_the_period_instead_of_billing_the_gap() {
 	let db = TmpDb::new("suspended-late");
 	let (app, store) = setup(&db).await;
-	let (s, overdue) = suspended(&app, &store).await;
+	let (s, overdue) = Box::pin(suspended(&app, &store)).await;
 	// The settlement reads the wall clock: move the suspended period wholly into the past.
 	let now = Timestamp::now();
 	sqlx::query("UPDATE subscriptions SET period_start = ?, period_end = ? WHERE id = ?")
@@ -1050,7 +1051,7 @@ async fn a_late_payment_restarts_the_period_instead_of_billing_the_gap() {
 async fn an_immediate_cancel_after_a_late_restart_cuts_its_grants_and_refunds() {
 	let db = TmpDb::new("suspended-late-cancel");
 	let (app, store) = setup(&db).await;
-	let (s, overdue) = suspended(&app, &store).await;
+	let (s, overdue) = Box::pin(suspended(&app, &store)).await;
 	let now = Timestamp::now();
 	sqlx::query("UPDATE subscriptions SET period_start = ?, period_end = ? WHERE id = ?")
 		.bind(now.0 - 90 * DAY)
@@ -1300,7 +1301,7 @@ async fn an_abandoned_card_checkout_frees_the_family() {
 async fn cancelling_a_suspended_sub_frees_the_family() {
 	let db = TmpDb::new("suspended-cancel");
 	let (app, store) = setup(&db).await;
-	let (s, _) = suspended(&app, &store).await;
+	let (s, _) = Box::pin(suspended(&app, &store)).await;
 	let plans = Plans::from_app(&app).unwrap();
 	assert!(plans.resume(&owner(), s.uid.as_str()).await.is_err(), "nothing to resume");
 	let out = plans.cancel(&owner(), s.uid.as_str()).await.unwrap();
@@ -1481,7 +1482,7 @@ async fn a_chained_transfer_upgrade_still_grants_the_first_payment() {
 async fn cancelling_a_suspended_sub_needs_step_up() {
 	let db = TmpDb::new("cancel-suspended-stepup");
 	let (app, store) = setup(&db).await;
-	let (s, _) = suspended(&app, &store).await;
+	let (s, _) = Box::pin(suspended(&app, &store)).await;
 	sqlx::query(
 		"INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
 		 VALUES (0, 1, 'ADMIN', 0, 0)",
@@ -2043,8 +2044,8 @@ async fn settles_into_a_refund(app: &App, store: &SqliteStore, inv: &Invoice) {
 	assert_eq!(back.status, PaymentState::Refunded);
 	let invoice = inv.uid.clone();
 	let org = mintworks_core::ids::OrgId::from_trusted(ORG_UID.to_string());
-	let ev = mintworks_core::event::Event::PaymentSettled { payment: p.uid, invoice, org };
-	mintworks_plans::events::handle(app.clone(), ev).await.unwrap();
+	let ev = mintworks_billing::events::PaymentSettled { payment: p.uid, invoice, org };
+	mintworks_plans::events::on_settled(app.clone(), ev).await.unwrap();
 	let again = store.payments_by_invoice(ORG, inv.id).await.unwrap().remove(0);
 	assert_eq!(again.refunded_amount, back.refunded_amount, "refunded once");
 }
@@ -2157,22 +2158,22 @@ async fn a_called_off_pay_ahead_pays_no_reward_even_if_its_refund_failed() {
 
 	let p = store.payments_by_invoice(ORG, inv.id).await.unwrap().remove(0);
 	let org = mintworks_core::ids::OrgId::from_trusted(ORG_UID.to_string());
-	let ev = mintworks_core::event::Event::PaymentSettled {
-		payment: p.uid,
-		invoice: inv.uid.clone(),
-		org,
-	};
+	let ev =
+		mintworks_billing::events::PaymentSettled { payment: p.uid, invoice: inv.uid.clone(), org };
 	let rewards = async || {
 		sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM grants WHERE source = 'REWARD'")
 			.fetch_one(store.write_pool())
 			.await
 			.unwrap()
 	};
-	assert!(mintworks_plans::events::handle(app.clone(), ev.clone()).await.is_err(), "refunded");
+	assert!(
+		mintworks_plans::events::on_settled(app.clone(), ev.clone()).await.is_err(),
+		"refunded"
+	);
 	assert_eq!(rewards().await, 0);
 	// The control: the same settlement on a resumed trial is a payment and earns the reward.
 	plans.resume(&owner(), s.uid.as_str()).await.unwrap();
-	let _ = mintworks_plans::events::handle(app.clone(), ev).await;
+	let _ = mintworks_plans::events::on_settled(app.clone(), ev).await;
 	assert!(rewards().await > 0);
 }
 

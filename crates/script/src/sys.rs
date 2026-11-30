@@ -99,8 +99,7 @@ mod tests {
 		let mut c = rune::Context::with_default_modules().unwrap();
 		c.install(crate::ctx::module().unwrap()).unwrap();
 		c.install(crate::value::module().unwrap()).unwrap();
-		#[cfg(feature = "ai")]
-		c.install(crate::llm::module().unwrap()).unwrap();
+		c.install(crate::spend::module().unwrap()).unwrap();
 		for m in io.modules(&crate::io::TestEnv::default()).unwrap() {
 			c.install(m).unwrap();
 		}
@@ -130,10 +129,10 @@ mod tests {
 		assert!(compiles_src(&IoProfile { sys: true, ..IoProfile::default() }, src));
 	}
 
-	#[cfg(feature = "ai")]
 	#[test]
 	fn usage_report_is_unreachable_without_the_sys_module() {
-		let src = "pub async fn main(ctx) { llm::usage_report(ctx, #{ since: 0, by: [] }).await }";
+		let src =
+			"pub async fn main(ctx) { spend::usage_report(ctx, #{ since: 0, by: [] }).await }";
 		assert!(!compiles_src(&IoProfile::sandboxed(), src));
 		assert!(compiles_src(&IoProfile { sys: true, ..IoProfile::default() }, src));
 	}

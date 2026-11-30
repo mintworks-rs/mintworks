@@ -13,7 +13,7 @@ use std::sync::Arc;
 use mintworks_core::app::App;
 use mintworks_core::ctx::{Actor, Ctx};
 use mintworks_core::error::{Retry, StatusCode};
-use mintworks_core::event::{self, Event};
+use mintworks_core::hooks;
 use mintworks_core::prelude::*;
 use mintworks_core::store::Role;
 use mintworks_core::{audit, ids};
@@ -21,11 +21,13 @@ use mintworks_invoice::Invoices;
 use mintworks_invoice::store::{Buyer, Invoice, InvoiceStatus, PaymentMethod};
 use serde::Serialize;
 
+use crate::ids::PaymentId;
 use crate::provider::{
 	PaymentAddress, PaymentItem, PaymentState, RecurrenceHook, StartPayment, StartedPayment,
 	providers,
 };
 use crate::store::{BillingStore, NewPayment, Payment, Settlement, store};
+use mintworks_invoice::ids::InvoiceId;
 
 fn pay(status: StatusCode, code: &'static str, msg: &'static str) -> Error {
 	Error::coded(status, code, msg)
@@ -137,8 +139,7 @@ async fn settle_full(app: &App, bstore: &Arc<dyn BillingStore>, payment: &Paymen
 		}
 	};
 	let org = org_uid(app, payment.org_id).await?;
-	issue_if_unissued(app, link.invoice_id).await?;
-	let was_paid = paid_uid(app, link.invoice_id).await.is_some();
+	let invoice = issue_if_unissued(app, link.invoice_id).await?;
 
 	let s = Settlement {
 		payment_id: payment.id,
@@ -157,27 +158,17 @@ async fn settle_full(app: &App, bstore: &Arc<dyn BillingStore>, payment: &Paymen
 		// The gateway already took the money; an overpayment is recorded, not refused.
 		invoice_ceiling: None,
 	};
-	if !bstore.settle(&s).await? {
-		tracing::debug!(payment = %payment.uid.as_str(), "settle did not apply; replay or conflict");
-	} else if !was_paid && let Some(invoice) = paid_uid(app, link.invoice_id).await {
-		event::emit(app, Event::PaymentSettled { payment: payment.uid.clone(), invoice, org });
+	match (bstore.settle(&s).await?, invoice) {
+		(None, _) => {
+			tracing::debug!(payment = %payment.uid.as_str(), "settle did not apply; replay or conflict");
+		}
+		(Some(true), Some(invoice)) => hooks::emit(
+			app,
+			crate::events::PaymentSettled { payment: payment.uid.clone(), invoice, org },
+		),
+		(Some(_), _) => {}
 	}
 	Ok(())
-}
-
-/// The invoice's uid when it is `PAID` now. After a commit, so a failed read is logged rather
-/// than failing a settlement that already happened.
-async fn paid_uid(app: &App, invoice_id: i64) -> Option<ids::InvoiceId> {
-	let read =
-		async { mintworks_invoice::service_api::store(app)?.invoice_by_id(invoice_id).await };
-	match read.await {
-		Ok(Some(i)) if i.status == InvoiceStatus::Paid => Some(i.uid),
-		Ok(_) => None,
-		Err(e) => {
-			tracing::warn!(error = %e, invoice_id, "cannot re-read the invoice after settling");
-			None
-		}
-	}
 }
 
 /// The payer org's uid for the event, read before any write: a failed read after the commit
@@ -196,16 +187,19 @@ pub(crate) async fn org_uid(app: &App, org_id: i64) -> ClResult<ids::OrgId> {
 /// [`Ctx::system`] and not [`Ctx::as_system`] deliberately, unlike [`start`]: this takes only
 /// `&App`, and the one user-facing path that reaches it goes through `refresh`, which takes no
 /// `Ctx` to escalate.
-async fn issue_if_unissued(app: &App, invoice_id: i64) -> ClResult<()> {
+async fn issue_if_unissued(
+	app: &App,
+	invoice_id: i64,
+) -> ClResult<Option<mintworks_invoice::ids::InvoiceId>> {
 	let istore = mintworks_invoice::service_api::store(app)?;
 	let Some(invoice) = istore.invoice_by_id(invoice_id).await? else {
-		return Ok(());
+		return Ok(None);
 	};
 	// `Pending` is this payment's own lock and issues from here — one transaction, no unlocked
 	// window a concurrent `delete_draft` could reach. `payment_method` is already `CARD`:
 	// [`start`] stamps it beside the lock through `begin_card_payment`.
 	if !matches!(invoice.status, InvoiceStatus::Draft | InvoiceStatus::Pending) {
-		return Ok(());
+		return Ok(Some(invoice.uid));
 	}
 	let sys = Ctx::system("payment").with_org(invoice.org_id);
 	let invoices = Invoices::new(app.clone());
@@ -221,7 +215,7 @@ async fn issue_if_unissued(app: &App, invoice_id: i64) -> ClResult<()> {
 		}
 		return Err(e);
 	}
-	Ok(())
+	Ok(Some(invoice.uid))
 }
 
 /// `PENDING -> DRAFT` for the invoice a dead payment was opened against: the cart is editable
@@ -305,7 +299,9 @@ pub async fn start(
 		));
 	}
 
-	let request_id = req.request_id.unwrap_or_else(|| ids::PaymentId::generate().into_string());
+	let request_id = req
+		.request_id
+		.unwrap_or_else(|| crate::ids::PaymentId::generate().into_string());
 	if let Some(existing) = reuse(app, org_id, &request_id, &invoice).await? {
 		let url = existing.redirect_url.clone();
 		return Ok((existing, url));
@@ -960,8 +956,8 @@ pub async fn record_transfer(
 		ceiling: None,
 		invoice_ceiling: Some(invoice_ceiling(app, &invoice).await?),
 	};
-	let payment = match (bstore.create_settled_payment(&new, &s).await, request_id) {
-		(Ok(Some(p)), _) => p,
+	let (payment, newly_paid) = match (bstore.create_settled_payment(&new, &s).await, request_id) {
+		(Ok(Some(settled)), _) => settled,
 		(Ok(None), _) => return Err(exceeds_outstanding(&invoice)),
 		// A concurrent retry under the same key committed first.
 		(Err(Error::Conflict(_)), Some(rid)) => {
@@ -977,12 +973,14 @@ pub async fn record_transfer(
 		.await;
 	audit::log(&app.store, ctx, "payment", Some(payment.uid.as_str()), "PAYMENT_ALLOCATE", None)
 		.await;
-	if invoice.status != InvoiceStatus::Paid
-		&& let Some(paid) = paid_uid(app, invoice.id).await
-	{
-		event::emit(
+	if newly_paid {
+		hooks::emit(
 			app,
-			Event::PaymentSettled { payment: payment.uid.clone(), invoice: paid, org },
+			crate::events::PaymentSettled {
+				payment: payment.uid.clone(),
+				invoice: invoice.uid.clone(),
+				org,
+			},
 		);
 	}
 	Ok(payment)
@@ -1232,21 +1230,26 @@ async fn allocate_to(
 			None
 		},
 	};
-	if !bstore.settle(&s).await? {
-		// The status guard passed on the way in, so a `false` here is either the ceiling this
+	let Some(newly_paid) = bstore.settle(&s).await? else {
+		// The status guard passed on the way in, so a `None` here is either the ceiling this
 		// call brought or a racing writer that took the headroom first.
 		return Err(pay(
 			StatusCode::CONFLICT,
 			"E-PAY-ALLOC-EXCEEDS",
 			"the payment moved, the invoice is not payable, or the allocations would exceed it",
 		));
-	}
+	};
 	audit::log(&app.store, ctx, "payment", Some(payment.uid.as_str()), "PAYMENT_ALLOCATE", None)
 		.await;
-	if invoice.status != InvoiceStatus::Paid
-		&& let Some(invoice) = paid_uid(app, invoice.id).await
-	{
-		event::emit(app, Event::PaymentSettled { payment: payment.uid.clone(), invoice, org });
+	if newly_paid {
+		hooks::emit(
+			app,
+			crate::events::PaymentSettled {
+				payment: payment.uid.clone(),
+				invoice: invoice.uid.clone(),
+				org,
+			},
+		);
 	}
 	Ok(())
 }

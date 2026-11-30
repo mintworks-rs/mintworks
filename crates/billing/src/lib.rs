@@ -14,6 +14,8 @@ use mintworks_core::prelude::*;
 
 pub mod allocate;
 pub mod dunning;
+pub mod events;
+pub mod ids;
 pub mod provider;
 pub mod refund;
 pub mod routes;
@@ -22,6 +24,15 @@ pub mod sweep;
 pub mod webhook;
 
 pub use allocate::{Allocation, ManualPayment, StartRequest, apply_state};
+
+/// Declares [`events`], so a Rune `app.on_event("billing.…")` validates with no Rust subscriber,
+/// and the [`ids`] prefix.
+pub fn install(builder: AppBuilder) -> AppBuilder {
+	builder
+		.id_prefix(ids::PaymentId::PREFIX, "mintworks-billing")
+		.event::<events::PaymentSettled>()
+		.event::<events::PaymentRefunded>()
+}
 pub use provider::{
 	CallbackRef, PaymentAddress, PaymentItem, PaymentProvider, PaymentProviders, PaymentState,
 	ProviderCaps, RefundResult, StartPayment, StartedPayment,
@@ -78,6 +89,7 @@ pub async fn alerts(app: mintworks_core::App) -> ClResult<Vec<mintworks_core::al
 	Ok(out)
 }
 
+use mintworks_core::app::AppBuilder;
 use mintworks_core::settings::SettingDef;
 
 /// This crate's declared settings, registered with

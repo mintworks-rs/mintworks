@@ -63,6 +63,13 @@ export const ERRORS_EN: ErrorDict = {
 	'E-AUTH-HANDLE-TAKEN': 'That handle is already taken.',
 	'E-AUTH-APP-ROLE': 'Unknown role.',
 	'E-AUTH-TOO-MANY': 'Too many items requested.',
+	'E-AUTH-OAUTH-PROVIDER': 'That sign-in provider is not available.',
+	'E-AUTH-OAUTH-EXCHANGE': 'The sign-in provider could not be reached. Please try again.',
+	'E-AUTH-OAUTH-STATE': 'The sign-in attempt expired or was interrupted. Please start again.',
+	'E-AUTH-OAUTH-DENIED': 'Sign-in was cancelled at the provider.',
+	'E-AUTH-OAUTH-UNVERIFIED': 'The provider did not confirm your email address.',
+	'E-AUTH-OAUTH-LAST-METHOD': 'This is your last way to sign in, so it cannot be removed.',
+	'E-AUTH-OAUTH-LINKED': 'This login is already linked to another account.',
 
 	// --- E-INV-* ---
 	'E-INV-IMMUTABLE': 'An issued invoice cannot be changed.',

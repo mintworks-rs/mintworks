@@ -6,11 +6,9 @@
 //! Nothing here checks who may see a thread or a run — the `Agent` handle confines every call to
 //! `ctx` before it reaches a store.
 
+use crate::ids::{RunId, ThreadId};
 use async_trait::async_trait;
-use mintworks_core::{
-	ClResult,
-	prelude::{RunId, ThreadId, Timestamp},
-};
+use mintworks_core::{ClResult, prelude::Timestamp};
 
 /// A conversation, unique by `uid`, owned by one org.
 #[derive(Clone, Debug, PartialEq, Eq)]

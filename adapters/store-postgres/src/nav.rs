@@ -13,7 +13,8 @@
 //! before it writes.
 
 use async_trait::async_trait;
-use mintworks_core::{ids::NavBatchId, prelude::*};
+use mintworks_core::prelude::*;
+use mintworks_nav::ids::NavBatchId;
 use mintworks_nav::store::NavStore;
 use mintworks_nav::submission::{
 	AdoptResult, BatchState, FilingState, NavArchive, NavBatch, NavFiling, NavOp, NavSellerHold,

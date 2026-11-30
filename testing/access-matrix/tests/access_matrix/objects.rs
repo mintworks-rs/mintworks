@@ -4,23 +4,28 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(feature = "ai")]
+use mintworks_agent::ids::RunId;
 use mintworks_auth::store::{
 	Account, AccountStatus, AuthStore, LegalKind, NewAccount, NewLegalDoc, OrgKind,
 };
+use mintworks_billing::ids::PaymentId;
 use mintworks_billing::provider::PaymentState;
 use mintworks_billing::store::{BillingStore, NewPayment};
-use mintworks_core::ids::{DocId, OfferId, SellerId, SubscriptionId};
 use mintworks_core::prelude::*;
 use mintworks_core::refs::{CreateRef, Refs};
 use mintworks_core::store::{CoreStore, NewApiKey, Role};
 use mintworks_core::{App, Ctx};
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::store::{PartyPatch, ServiceDef};
 use mintworks_invoice::{
 	InvoiceStore, Invoices, Line, NewDraft, Party, PartyKind, Seller, SellerVersionPatch, VatCode,
 };
 use mintworks_nav::{NavOp, NavStore, NavVerdict};
 use mintworks_pdf::DocumentStore;
+use mintworks_pdf::ids::DocId;
 use mintworks_plans::PlanStore;
+use mintworks_plans::ids::{OfferId, SubscriptionId};
 use mintworks_plans::store::{
 	Interval, NewOffer, OfferKind, OfferPrice, PayMethod, SubStatus, Subscription,
 };
@@ -395,15 +400,27 @@ pub async fn make(fx: &Fixture, kind: ObjKind, org: OrgTag) -> Obj {
 		ObjKind::DraftInvoice => draft(&fx.app, o.id).await.uid.into_string(),
 		ObjKind::IssuedInvoice => {
 			let d = draft(&fx.app, o.id).await;
-			mintworks_invoice::issue::run(&fx.app, store, d)
-				.await
-				.unwrap()
-				.uid
-				.into_string()
+			mintworks_invoice::issue::run(
+				&fx.app,
+				&mintworks_core::ctx::Ctx::system("test"),
+				store,
+				d,
+			)
+			.await
+			.unwrap()
+			.uid
+			.into_string()
 		}
 		ObjKind::Filing => {
 			let d = draft(&fx.app, o.id).await;
-			let inv = mintworks_invoice::issue::run(&fx.app, store, d).await.unwrap();
+			let inv = mintworks_invoice::issue::run(
+				&fx.app,
+				&mintworks_core::ctx::Ctx::system("test"),
+				store,
+				d,
+			)
+			.await
+			.unwrap();
 			let at = Timestamp::now();
 			let ids = [inv.id];
 			let claim = store.claim_batch(inv.seller_id, NavOp::Create, &ids, false);

@@ -14,7 +14,10 @@ pub(crate) mod catalog;
 pub mod currency;
 pub mod download;
 pub mod draft;
+pub mod events;
 pub mod filing;
+pub mod hooks;
+pub mod ids;
 pub mod issue;
 pub mod mail;
 pub mod manage;
@@ -66,11 +69,21 @@ pub use vies::ViesResult;
 use mintworks_core::app::AppBuilder;
 use mintworks_core::settings::SettingDef;
 
-/// Registers the boot step that enables every code in `currency.enabled`. Settings, jobs and
-/// seeds stay the application's; `on_init`s run in registration order, so call this before
-/// anything that prices in a configured currency.
+/// Declares [`events`], [`hooks`] and the [`ids`] prefixes, and registers the boot step that enables every code in
+/// `currency.enabled`. Settings, jobs and seeds stay the application's; `on_init`s run in
+/// registration order, so call this before anything that prices in a configured currency.
 pub fn install(builder: AppBuilder) -> AppBuilder {
-	builder.on_init(|app| async move { enable_configured_currencies(&app).await })
+	builder
+		.id_prefix(ids::PartyId::PREFIX, "mintworks-invoice")
+		.id_prefix(ids::SellerId::PREFIX, "mintworks-invoice")
+		.id_prefix(ids::ServiceId::PREFIX, "mintworks-invoice")
+		.id_prefix(ids::InvoiceId::PREFIX, "mintworks-invoice")
+		.id_prefix(ids::MailId::PREFIX, "mintworks-invoice")
+		.event::<events::Issued>()
+		.hook_point::<hooks::BeforeIssue>()
+		.hook_point::<hooks::OnDelete>()
+		.hook_point::<hooks::OnStorno>()
+		.on_init(|app| async move { enable_configured_currencies(&app).await })
 }
 
 /// This crate's declared settings, registered with

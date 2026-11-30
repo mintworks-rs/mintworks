@@ -8,7 +8,8 @@
 //! archive, not from a reconstruction. There is one archive per batch: an invoice's own part is
 //! sliced out on read by [`NavSubmission::idx`].
 
-use mintworks_core::{ids::NavBatchId, prelude::Timestamp};
+use crate::ids::NavBatchId;
+use mintworks_core::prelude::Timestamp;
 use serde::Serialize;
 
 /// `nav_batches.op` and `nav_submissions.op` — NAV's `invoiceOperation` set as far as this crate

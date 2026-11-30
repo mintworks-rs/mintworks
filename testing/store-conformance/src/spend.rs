@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `LlmStore` conformance: the ledger's sums by subject and by time, the budget upsert and the
+//! `SpendStore` conformance: the ledger's sums by subject and by time, the budget upsert and the
 //! rolling windows.
 
 use mintworks_core::prelude::Timestamp;
-use mintworks_llm::store::{LlmStore, UsageDim, UsageKind, UsageQuery, UsageRow};
+use mintworks_spend::{SpendStore, UsageDim, UsageQuery, UsageRow};
 
 use crate::{Harness, fresh};
 
 fn row(at: i64, subject: Option<&str>, cost: i64) -> UsageRow {
 	UsageRow {
 		at: Timestamp(at),
-		run: None,
+		ref_uid: None,
 		account_id: Some(7),
 		org_id: None,
 		subject: subject.map(str::to_owned),
 		step: "draft".into(),
-		kind: UsageKind::Llm,
+		kind: "llm".into(),
 		provider: "p".into(),
-		model: "m".into(),
-		tokens_in: 10,
-		tokens_out: 20,
+		model: Some("m".into()),
+		units_in: 10,
+		units_out: 20,
 		cost_micro_eur: cost,
 		retry: false,
 	}
@@ -27,9 +27,9 @@ fn row(at: i64, subject: Option<&str>, cost: i64) -> UsageRow {
 
 pub async fn usage_sums_by_subject_and_since<H: Harness>()
 where
-	H::Store: LlmStore,
+	H::Store: SpendStore,
 {
-	let h = fresh!(H, "llm-sums");
+	let h = fresh!(H, "spend-sums");
 	let store = h.store();
 	assert_eq!(store.usage_cost_for_subject("s1").await.unwrap(), 0);
 	assert_eq!(store.usage_cost_since(Timestamp(0)).await.unwrap(), 0);
@@ -38,7 +38,7 @@ where
 	store.usage_insert(&row(200, Some("s1"), 7)).await.unwrap();
 	store.usage_insert(&row(300, Some("s2"), 11)).await.unwrap();
 	store
-		.usage_insert(&UsageRow { kind: UsageKind::Search, retry: true, ..row(400, None, 13) })
+		.usage_insert(&UsageRow { kind: "search".into(), retry: true, ..row(400, None, 13) })
 		.await
 		.unwrap();
 
@@ -49,9 +49,9 @@ where
 
 pub async fn usage_grouped_buckets_by_dimension_and_utc_day<H: Harness>()
 where
-	H::Store: LlmStore,
+	H::Store: SpendStore,
 {
-	let h = fresh!(H, "llm-grouped");
+	let h = fresh!(H, "spend-grouped");
 	let store = h.store();
 	let q = |by: Vec<UsageDim>, until| UsageQuery {
 		since: Timestamp(0),
@@ -124,13 +124,13 @@ where
 
 pub async fn usage_grouped_filters_by_subject_kind_and_account<H: Harness>()
 where
-	H::Store: LlmStore,
+	H::Store: SpendStore,
 {
-	let h = fresh!(H, "llm-filters");
+	let h = fresh!(H, "spend-filters");
 	let store = h.store();
 	store.usage_insert(&row(100, Some("acc_a"), 5)).await.unwrap();
 	store
-		.usage_insert(&UsageRow { kind: UsageKind::Api, ..row(200, Some("acc_a"), 7) })
+		.usage_insert(&UsageRow { kind: "api".into(), ..row(200, Some("acc_a"), 7) })
 		.await
 		.unwrap();
 	store
@@ -157,7 +157,7 @@ where
 		.unwrap();
 	assert_eq!((payer.len(), payer[0].micro_eur), (1, 7), "subject and since together");
 	let api = store
-		.usage_grouped(&UsageQuery { kind: Some(UsageKind::Api), ..q(vec![]) })
+		.usage_grouped(&UsageQuery { kind: Some("api".into()), ..q(vec![]) })
 		.await
 		.unwrap();
 	assert_eq!((api[0].calls, api[0].micro_eur), (1, 7));
@@ -186,9 +186,9 @@ where
 /// A `NULL` group sorts first on every engine.
 pub async fn usage_grouped_sorts_a_null_group_first<H: Harness>()
 where
-	H::Store: LlmStore,
+	H::Store: SpendStore,
 {
-	let h = fresh!(H, "llm-null-first");
+	let h = fresh!(H, "spend-null-first");
 	let store = h.store();
 	store.usage_insert(&row(100, None, 5)).await.unwrap();
 	store
@@ -216,9 +216,9 @@ where
 
 pub async fn budget_is_absent_until_set_and_upserts<H: Harness>()
 where
-	H::Store: LlmStore,
+	H::Store: SpendStore,
 {
-	let h = fresh!(H, "llm-budget");
+	let h = fresh!(H, "spend-budget");
 	let store = h.store();
 	assert_eq!(store.budget_get("s1").await.unwrap(), None);
 	store.budget_set("s1", 50_000).await.unwrap();
@@ -228,16 +228,16 @@ where
 }
 
 /// `(window_secs, cap)` of each of the subject's windows.
-async fn caps<S: LlmStore>(store: &S, subject: &str) -> Vec<(i64, i64)> {
+async fn caps<S: SpendStore>(store: &S, subject: &str) -> Vec<(i64, i64)> {
 	let rows = store.budget_windows(subject, Timestamp(0)).await.unwrap();
 	rows.into_iter().map(|(w, cap, _, _)| (w, cap)).collect()
 }
 
 pub async fn budget_windows_replace_as_a_set_and_clear<H: Harness>()
 where
-	H::Store: LlmStore,
+	H::Store: SpendStore,
 {
-	let h = fresh!(H, "llm-windows");
+	let h = fresh!(H, "spend-windows");
 	let store = h.store();
 	assert!(caps(store, "s1").await.is_empty());
 	store.budget_windows_set("s1", &[(86_400, 900), (3_600, 100)]).await.unwrap();
@@ -252,9 +252,9 @@ where
 
 pub async fn budget_windows_sum_one_subject_since_and_report_the_oldest<H: Harness>()
 where
-	H::Store: LlmStore,
+	H::Store: SpendStore,
 {
-	let h = fresh!(H, "llm-usage-window");
+	let h = fresh!(H, "spend-usage-window");
 	let store = h.store();
 	store.budget_windows_set("s1", &[(1_000, 9), (100, 8), (300, 7)]).await.unwrap();
 	let empty = [(100, 8, 0, None), (300, 7, 0, None), (1_000, 9, 0, None)];
@@ -281,9 +281,9 @@ where
 
 pub async fn subject_forget_drops_budgets_and_keeps_the_spend<H: Harness>()
 where
-	H::Store: LlmStore,
+	H::Store: SpendStore,
 {
-	let h = fresh!(H, "llm-forget");
+	let h = fresh!(H, "spend-forget");
 	let store = h.store();
 	store.budget_set("s1", 50).await.unwrap();
 	store.budget_set("s2", 60).await.unwrap();

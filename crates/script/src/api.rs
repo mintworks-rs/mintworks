@@ -16,10 +16,11 @@ use std::{
 use mintworks_core::{
 	Ctx,
 	error::{Error, StatusCode},
-	ids::{AccountId, OrgId, PartyId, SellerId, ServiceId},
+	ids::{AccountId, OrgId},
 	money::{CurrencyCode, Money as CoreMoney, Qty as CoreQty},
 	types::{Patch, Timestamp},
 };
+use mintworks_invoice::ids::{PartyId, SellerId, ServiceId};
 use rune::{
 	ContextError, Module, Value,
 	runtime::{Object, Ref},
@@ -185,6 +186,7 @@ fn new_draft_of(v: &Value, cur: &CurrencyCode) -> R<mintworks_invoice::draft::Ne
 	d.notes = str_of(&o, "notes")?;
 	d.series_code = str_of(&o, "seriesCode")?;
 	d.doc_lang = str_of(&o, "docLang")?;
+	d.keep_draft = get(&o, "keepDraft").map(|v| de(v, "keepDraft")).transpose()?.unwrap_or(false);
 	Ok(d)
 }
 
@@ -272,6 +274,7 @@ fn invoice_patch_of(
 		period_start: patch_of(&o, "periodStart")?,
 		period_end: patch_of(&o, "periodEnd")?,
 		notes: patch_of(&o, "notes")?,
+		keep_draft: get(&o, "keepDraft").map(|v| de(v, "keepDraft")).transpose()?,
 		// `()` falls back to the seller's default series.
 		series_code: patch_of(&o, "seriesCode")?,
 		// `()` returns to the party's language; absent and a new party re-derive it.
@@ -719,7 +722,7 @@ mod invoices {
 			};
 			(amount, req_str(&o, "paidOn")?, str_of(&o, "requestId")?)
 		};
-		let iid = mintworks_core::ids::InvoiceId::parse(&uid).map_err(ScriptError)?;
+		let iid = mintworks_invoice::ids::InvoiceId::parse(&uid).map_err(ScriptError)?;
 		let full = mintworks_billing::allocate::record_transfer_view(
 			&app,
 			&ctx,
@@ -1429,7 +1432,7 @@ mod billing {
 			locale: str_of(&req, "locale")?,
 		};
 		drop(req);
-		let uid = mintworks_core::ids::InvoiceId::parse(&invoice_uid).map_err(ScriptError)?;
+		let uid = mintworks_invoice::ids::InvoiceId::parse(&invoice_uid).map_err(ScriptError)?;
 		let (payment, redirect_url) = mintworks_billing::allocate::start(&app, &ctx, &uid, start)
 			.await
 			.map_err(ScriptError)?;
@@ -1449,7 +1452,7 @@ mod billing {
 		let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 		drop(c);
 		tx::outside_tx("billing::")?;
-		let uid = mintworks_core::ids::InvoiceId::parse(&invoice_uid).map_err(ScriptError)?;
+		let uid = mintworks_invoice::ids::InvoiceId::parse(&invoice_uid).map_err(ScriptError)?;
 		let rows = mintworks_billing::allocate::refresh_invoice(&app, &ctx, &uid)
 			.await
 			.map_err(ScriptError)?;

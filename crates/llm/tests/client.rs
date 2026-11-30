@@ -258,11 +258,13 @@ async fn app(db: &TmpDb) -> mintworks_core::App {
 	};
 	let store = mintworks_store_sqlite::SqliteStore::open(&config).await.unwrap();
 	store.migrate(&[mintworks_store_sqlite::FRAMEWORK]).await.unwrap();
-	let ledger: std::sync::Arc<dyn mintworks_llm::LlmStore> = std::sync::Arc::new(store.clone());
+	let ledger: std::sync::Arc<dyn mintworks_spend::SpendStore> =
+		std::sync::Arc::new(store.clone());
 	mintworks_core::AppBuilder::new()
 		.config(config)
 		.store(std::sync::Arc::new(store) as std::sync::Arc<dyn mintworks_core::store::CoreStore>)
 		.settings(mintworks_llm::SETTINGS)
+		.settings(mintworks_spend::SETTINGS)
 		.extension(LlmState::default())
 		.extension(ledger)
 		.build()
@@ -336,7 +338,7 @@ async fn ledger_records_each_attempt_and_budget_refuses() {
 		],
 	)
 	.await;
-	let store = mintworks_llm::ledger::store(&app).unwrap();
+	let store = mintworks_spend::store(&app).unwrap();
 	let q = app.extensions.get::<LlmState>().unwrap().fake_queue().clone();
 	let ctx = mintworks_core::Ctx::system("test");
 	let spec = CallSpec {
@@ -346,7 +348,7 @@ async fn ledger_records_each_attempt_and_budget_refuses() {
 		step: "s".into(),
 		..Default::default()
 	};
-	mintworks_llm::ledger::set_budget(&app, "project:p1", 1).await.unwrap();
+	mintworks_spend::set_budget(&app, "project:p1", 1).await.unwrap();
 
 	q.push(Canned::text("abcd"));
 	Llm::new(app.clone()).complete(&ctx, &spec).await.unwrap();
@@ -356,7 +358,7 @@ async fn ledger_records_each_attempt_and_budget_refuses() {
 
 	q.push(Canned::text("never"));
 	let err = Llm::new(app.clone()).complete(&ctx, &spec).await.unwrap_err();
-	assert_eq!(err.parts().1, mintworks_llm::ledger::E_BUDGET);
+	assert_eq!(err.parts().1, mintworks_spend::E_BUDGET);
 	assert_eq!(q.len(), 1, "the refused call reached no provider");
 }
 
@@ -379,7 +381,7 @@ async fn dropped_stream_is_billed_by_estimate() {
 			("llm.base_url.up", &uri),
 			("llm.allow_internal.up", "1"),
 			("llm.profile.writer", "up:m"),
-			// Output only, so a nonzero cost means a nonzero `tokens_out`.
+			// Output only, so a nonzero cost means a nonzero `units_out`.
 			("llm.price.up:m", "0,1000000"),
 		],
 	)
@@ -396,7 +398,7 @@ async fn dropped_stream_is_billed_by_estimate() {
 		.unwrap();
 	assert!(matches!(stream.next().await.unwrap(), Some(ChatEvent::Text(_))));
 	drop(stream);
-	let store = mintworks_llm::ledger::store(&app).unwrap();
+	let store = mintworks_spend::store(&app).unwrap();
 	let mut spent = 0;
 	for _ in 0..100 {
 		spent = store.usage_cost_for_subject("s").await.unwrap();

@@ -9,10 +9,11 @@
 
 use async_trait::async_trait;
 use mintworks_core::error::StatusCode;
-use mintworks_core::ids::SellerId;
 use mintworks_core::prelude::*;
 use mintworks_invoice::currency::{Currency, RateMode};
 use mintworks_invoice::draft::Priced;
+use mintworks_invoice::ids::SellerId;
+use mintworks_invoice::ids::{InvoiceId, PartyId, ServiceId};
 use mintworks_invoice::mnb;
 use mintworks_invoice::store::parse_emails;
 use mintworks_invoice::store::{
@@ -345,6 +346,7 @@ pub(crate) fn invoice_row(row: &PgRow) -> ClResult<Invoice> {
 
 		vat_note: row.try_get("vat_note").db()?,
 		notes: row.try_get("notes").db()?,
+		keep_draft: row.try_get("keep_draft").db()?,
 
 		discount_kind: row
 			.try_get::<Option<String>, _>("discount_kind")
@@ -1620,8 +1622,12 @@ impl InvoiceStore for PgStore {
 		invoice_doc::delete_draft(self, id).await
 	}
 
-	async fn sweep_drafts(&self, cutoff: Timestamp) -> ClResult<u64> {
-		invoice_doc::sweep_drafts(self, cutoff).await
+	async fn sweepable_drafts(&self, cutoff: Timestamp) -> ClResult<Vec<i64>> {
+		invoice_doc::sweepable_drafts(self, cutoff).await
+	}
+
+	async fn sweep_draft(&self, id: i64, cutoff: Timestamp) -> ClResult<bool> {
+		invoice_doc::sweep_draft(self, id, cutoff).await
 	}
 
 	async fn issued_without_document(&self, limit: i64) -> ClResult<Vec<i64>> {

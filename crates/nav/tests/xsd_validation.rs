@@ -14,10 +14,8 @@ use libxml::{
 	parser::Parser,
 	schemas::{SchemaParserContext, SchemaValidationContext},
 };
-use mintworks_core::{
-	ids::SellerId,
-	prelude::{ClResult, CurrencyCode, InvoiceId, Money, Qty, Timestamp},
-};
+use mintworks_core::prelude::{ClResult, CurrencyCode, Money, Qty, Timestamp};
+use mintworks_invoice::ids::{InvoiceId, SellerId};
 use mintworks_invoice::{
 	store::{
 		DiscountKind, Invoice, InvoiceKind, InvoiceLine, InvoiceStatus, InvoiceVatGroup, PartyKind,
@@ -230,6 +228,7 @@ fn parts(
 		doc_lang: None,
 		created_at: Timestamp(0),
 		updated_at: Timestamp(0),
+		keep_draft: false,
 		version: 1,
 		period_start: None,
 		period_end: None,

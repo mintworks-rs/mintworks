@@ -14,8 +14,8 @@
 use async_trait::async_trait;
 use std::fmt::Write as _;
 
+use crate::ids::{InvoiceId, PartyId, SellerId, ServiceId};
 use mintworks_core::error::StatusCode;
-use mintworks_core::ids::SellerId;
 use mintworks_core::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -309,7 +309,7 @@ mintworks_core::str_enum!(MailReason {
 #[derive(Clone, Debug)]
 pub struct InvoiceMail {
 	pub id: i64,
-	pub uid: mintworks_core::ids::MailId,
+	pub uid: crate::ids::MailId,
 	pub org_id: i64,
 	pub invoice_id: i64,
 	pub kind: MailKind,
@@ -335,7 +335,7 @@ pub struct MailProblem {
 /// A row [`InvoiceStore::mail_queue`] is asked to write. An empty `recipient` writes `NoEmail`.
 #[derive(Clone, Debug)]
 pub struct NewMail {
-	pub uid: mintworks_core::ids::MailId,
+	pub uid: crate::ids::MailId,
 	pub org_id: i64,
 	pub invoice_id: i64,
 	pub kind: MailKind,
@@ -1328,6 +1328,9 @@ pub struct Invoice {
 
 	pub vat_note: Option<String>,
 	pub notes: Option<String>,
+	/// `invoices.keep_draft`: exempts a `DRAFT` from the `invoice.draft_ttl_days` sweep. Writable
+	/// only while `DRAFT`; left as-is at ISSUE, where the sweep no longer looks.
+	pub keep_draft: bool,
 
 	/// The invoice-level discount, as the column pair. Read back through
 	/// [`crate::money::discount_of`] whenever the invoice is re-priced: its apportioned
@@ -1396,6 +1399,8 @@ pub struct InvoicePatch {
 	pub period_end: Patch<String>,
 	#[serde(default)]
 	pub notes: Patch<String>,
+	/// See [`Invoice::keep_draft`].
+	pub keep_draft: Option<bool>,
 	pub currency: Option<CurrencyCode>,
 	pub rate_e6: Option<i64>,
 	/// `Null` returns the draft to the seller's default series.
@@ -1643,6 +1648,7 @@ impl NewInvoice {
 			paid_at: None,
 			vat_note: None,
 			notes: n.notes,
+			keep_draft: false,
 			discount_kind: n.discount_kind,
 			discount_value: n.discount_value,
 			buyer_kind: None,
@@ -2133,17 +2139,22 @@ pub trait InvoiceStore: Send + Sync + 'static {
 	/// refused outright. Without that the draft could never be deleted at all.
 	///
 	/// Refusing a draft whose gateway payment is still live is the **caller's** check, so it
-	/// can raise a code of its own; [`Self::sweep_drafts`] has no caller to raise one and
+	/// can raise a code of its own; [`Self::sweep_draft`] has no caller to raise one and
 	/// makes the check itself.
 	async fn delete_draft(&self, id: i64) -> ClResult<bool>;
 
-	/// `SWEEP_DRAFTS`: abandoned carts older than `cutoff`, `DRAFT` and `PENDING` alike — a lock
-	/// whose payment no gateway answer will ever move is an abandoned cart again. Returns how
-	/// many went. Takes the link rows with them, as [`Self::delete_draft`] does and for the same
-	/// reason, and skips any invoice whose payment is still live for the reason that gives.
-	/// A draft linked as a live (not `CANCELED`) subscription's renewal is kept too: it is
-	/// what a suspended subscriber still has to pay.
-	async fn sweep_drafts(&self, cutoff: Timestamp) -> ClResult<u64>;
+	/// `SWEEP_DRAFTS`: the ids of abandoned carts older than `cutoff` (by `updated_at`), `DRAFT`
+	/// and `PENDING` alike — a lock whose payment no gateway answer will ever move is an
+	/// abandoned cart again. Skips any invoice whose payment is still live, for the reason
+	/// [`Self::delete_draft`] gives; a draft linked as a live (not `CANCELED`) subscription's
+	/// renewal, which is what a suspended subscriber still has to pay; and any `keep_draft` row.
+	async fn sweepable_drafts(&self, cutoff: Timestamp) -> ClResult<Vec<i64>>;
+
+	/// Deletes one draft [`Self::sweepable_drafts`] returned, in one transaction, re-checking
+	/// the same predicate at delete time so a draft edited or paid since the listing stays.
+	/// Takes the link rows and ext data with it, as [`Self::delete_draft`] does. `false` when
+	/// the row no longer qualified.
+	async fn sweep_draft(&self, id: i64, cutoff: Timestamp) -> ClResult<bool>;
 
 	/// The gateway lock, `DRAFT -> PENDING` and back: a compare-and-set, `Ok(false)` when the
 	/// row was not in `from`, which is how a lost race is reported rather than a panic.

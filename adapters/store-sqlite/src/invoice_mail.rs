@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `invoice_emails`: the [`InvoiceStore`](mintworks_invoice::store::InvoiceStore) mail methods.
 
-use mintworks_core::ids::MailId;
 use mintworks_core::prelude::*;
+use mintworks_invoice::ids::MailId;
 use mintworks_invoice::mail::{KIND_MAIL, MailCounts};
 use mintworks_invoice::store::{
 	InvoiceMail, MailCaps, MailProblem, MailQueued, MailReason, MailStatus, NewMail,

@@ -197,6 +197,9 @@ pub fn routes() -> Vec<RouteSpec> {
 		r(M::POST, "/api/auth/login/totp", Public),
 		r(M::GET, "/api/auth/wa/login/challenge", Public),
 		r(M::POST, "/api/auth/wa/login", Public),
+		// `levels::skipped` (no object), so drift-only: every outcome is a bodiless 302.
+		r(M::GET, "/api/auth/oauth/{provider}/start", Public),
+		r(M::GET, "/api/auth/oauth/{provider}/callback", Public),
 		r(M::POST, "/api/auth/qr/init", Public),
 		r(M::GET, "/api/auth/qr/{sessionId}/status", Public),
 		r(M::POST, "/api/auth/refresh", Public),
@@ -226,6 +229,7 @@ pub fn routes() -> Vec<RouteSpec> {
 			.self_mut(),
 		r(M::DELETE, "/api/api-keys/{uid}", OrgMember).obj(K::ApiKey).self_mut(),
 		r(M::GET, "/api/auth/wa/credentials", Authenticated),
+		r(M::GET, "/api/account/oauth", Authenticated),
 		r(M::PATCH, "/api/auth/wa/credentials/{credentialId}", Authenticated)
 			.body(rename_body)
 			.self_mut(),
@@ -298,6 +302,15 @@ pub fn routes() -> Vec<RouteSpec> {
 			.gated()
 			.self_mut(),
 		r(M::DELETE, "/api/auth/wa/credentials/{credentialId}", Authenticated)
+			.stepup()
+			.gated()
+			.self_mut(),
+		// `levels::skipped` (no object): curated rows carry every cell.
+		r(M::POST, "/api/account/oauth/{provider}/connect", Authenticated)
+			.stepup()
+			.gated()
+			.self_mut(),
+		r(M::DELETE, "/api/account/oauth/{uid}", Authenticated)
 			.stepup()
 			.gated()
 			.self_mut(),

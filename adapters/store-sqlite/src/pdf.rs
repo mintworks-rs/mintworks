@@ -2,7 +2,8 @@
 //! `DocumentStore` over SQLite: the `documents` table.
 
 use async_trait::async_trait;
-use mintworks_core::{ids::DocId, prelude::*};
+use mintworks_core::prelude::*;
+use mintworks_pdf::ids::DocId;
 use mintworks_pdf::{Document, DocumentStore};
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;

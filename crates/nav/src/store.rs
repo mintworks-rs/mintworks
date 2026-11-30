@@ -14,11 +14,9 @@
 //! **Nothing here schedules work.** No method writes a job: the caller runs
 //! `mintworks_core::job::ensure` after the transition, and `NAV_SWEEP` repairs a lost one.
 
+use crate::ids::NavBatchId;
 use async_trait::async_trait;
-use mintworks_core::{
-	ids::NavBatchId,
-	prelude::{ClResult, Timestamp},
-};
+use mintworks_core::prelude::{ClResult, Timestamp};
 
 use crate::submission::{
 	AdoptResult, FilingState, NavArchive, NavBatch, NavFiling, NavOp, NavSellerHold, NavSubmission,

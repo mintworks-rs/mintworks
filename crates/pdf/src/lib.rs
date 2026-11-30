@@ -13,6 +13,7 @@ use mintworks_core::error::{ClResult, Error};
 use typst::syntax::VirtualPath;
 
 mod hook;
+pub mod ids;
 mod job;
 mod markdown;
 pub mod routes;
@@ -29,6 +30,11 @@ pub use store::{Document, DocumentStore};
 #[doc(hidden)]
 pub use typst_layout::PagedDocument;
 pub use world::Files;
+
+/// Registers the [`ids`] prefix. The store, hook and job stay the application's to register.
+pub fn install(builder: mintworks_core::AppBuilder) -> mintworks_core::AppBuilder {
+	builder.id_prefix(ids::DocId::PREFIX, "mintworks-pdf")
+}
 
 /// `render` without the export, for layout tests; not API.
 #[doc(hidden)]

@@ -34,6 +34,7 @@ mintworks-invoice.workspace = true
 mintworks-nav.workspace = true
 mintworks-pdf.workspace = true
 mintworks-plans.workspace = true
+mintworks-spend.workspace = true
 
 async-trait.workspace = true
 axum.workspace = true

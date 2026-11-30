@@ -10,14 +10,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use axum::body::{Bytes, HttpBody};
 use axum::http::StatusCode;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::account_data::AccountDataHook;
 use crate::app::App;
 use crate::auth_mw::member_role_on;
 use crate::ctx::Ctx;
@@ -560,17 +558,14 @@ pub async fn gc(app: &App) -> ClResult<()> {
 
 /// GDPR: lists the blobs an account uploaded. Erasure deletes the blobs of its personal org; a
 /// blob of any other org is that org's, so it stays but loses the name the uploader gave it.
+/// Registered on `mintworks-auth`'s `auth.account_export`/`auth.account_erase` hook points by
+/// the composition root, as section `"blobs"` — core cannot name them.
 pub struct BlobHook {
 	pub store: Arc<dyn CoreStore>,
 }
 
-#[async_trait]
-impl AccountDataHook for BlobHook {
-	fn name(&self) -> &'static str {
-		"blobs"
-	}
-
-	async fn export(&self, acc: &AccountId) -> ClResult<Value> {
+impl BlobHook {
+	pub async fn export(&self, acc: &AccountId) -> ClResult<Value> {
 		let blobs: Vec<Value> = self
 			.store
 			.blobs_by_creator(acc)
@@ -590,7 +585,7 @@ impl AccountDataHook for BlobHook {
 		Ok(json!(blobs))
 	}
 
-	async fn erase(&self, acc: &AccountId) -> ClResult<()> {
+	pub async fn erase(&self, acc: &AccountId) -> ClResult<()> {
 		self.store.blobs_erase(acc).await
 	}
 }

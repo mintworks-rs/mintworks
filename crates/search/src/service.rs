@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `Search`: the service handle. Every provider call is gated by the LLM ledger's caps and
-//! recorded there; a cache hit or a fresh `sources` row is neither.
+//! `Search`: the service handle. Every provider call is gated by the `mintworks-spend` caps
+//! and recorded in its ledger; a cache hit or a fresh `sources` row is neither.
 
 use std::sync::Arc;
 
-use mintworks_core::{App, ClResult, Ctx, Error, http, ids::SourceId, prelude::Timestamp};
-use mintworks_llm::{UsageKind, UsageRow, ledger};
+use mintworks_core::{App, ClResult, Ctx, Error, http, prelude::Timestamp};
+use mintworks_spend::UsageRow;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::ids::SourceId;
 use crate::{
 	Direct, E_BLOCKED, Endpoint, Fetcher, Page, SearchBackends, SearchHit, SearchKey,
 	SearchProvider, SearchStore, Source, config_error as config, direct,
@@ -40,7 +41,7 @@ impl Search {
 	/// Cached per (provider, query, lang, market) for `search.source_ttl_days`, across orgs.
 	///
 	/// # Errors
-	/// `E-LLM-CONFIG` without a store, the ledger's caps, or the provider's `E-SEARCH-*`.
+	/// `E-SPEND-CONFIG` without a store, the ledger's caps, or the provider's `E-SEARCH-*`.
 	pub async fn search(
 		&self,
 		ctx: &Ctx,
@@ -65,11 +66,11 @@ impl Search {
 			serde_json::from_str(&json)
 				.map_err(|e| Error::internal(format!("search_cache row: {e}")))?
 		} else {
-			ledger::check(&self.app, subject).await?;
+			mintworks_spend::check(&self.app, subject).await?;
 			let reply = provider.search(&ep, query, MAX_RESULTS).await?;
 			let json = serde_json::to_string(&reply.hits)
 				.map_err(|e| Error::internal(format!("search results: {e}")))?;
-			self.record(ctx, UsageKind::Search, provider.id(), reply.tokens, subject, run)
+			self.record(ctx, crate::KIND_SEARCH, provider.id(), reply.tokens, subject, run)
 				.await?;
 			store.search_cache_put(&key, &json, Timestamp::now()).await?;
 			reply.hits
@@ -106,7 +107,7 @@ impl Search {
 		}
 		let settings = &self.app.settings;
 		let direct = Direct::from_csv(&settings.text("search.direct_domains").await?);
-		ledger::check(&self.app, subject).await?;
+		mintworks_spend::check(&self.app, subject).await?;
 		let (name, page) = if direct.covers(url) {
 			("direct", direct.fetch(url).await?)
 		} else {
@@ -125,7 +126,7 @@ impl Search {
 			}
 			(fetcher.id(), page)
 		};
-		self.record(ctx, UsageKind::Fetch, name, page.tokens, subject, run).await?;
+		self.record(ctx, crate::KIND_FETCH, name, page.tokens, subject, run).await?;
 		// Keyed by the requested URL, which `source_fresh` looks up, not the redirect target.
 		let src = source(Page { url: url.to_owned(), ..page });
 		store.source_insert(&src).await?;
@@ -220,7 +221,7 @@ impl Search {
 	async fn record(
 		&self,
 		ctx: &Ctx,
-		kind: UsageKind,
+		kind: &str,
 		provider: &str,
 		tokens: Option<u64>,
 		subject: Option<&str>,
@@ -230,23 +231,23 @@ impl Search {
 		let tokens = tokens.unwrap_or(0);
 		let per_call = settings.int(&format!("search.price.{provider}")).await?;
 		let per_mtok = settings.int(&format!("search.price_per_mtok.{provider}")).await?;
-		let cost = per_call.saturating_add(ledger::per_mtok(tokens, per_mtok));
+		let cost = per_call.saturating_add(mintworks_spend::per_mtok(tokens, per_mtok));
 		let row = UsageRow {
 			at: Timestamp::now(),
-			run: run.map(str::to_owned),
+			ref_uid: run.map(str::to_owned),
 			account_id: ctx.actor.account_id(),
 			org_id: ctx.org_id,
 			subject: subject.map(str::to_owned),
-			step: if matches!(kind, UsageKind::Search) { "search" } else { "fetch" }.to_owned(),
-			kind,
+			step: kind.to_owned(),
+			kind: kind.to_owned(),
 			provider: provider.to_owned(),
-			model: String::new(),
-			tokens_in: i64::try_from(tokens).unwrap_or(i64::MAX),
-			tokens_out: 0,
+			model: None,
+			units_in: i64::try_from(tokens).unwrap_or(i64::MAX),
+			units_out: 0,
 			cost_micro_eur: cost,
 			retry: false,
 		};
-		ledger::record(&self.app, &row).await
+		mintworks_spend::record(&self.app, &row).await
 	}
 }
 

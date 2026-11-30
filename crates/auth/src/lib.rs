@@ -16,16 +16,21 @@ pub(crate) mod activate;
 pub(crate) mod apikey;
 pub mod bootstrap;
 pub mod consent;
+pub mod events;
 pub mod gdpr;
+pub mod hooks;
+pub mod ids;
 pub mod invite_gate;
 pub mod job;
 pub(crate) mod login;
+pub mod oauth;
 pub mod org;
 pub mod pow;
 pub(crate) mod qr;
 pub mod register;
 pub(crate) mod reset;
 pub mod routes;
+pub(crate) mod sealed;
 pub mod service_api;
 pub(crate) mod stepup;
 pub mod store;
@@ -59,6 +64,19 @@ pub use webauthn::{
 
 use mintworks_core::refs::RefPurpose;
 use mintworks_core::settings::SettingDef;
+
+/// Declares [`events`] and [`hooks`], so a Rune subscriber validates with no Rust one, and
+/// registers the [`ids`] prefixes.
+pub fn install(builder: mintworks_core::AppBuilder) -> mintworks_core::AppBuilder {
+	builder
+		.id_prefix(ids::OauthIdentityId::PREFIX, "mintworks-auth")
+		.event::<events::AccountActivated>()
+		.event::<events::MembershipAccepted>()
+		.event::<events::MembershipRemoved>()
+		.hook_point::<hooks::AccountExport>()
+		.hook_point::<hooks::AccountErase>()
+		.hook_point::<hooks::OrgDeleted>()
+}
 
 /// The purposes this crate spends refs for, registered with
 /// `AppBuilder::ref_purposes(mintworks_auth::REF_PURPOSES)`; `register` answers
@@ -161,6 +179,7 @@ pub static SETTINGS: &[SettingDef] = &[
 
 /// Declared so the unprefixed environment namespace cannot collide with a setting's variable.
 /// `auth.jwt_key` belongs to `mintworks-core`, which is what verifies the token.
-pub static SECRETS: &[&str] = &["auth.token_key", "pow.hmac_key", "auth.webauthn_key"];
+pub static SECRETS: &[&str] =
+	&["auth.token_key", "pow.hmac_key", "auth.webauthn_key", "auth.oauth_state_key"];
 
 // vim: ts=4

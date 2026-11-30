@@ -10,6 +10,7 @@
 use mintworks_core::error::StatusCode;
 use mintworks_core::prelude::*;
 use mintworks_invoice::draft::Priced;
+use mintworks_invoice::ids::InvoiceId;
 use mintworks_invoice::store::{
 	Invoice, InvoiceFilter, InvoiceLine, InvoicePatch, InvoiceSortKey, InvoiceStatus,
 	InvoiceSummary, InvoiceVatGroup, IssueInvoice, ListedInvoice, MonthBucket, NewInvoice,
@@ -318,6 +319,7 @@ async fn update_draft_row(
 			discount_value   = COALESCE($15, discount_value),
 			series_code      = CASE WHEN $16 THEN $17 ELSE series_code END,
 			doc_lang         = CASE WHEN $18 THEN $19 ELSE doc_lang END,
+			keep_draft       = COALESCE($22, keep_draft),
 			version          = version + 1,
 			updated_at       = $20
 		 WHERE id = $21 AND status = 'DRAFT' RETURNING *",
@@ -343,6 +345,7 @@ async fn update_draft_row(
 	.bind(p.doc_lang.value())
 	.bind(Timestamp::now().0)
 	.bind(id)
+	.bind(p.keep_draft)
 	.fetch_optional(&mut *conn)
 	.await
 	.one(invoice_row)
@@ -671,52 +674,64 @@ pub(crate) async fn delete_draft(s: &PgStore, id: i64) -> ClResult<bool> {
 	Ok(done.rows_affected() > 0)
 }
 
-pub(crate) async fn sweep_drafts(s: &PgStore, cutoff: Timestamp) -> ClResult<u64> {
-	// Not a draft whose payment holds money, nor a live subscription's renewal: deleting it sent
-	// a later-succeeding payment into `settle_full`'s "no invoice" branch.
-	const LIVE: &str = "AND NOT EXISTS (SELECT 1 FROM payment_allocations a
-	                      JOIN payments p ON p.id = a.payment_id
-	                     WHERE a.invoice_id = invoices.id
-	                       AND p.status IN ('PENDING','AWAITING_USER','RESERVED','AUTHORIZED',
-	                                        'SUCCEEDED','PARTIALLY_SUCCEEDED'))
-	                     AND NOT EXISTS (SELECT 1 FROM plan_invoices pi
-	                      JOIN subscriptions s ON s.id = pi.subscription_id
-	                     WHERE pi.invoice_id = invoices.id AND pi.kind = 'RENEWAL'
-	                       AND s.status <> 'CANCELED')";
+/// Not a draft whose payment holds money, nor a live subscription's renewal: deleting it sent
+/// a later-succeeding payment into `settle_full`'s "no invoice" branch.
+const SWEEPABLE: &str = "invoices.status IN ('DRAFT','PENDING') AND invoices.updated_at < $1
+	AND NOT invoices.keep_draft
+	AND NOT EXISTS (SELECT 1 FROM payment_allocations a
+	                  JOIN payments p ON p.id = a.payment_id
+	                 WHERE a.invoice_id = invoices.id
+	                   AND p.status IN ('PENDING','AWAITING_USER','RESERVED','AUTHORIZED',
+	                                    'SUCCEEDED','PARTIALLY_SUCCEEDED'))
+	AND NOT EXISTS (SELECT 1 FROM plan_invoices pi
+	                  JOIN subscriptions s ON s.id = pi.subscription_id
+	                 WHERE pi.invoice_id = invoices.id AND pi.kind = 'RENEWAL'
+	                   AND s.status <> 'CANCELED')";
+
+pub(crate) async fn sweepable_drafts(s: &PgStore, cutoff: Timestamp) -> ClResult<Vec<i64>> {
+	sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+		"SELECT id FROM invoices WHERE {SWEEPABLE} ORDER BY id"
+	)))
+	.bind(cutoff.0)
+	.fetch_all(&mut *s.reader().await?)
+	.await
+	.db()
+}
+
+pub(crate) async fn sweep_draft(s: &PgStore, id: i64, cutoff: Timestamp) -> ClResult<bool> {
 	let tx = s.write_tx().await?;
 	sqlx::query(sqlx::AssertSqlSafe(format!(
 		"DELETE FROM payment_allocations
-		  WHERE invoice_id IN
-		        (SELECT id FROM invoices
-		          WHERE status IN ('DRAFT','PENDING') AND updated_at < $1 {LIVE})"
+		  WHERE invoice_id IN (SELECT id FROM invoices WHERE id = $2 AND {SWEEPABLE})"
 	)))
 	.bind(cutoff.0)
+	.bind(id)
 	.execute(&mut *tx.lock().await?)
 	.await
 	.db()?;
 	sqlx::query(sqlx::AssertSqlSafe(format!(
 		"DELETE FROM objects
-		  WHERE type = $1
+		  WHERE type = $3
 		    AND EXISTS (SELECT 1 FROM invoices
 		                 WHERE invoices.uid = objects.uid AND invoices.org_id = objects.org_id
-		                   AND invoices.status IN ('DRAFT','PENDING') AND invoices.updated_at < $2 {LIVE})"
+		                   AND invoices.id = $2 AND {SWEEPABLE})"
 	)))
-	.bind(INVOICE_EXT)
 	.bind(cutoff.0)
+	.bind(id)
+	.bind(INVOICE_EXT)
 	.execute(&mut *tx.lock().await?)
 	.await
 	.db()?;
 	let done = sqlx::query(sqlx::AssertSqlSafe(format!(
-		"DELETE FROM invoices WHERE id IN
-		        (SELECT id FROM invoices
-		          WHERE status IN ('DRAFT','PENDING') AND updated_at < $1 {LIVE})"
+		"DELETE FROM invoices WHERE id = $2 AND status IN ('DRAFT','PENDING') AND {SWEEPABLE}"
 	)))
 	.bind(cutoff.0)
+	.bind(id)
 	.execute(&mut *tx.lock().await?)
 	.await
 	.db()?;
 	tx.commit().await?;
-	Ok(done.rows_affected())
+	Ok(done.rows_affected() > 0)
 }
 
 pub(crate) async fn issued_without_document(s: &PgStore, limit: i64) -> ClResult<Vec<i64>> {

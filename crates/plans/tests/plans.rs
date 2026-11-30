@@ -10,12 +10,14 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use mintworks_auth::InviteGate;
+use mintworks_billing::ids::PaymentId;
 use mintworks_billing::store::BillingStore;
 use mintworks_billing::{Allocation, ManualPayment, allocate};
 use mintworks_core::refs::{CreateRef, RefStore, Refs};
-use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, ids::SellerId, prelude::*};
+use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, prelude::*};
 use mintworks_entitle::{Entitle, EntitleStore, EntitlementDef, EntitlementRegistry};
 use mintworks_entitle::{GrantReq, Source};
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::store::{Invoice, InvoiceStatus, InvoiceStore, Seller, SellerVersionPatch};
 use mintworks_plans::{
 	CheckoutReq, OfferDef, PayMethod, PlanStore, Plans, QuoteReq, reconcile_with,
@@ -628,8 +630,8 @@ async fn a_zero_total_settlement_pays_no_referral_reward() {
 		.await
 		.unwrap()
 		.unwrap();
-	let ev = mintworks_core::event::Event::PaymentSettled { payment, invoice, org };
-	mintworks_plans::events::handle(app.clone(), ev).await.unwrap();
+	let ev = mintworks_billing::events::PaymentSettled { payment, invoice, org };
+	mintworks_plans::events::on_settled(app.clone(), ev).await.unwrap();
 	assert_eq!(other_credits(&app).await, 0, "the inviter earned nothing");
 }
 

@@ -2,9 +2,11 @@
 //! `mintworks_plans::PlanStore` over PostgreSQL — the SQLite adapter's `plans.rs` in PG dialect.
 
 use async_trait::async_trait;
-use mintworks_core::ids::{OfferId, SubscriptionId};
+use mintworks_billing::ids::PaymentId;
 use mintworks_core::prelude::*;
 use mintworks_core::refs::RefStore;
+use mintworks_invoice::ids::InvoiceId;
+use mintworks_plans::ids::{OfferId, SubscriptionId};
 use mintworks_plans::{
 	LinkOutcome, NewOffer, NewPlanInvoice, Offer, OfferEntitlement, OfferPrice, PlanInvoice,
 	PlanStore, SubStatus, Subscription,

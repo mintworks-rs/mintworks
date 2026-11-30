@@ -18,13 +18,14 @@ use mintworks_core::app::{App, AppBuilder};
 use mintworks_core::config::Config;
 use mintworks_core::ctx::Ctx;
 use mintworks_core::error::Error;
-use mintworks_core::ids::{RefId, SellerId};
+use mintworks_core::ids::RefId;
 use mintworks_core::money::{CurrencyCode, Money, Qty};
 use mintworks_core::refs::{NewRef, RefStore, Refs};
 use mintworks_core::store::CoreStore;
 use mintworks_core::types::{Patch, Timestamp};
 use mintworks_invoice::currency::{Currency, RateMode, effective_rate_e6, rate_on};
 use mintworks_invoice::draft::{self, IssueNow, KIND_SWEEP, Line, NewDraft, Party, seed};
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::numbering;
 use mintworks_invoice::routes::{InvoicePatchBody, InvoiceView};
 use mintworks_invoice::service_api::{Invoices, MAX_PAGE_LIMIT};
@@ -1781,7 +1782,7 @@ async fn opt_in_eur(sql: &SqliteStore) {
 fn a_blank_name_en_falls_back_to_name() {
 	let svc = |name_en: Option<&str>| mintworks_invoice::store::Service {
 		id: 1,
-		uid: mintworks_core::ids::ServiceId::generate(),
+		uid: mintworks_invoice::ids::ServiceId::generate(),
 		org_id: 1,
 		code: None,
 		name: "Ora".to_owned(),
@@ -1809,7 +1810,7 @@ fn a_hu_en_join_past_the_description_limit_keeps_the_hungarian_name() {
 	let (hu, en) = ("á".repeat(400), "e".repeat(400));
 	let svc = |name: &str, name_en: &str| mintworks_invoice::store::Service {
 		id: 1,
-		uid: mintworks_core::ids::ServiceId::generate(),
+		uid: mintworks_invoice::ids::ServiceId::generate(),
 		org_id: 1,
 		code: None,
 		name: name.to_owned(),

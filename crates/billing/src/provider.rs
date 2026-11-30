@@ -11,6 +11,7 @@ use std::{collections::HashMap, fmt, str::FromStr, sync::Arc};
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use mintworks_core::prelude::*;
+use mintworks_invoice::ids::InvoiceId;
 use serde::Serialize;
 
 /// Where a payment has got to, as the framework names it.

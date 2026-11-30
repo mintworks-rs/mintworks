@@ -3,13 +3,14 @@
 //! `expect`. This file is the truth.
 
 use axum::http::{HeaderValue, Method};
-use mintworks_auth::store::{AuthStore, NewWebauthnCredential, OrgKind};
+use mintworks_auth::store::{AuthStore, NewOauthIdentity, NewWebauthnCredential, OrgKind};
 use mintworks_billing::provider::PaymentState;
 use mintworks_billing::store::{BillingStore, NewPayment};
 use mintworks_core::blob::blob_path;
 use mintworks_core::ids::RefId;
 use mintworks_core::prelude::*;
 use mintworks_core::refs::{NewRef, RefStatus, RefStore};
+use mintworks_invoice::ids::InvoiceId;
 use mintworks_invoice::store::{InvoiceDocument, PartyPatch};
 use mintworks_invoice::{InvoiceStore, PartyKind};
 use serde_json::json;
@@ -34,6 +35,8 @@ pub enum O {
 	Child,
 	/// `cred(X)`: a WebAuthn credential row of X's account; [`OWN`] is the caller's.
 	Cred(&'static str),
+	/// `ident(X)`: an `oauth_identities` row of X's account; [`OWN`] is the caller's.
+	Ident(&'static str),
 	/// An `invoice_download` ref of A, keyed by uid; the listing is searched for its code.
 	DownloadLink,
 	/// An `invoice_download` ref on a real issued invoice and its PDF, keyed by code.
@@ -137,6 +140,11 @@ const fn cred(who: &'static str) -> Option<O> {
 	Some(O::Cred(who))
 }
 
+#[allow(clippy::unnecessary_wraps)]
+const fn ident(who: &'static str) -> Option<O> {
+	Some(O::Ident(who))
+}
+
 const QR_STATUS: &str = "GET /api/auth/qr/{sessionId}/status";
 const QR_DETAILS: &str = "GET /api/auth/qr/{sessionId}/details";
 const QR_RESPOND: &str = "POST /api/auth/qr/{sessionId}/respond";
@@ -148,6 +156,8 @@ const KEY_PATCH: &str = "PATCH /api/api-keys/{uid}";
 const KEY_DELETE: &str = "DELETE /api/api-keys/{uid}";
 const SETTING_PUT: &str = "PUT /api/account/settings/{key}";
 const ACCOUNT_PATCH: &str = "PATCH /api/account";
+const OAUTH_CONNECT: &str = "POST /api/account/oauth/{provider}/connect";
+const OAUTH_UNLINK: &str = "DELETE /api/account/oauth/{uid}";
 
 #[rustfmt::skip]
 pub const ROWS: &[Row] = &[
@@ -369,6 +379,24 @@ pub const ROWS: &[Row] = &[
 	row("CU-200", "impersonation", "GET /api/admin/payments", None, FORBIDDEN, "operator routes re-read the target's root membership (§1.8)"),
 	row("CU-201", "key_operator", "GET /api/admin/payments", None, SCOPE, "an unscoped operator route"),
 	row("CU-202", "impersonation", "POST /api/admin/payments", None, FORBIDDEN, "level precedes step-up (D-2)"),
+	// OAuth account routes: `{provider}`/`{uid}` take them out of the level layers. No provider is
+	// registered, so connect past its gates is `E-AUTH-OAUTH-PROVIDER`, which reads as Allow.
+	row("CU-203", "owner_a", OAUTH_CONNECT, None, ALLOW, "own account, fresh step-up"),
+	row("CU-204", "owner_a_stale", OAUTH_CONNECT, None, STEPUP, "stale"),
+	row("CU-205", "no_consent", OAUTH_CONNECT, None, CONSENT, "gated"),
+	row("CU-206", "key_a_all", OAUTH_CONNECT, None, SCOPE, "unscoped"),
+	row("CU-207", "anon", OAUTH_CONNECT, None, TOKEN, "authenticated"),
+	row("CU-208", "impersonation", OAUTH_CONNECT, None, IMPOSSIBLE, "step-up"),
+	row("CU-209", "fresh(removed_a)", OAUTH_CONNECT, None, ALLOW, "account-level"),
+	row("CU-210", "fresh(suspended_org_member)", OAUTH_CONNECT, None, ALLOW, "account-level"),
+	row("CU-211", "owner_a", OAUTH_UNLINK, ident("owner_a"), ALLOW, "own identity, fresh step-up; the password remains"),
+	row("CU-212", "owner_a", OAUTH_UNLINK, ident("member_a"), NOTFOUND, "another account's identity (cross-account rule)"),
+	row("CU-213", "owner_a_stale", OAUTH_UNLINK, ident("owner_a"), STEPUP, "stale"),
+	row("CU-214", "no_consent", OAUTH_UNLINK, ident("no_consent"), CONSENT, "gated"),
+	row("CU-215", "key_a_all", OAUTH_UNLINK, ident("admin_a"), SCOPE, "unscoped"),
+	row("CU-216", "impersonation", OAUTH_UNLINK, ident("member_a"), IMPOSSIBLE, "step-up"),
+	row("CU-217", "fresh(removed_a)", OAUTH_UNLINK, ident(OWN), ALLOW, "account-level"),
+	row("CU-218", "fresh(suspended_org_member)", OAUTH_UNLINK, ident(OWN), ALLOW, "account-level"),
 ];
 
 /// What a row's object resolved to.
@@ -452,6 +480,20 @@ async fn target(fx: &'static Fixture, o: O, caller: &Subject) -> Target {
 				};
 				fx.store.put_webauthn_credential(&new, 100).await.unwrap().unwrap();
 				plain(format!("cred({})", owner.name), id)
+			}
+			O::Ident(who) => {
+				let owner = if who == OWN { caller } else { fx.subject(who).clone() };
+				let acct = account_of(fx, &owner).await;
+				let new = NewOauthIdentity {
+					account_id: acct.id,
+					provider: "matrix".into(),
+					subject: format!("matrix-ident-{}", unique()),
+					email: None,
+					email_verified: false,
+					created_at: Timestamp::now(),
+				};
+				let row = fx.store.oauth_identity_insert(&new).await.unwrap();
+				plain(format!("ident({})", owner.name), row.uid.into_string())
 			}
 			O::Paid => {
 				let inv = make(fx, IssuedInvoice, A).await;

@@ -1,0 +1,25 @@
+[package]
+name = "mintworks-spend"
+description = "The operator's outgoing-spend ledger for Mintworks: micro-EUR records, per-subject budgets, rolling windows and a daily ceiling."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["saas", "framework", "budget"]
+categories = ["web-programming"]
+
+[dependencies]
+async-trait.workspace = true
+mintworks-core.workspace = true
+
+[dev-dependencies]
+mintworks-store-sqlite = { path = "../../adapters/store-sqlite" }
+tokio.workspace = true
+
+[lints]
+workspace = true

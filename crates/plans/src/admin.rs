@@ -4,11 +4,11 @@
 
 use std::collections::HashMap;
 
+use crate::ids::SubscriptionId;
 use mintworks_billing::provider::PaymentState;
 use mintworks_core::auth_mw::{require_operator, require_stepup};
 use mintworks_core::ctx::Ctx;
-use mintworks_core::event::{Event, emit};
-use mintworks_core::ids::SubscriptionId;
+use mintworks_core::hooks::emit;
 use mintworks_core::prelude::*;
 use mintworks_entitle::{Entitle, Source};
 use mintworks_invoice::invoice_store;
@@ -240,7 +240,7 @@ pub(crate) async fn reprice(
 	for s in &subs {
 		emit(
 			&plans.app,
-			Event::SubscriptionRepriced {
+			crate::events::SubscriptionRepriced {
 				subscription: s.uid.clone(),
 				price: s.price,
 				currency: s.currency.clone(),

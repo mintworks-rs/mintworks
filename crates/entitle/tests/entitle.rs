@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
+use mintworks_auth::events::MembershipRemoved;
 use mintworks_auth::store::{AuthStore, NewAccount, Org, OrgKind, Role};
-use mintworks_core::event::Event;
 use mintworks_core::ids::AccountId;
 use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, error::Error, types::Timestamp};
 use mintworks_entitle::{
@@ -54,7 +54,10 @@ async fn setup_with(
 	let builder = AppBuilder::new()
 		.config(config)
 		.store(Arc::new(store.clone()) as Arc<dyn mintworks_core::store::CoreStore>)
-		.extension(Arc::new(store.clone()) as Arc<dyn EntitleStore>);
+		.extension(Arc::new(store.clone()) as Arc<dyn EntitleStore>)
+		.extension(Arc::new(store.clone()) as Arc<dyn AuthStore>)
+		.settings(mintworks_auth::SETTINGS);
+	let builder = mintworks_auth::install(builder);
 	let app = hook(mintworks_entitle::install(
 		builder,
 		[
@@ -242,12 +245,21 @@ async fn seats_of_account_is_own_only_and_the_gdpr_hook_exports_and_erases() {
 	let err = ent.seats_of_account(&user(s.outsider.0), member).await.unwrap_err();
 	assert!(matches!(err, Error::NotFound), "another user's seats are not found");
 
-	let hook = app.account_data_hooks.iter().find(|h| h.name() == "seats").unwrap();
-	let export = hook.export(&s.member.1).await.unwrap();
-	assert_eq!(export[0]["org"], s.org.uid.as_str());
-	assert_eq!(export[0]["key"], "seats");
-	hook.erase(&s.member.1).await.unwrap();
-	assert!(ent.seats(&s.owner, s.org.uid.as_str(), "seats").await.unwrap().is_empty());
+	let auth = mintworks_auth::Auth::new(app.clone());
+	let stepped = Ctx { auth_at: Some(Timestamp::now().0), ..user(s.member.0) };
+	let (_, doc) = auth.export_account(&stepped).await.unwrap();
+	assert_eq!(doc["seats"][0]["org"], s.org.uid.as_str());
+	assert_eq!(doc["seats"][0]["key"], "seats");
+
+	// Erasure drops the shared membership, and its `MembershipRemoved` releases the seat.
+	auth.erase_account(&stepped, "member@seat.test").await.unwrap();
+	for _ in 0..100 {
+		if ent.seats(&s.owner, s.org.uid.as_str(), "seats").await.unwrap().is_empty() {
+			return;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	}
+	panic!("the erased member's seat was not released");
 }
 
 #[tokio::test]
@@ -283,7 +295,7 @@ async fn membership_removed_event_releases_seat() {
 	let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 	// Handlers run in registration order, so this one fires after entitle's release.
 	let (app, ctx, store) = setup_with(&db, |b| {
-		b.on_event(move |_, _| {
+		b.on::<MembershipRemoved, _, _>(move |_, _| {
 			let _ = tx.send(());
 			async { Ok(()) }
 		})
@@ -298,8 +310,8 @@ async fn membership_removed_event_releases_seat() {
 			.unwrap()
 	);
 	assert!(store.remove_membership(s.org.id, *id).await.unwrap());
-	let ev = Event::MembershipRemoved { org: s.org.uid.clone(), account: uid.clone() };
-	mintworks_core::event::emit(&app, ev);
+	let ev = MembershipRemoved { org: s.org.uid.clone(), account: uid.clone() };
+	mintworks_core::hooks::emit(&app, ev);
 	tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
 		.await
 		.unwrap()

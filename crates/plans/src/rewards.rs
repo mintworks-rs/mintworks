@@ -3,6 +3,7 @@
 //! side. The offer comes from a root-owned ref's `params.reward.{inviter,invitee}`, else the
 //! setting `plans.reward.<ref_type>.<side>`; blank means no reward.
 
+use mintworks_billing::ids::PaymentId;
 use mintworks_core::app::App;
 use mintworks_core::auth_mw::require_operator;
 use mintworks_core::ctx::Ctx;
@@ -10,6 +11,7 @@ use mintworks_core::ids::RefId;
 use mintworks_core::prelude::*;
 use mintworks_core::refs::{RefUse, Refs};
 use mintworks_entitle::{Entitle, GrantReq, Source};
+use mintworks_invoice::ids::InvoiceId;
 use serde::{Deserialize, Serialize};
 
 use crate::service::Plans;

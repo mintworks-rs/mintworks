@@ -5,6 +5,7 @@
 
 pub mod compact;
 pub mod hook;
+pub mod ids;
 pub mod pool;
 pub mod routes;
 pub mod run;
@@ -25,6 +26,13 @@ pub use store::{
 };
 pub use tool::{Access, SpaceGrant, Tool, ToolRun, Tools};
 pub use tools::memory_tools;
+
+/// Registers the [`ids`] prefixes. Stores, settings and hooks stay the application's to register.
+pub fn install(builder: mintworks_core::AppBuilder) -> mintworks_core::AppBuilder {
+	builder
+		.id_prefix(ids::RunId::PREFIX, "mintworks-agent")
+		.id_prefix(ids::ThreadId::PREFIX, "mintworks-agent")
+}
 
 use mintworks_core::settings::SettingDef;
 

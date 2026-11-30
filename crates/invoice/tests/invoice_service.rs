@@ -15,7 +15,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, ids::SellerId, prelude::*};
+use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, prelude::*};
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::{
 	draft::{Line, NewDraft, Party},
 	money::{Discount, DraftLine},
@@ -273,6 +274,16 @@ async fn service_full(
 	hook: Option<std::sync::Arc<dyn PricingHook>>,
 	probe: Option<std::sync::Arc<dyn mintworks_invoice::FilingProbe>>,
 ) -> (App, Invoices, SqliteStore) {
+	service_extra(db, hook, probe, |b, _| b).await
+}
+
+/// As [`service_full`], with `extra` applied to the builder (hooks, a `TxScope`).
+async fn service_extra(
+	db: &TmpDb,
+	hook: Option<std::sync::Arc<dyn PricingHook>>,
+	probe: Option<std::sync::Arc<dyn mintworks_invoice::FilingProbe>>,
+	extra: impl FnOnce(AppBuilder, &SqliteStore) -> AppBuilder,
+) -> (App, Invoices, SqliteStore) {
 	let store = open(db).await;
 	store.migrate(&[mintworks_store_sqlite::FRAMEWORK]).await.unwrap();
 	// Seeded disabled; the multi-currency cases here bill in both.
@@ -299,7 +310,7 @@ async fn service_full(
 	if let Some(probe) = probe {
 		builder = builder.extension(probe);
 	}
-	let app = builder.build().await.unwrap();
+	let app = extra(builder, &store).build().await.unwrap();
 
 	sqlx::query(
 		"INSERT INTO accounts (id, uid, email, created_at) VALUES (1, 'acc_t', 't@e.st', 0)",
@@ -492,7 +503,7 @@ async fn list_page_counts_past_the_page_and_only_a_full_default_page_has_a_next(
 	}
 
 	let unknown = InvoiceFilter {
-		party: Some(mintworks_core::ids::PartyId::generate()),
+		party: Some(mintworks_invoice::ids::PartyId::generate()),
 		..InvoiceFilter::default()
 	};
 	let err = invoices.list_page(&ctx, &unknown, None, 2).await.unwrap_err();
@@ -603,9 +614,15 @@ async fn storno_of_a_discounted_invoice_reconciles() {
 		.await
 		.unwrap();
 
-	let st = mintworks_invoice::storno::run(&app, &store, &issued, "teves szamlazas")
-		.await
-		.unwrap();
+	let st = mintworks_invoice::storno::run(
+		&app,
+		&mintworks_core::ctx::Ctx::system("test"),
+		&store,
+		&issued,
+		"teves szamlazas",
+	)
+	.await
+	.unwrap();
 
 	let lines = store.invoice_lines(st.id).await.unwrap();
 	let l = &lines[0];
@@ -2451,9 +2468,15 @@ async fn a_storno_line_keeps_its_discount_value_and_amount_in_the_same_sign() {
 		let original = &store.invoice_lines(issued.id).await.unwrap()[0];
 		let before = original.discount_value.unwrap();
 
-		let st = mintworks_invoice::storno::run(&app, &store, &issued, "teves szamlazas")
-			.await
-			.unwrap();
+		let st = mintworks_invoice::storno::run(
+			&app,
+			&mintworks_core::ctx::Ctx::system("test"),
+			&store,
+			&issued,
+			"teves szamlazas",
+		)
+		.await
+		.unwrap();
 		let line = &store.invoice_lines(st.id).await.unwrap()[0];
 		let after = line.discount_value.unwrap();
 
@@ -2932,7 +2955,7 @@ async fn a_view_pairs_a_storno_with_its_original_and_pages_on_uids() {
 	// The listing resolves the same three uids by join rather than per row, so it is asserted
 	// separately from `full` above.
 	let listed = invoices.list_full(&ctx, &InvoiceFilter::default(), None, 10).await.unwrap();
-	let find = |uid: &mintworks_core::prelude::InvoiceId| {
+	let find = |uid: &mintworks_invoice::ids::InvoiceId| {
 		listed
 			.iter()
 			.find(|f| f.invoice.uid == *uid)
@@ -5162,7 +5185,9 @@ async fn revenue_buckets_invoiced_and_received_huf_by_month() {
 	issue(
 		&format!("{year}-02-12"),
 		NewDraft {
-			billing_party: Party::Uid(mintworks_core::ids::PartyId::from_trusted("prt_us".into())),
+			billing_party: Party::Uid(mintworks_invoice::ids::PartyId::from_trusted(
+				"prt_us".into(),
+			)),
 			..plain_draft()
 		},
 	)
@@ -6744,7 +6769,7 @@ async fn the_operator_reads_every_orgs_invoices_with_their_buyer() {
 	let all = InvoiceFilter::default();
 	let (rows, total, _) = invoices.operator_list_page(&operator, &all, None, 10).await.unwrap();
 	assert_eq!(total, 2);
-	let buyer_of = |uid: &mintworks_core::ids::InvoiceId| {
+	let buyer_of = |uid: &mintworks_invoice::ids::InvoiceId| {
 		let row = rows.iter().find(|r| &r.full.invoice.uid == uid).unwrap();
 		row.buyer_org.as_ref().unwrap().org_name.clone()
 	};
@@ -6761,6 +6786,157 @@ async fn the_operator_reads_every_orgs_invoices_with_their_buyer() {
 	assert_eq!(detail.buyer_org.unwrap().org_uid.as_str(), "org_other");
 	let err = invoices.operator_detail(&tenant_admin, theirs.uid.as_str()).await.unwrap_err();
 	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+}
+
+/// `bin/mintworks`'s `StoreTxScope`, minus the Rune flag: hook + store write in one `write_tx`.
+struct TestTxScope(SqliteStore);
+
+impl mintworks_invoice::hooks::TxScope for TestTxScope {
+	fn scoped<'a>(
+		&'a self,
+		body: mintworks_invoice::hooks::TxBody<'a>,
+	) -> mintworks_invoice::hooks::TxBody<'a> {
+		Box::pin(async move {
+			let tx = self.0.write_tx().await?;
+			match SqliteStore::scope_writes(&tx, body).await {
+				Ok(()) => tx.commit().await,
+				Err(e) => {
+					tx.rollback().await?;
+					Err(e)
+				}
+			}
+		})
+	}
+}
+
+fn veto() -> mintworks_core::error::Error {
+	mintworks_core::error::Error::coded(
+		mintworks_core::error::StatusCode::CONFLICT,
+		"E-TEST-VETO",
+		"vetoed",
+	)
+}
+
+/// `invoice.before_issue` runs before number allocation: a veto leaves the series untouched.
+#[tokio::test]
+async fn a_before_issue_veto_consumes_no_number_and_keeps_the_draft() {
+	let db = TmpDb::new("before-issue-veto");
+	let (_app, invoices, store) = service_extra(&db, None, None, |b, _| {
+		b.hook::<mintworks_invoice::hooks::BeforeIssue, _, _>(|_, _, _| {
+			std::future::ready(Err(veto()))
+		})
+	})
+	.await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let draft = invoices
+		.draft(
+			&ctx,
+			&NewDraft {
+				billing_party: Party::OrgDefault,
+				lines: vec![adhoc(1_000_000, 100_000, None)],
+				..NewDraft::default()
+			},
+		)
+		.await
+		.unwrap();
+
+	let err = invoices.issue(&ctx, draft.uid.as_str()).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-TEST-VETO");
+	let allocated: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(next_no), 0) FROM doc_series")
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(allocated, 0, "a vetoed issue allocates no number");
+	let status: String = sqlx::query_scalar("SELECT status FROM invoices WHERE uid = ?")
+		.bind(draft.uid.as_str())
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(status, "DRAFT");
+}
+
+/// `invoice.on_delete` runs in the delete's transaction: its veto keeps the draft and rolls
+/// back what the hook itself wrote.
+#[tokio::test]
+async fn an_on_delete_veto_keeps_the_draft_and_rolls_back_the_hooks_write() {
+	let db = TmpDb::new("on-delete-veto");
+	let (_app, invoices, store) = service_extra(&db, None, None, |b, store| {
+		b.extension(std::sync::Arc::new(TestTxScope(store.clone()))
+			as std::sync::Arc<dyn mintworks_invoice::hooks::TxScope>)
+			.hook::<mintworks_invoice::hooks::OnDelete, _, _>(|app, _, _| async move {
+				app.settings.set("invoice.draft_ttl_days", "99", None).await?;
+				Err(veto())
+			})
+	})
+	.await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let draft = invoices
+		.draft(
+			&ctx,
+			&NewDraft {
+				billing_party: Party::OrgDefault,
+				lines: vec![adhoc(1_000_000, 100_000, None)],
+				..NewDraft::default()
+			},
+		)
+		.await
+		.unwrap();
+
+	let err = invoices.delete_draft(&ctx, draft.uid.as_str()).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-TEST-VETO");
+	let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM invoices WHERE uid = ?")
+		.bind(draft.uid.as_str())
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(left, 1, "the vetoed draft is still there");
+	let written: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key = 'invoice.draft_ttl_days'")
+			.fetch_one(store.read_pool())
+			.await
+			.unwrap();
+	assert_eq!(written, 0, "the hook's write rolled back with the delete");
+}
+
+/// The unattended sweep goes through `invoice.on_delete` too, and a veto keeps the draft.
+#[tokio::test]
+async fn the_sweep_runs_on_delete_and_honours_a_veto() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	let db = TmpDb::new("sweep-veto");
+	let ran = std::sync::Arc::new(AtomicBool::new(false));
+	let seen = ran.clone();
+	let (app, invoices, store) = service_extra(&db, None, None, move |b, store| {
+		b.extension(std::sync::Arc::new(TestTxScope(store.clone()))
+			as std::sync::Arc<dyn mintworks_invoice::hooks::TxScope>)
+			.hook::<mintworks_invoice::hooks::OnDelete, _, _>(move |_, _, _| {
+				seen.store(true, Ordering::SeqCst);
+				async move { Err(veto()) }
+			})
+	})
+	.await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let draft = invoices
+		.draft(
+			&ctx,
+			&NewDraft {
+				billing_party: Party::OrgDefault,
+				lines: vec![adhoc(1_000_000, 100_000, None)],
+				..NewDraft::default()
+			},
+		)
+		.await
+		.unwrap();
+
+	let cutoff = Timestamp(Timestamp::now().0 + 10);
+	let gone = mintworks_invoice::draft::sweep_drafts(&app, &store, cutoff).await.unwrap();
+	assert_eq!(gone, 0);
+	assert!(ran.load(Ordering::SeqCst), "the hook ran");
+	let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM invoices WHERE uid = ?")
+		.bind(draft.uid.as_str())
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(left, 1, "the vetoed draft is still there");
 }
 
 // vim: ts=4

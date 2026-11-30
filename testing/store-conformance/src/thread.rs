@@ -2,8 +2,8 @@
 //! `ThreadStore` conformance: what every app-DB adapter must reproduce, driven through the trait
 //! alone. Org confinement lives in `mintworks_agent::Agent`, not here.
 
+use mintworks_agent::ids::ThreadId;
 use mintworks_agent::store::{NewMessage, ThreadStore};
-use mintworks_core::prelude::ThreadId;
 
 use crate::{AppDbHarness, TestModule, fresh_db};
 

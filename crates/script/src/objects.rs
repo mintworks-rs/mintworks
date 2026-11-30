@@ -113,7 +113,7 @@ fn ext_key(type_name: &str, key: &str) -> R<()> {
 
 /// `ulid` is not a dependency of this crate; the tail of a framework id is the same ULID.
 fn mint(prefix: &str) -> String {
-	let id = mintworks_core::ids::ServiceId::generate().into_string();
+	let id = mintworks_invoice::ids::ServiceId::generate().into_string();
 	let tail = id.split_once('_').map_or(id.as_str(), |(_, tail)| tail);
 	format!("{prefix}_{tail}")
 }

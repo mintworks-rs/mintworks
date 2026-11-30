@@ -4,9 +4,9 @@
 //! and seat assignments.
 
 use mintworks_core::error::Error;
-use mintworks_core::ids::GrantId;
 use mintworks_core::store::CoreStore;
 use mintworks_core::types::Timestamp;
+use mintworks_entitle::ids::GrantId;
 use mintworks_entitle::{Debit, EntitleStore, NewGrant, SeatOutcome, Source};
 use serde_json::json;
 

@@ -23,6 +23,7 @@ mintworks-pdf.workspace = true
 mintworks-entitle.workspace = true
 mintworks-plans.workspace = true
 mintworks-nav.workspace = true
+mintworks-spend.workspace = true
 mintworks-llm = { workspace = true, optional = true }
 mintworks-memory = { workspace = true, optional = true }
 mintworks-search = { workspace = true, optional = true }

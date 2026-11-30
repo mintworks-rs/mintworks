@@ -44,6 +44,7 @@ sqlx.workspace = true
 # `Arc<dyn AuthStore>`.
 mintworks-store-sqlite = { path = "../../adapters/store-sqlite" }
 tower = { version = "0.5", features = ["util"] }
+wiremock.workspace = true
 
 [lints]
 workspace = true

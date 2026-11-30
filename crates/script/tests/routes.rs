@@ -1134,7 +1134,7 @@ async fn serve_billing_src(name: &str, src: &str) -> (TmpDb, Router, SqliteStore
 	sqlx::query(
 		"INSERT INTO sellers (id, uid, org_id, nav_base_url, created_at) VALUES (1, ?, ?, '', 0)",
 	)
-	.bind(mintworks_core::ids::SellerId::generate().as_str())
+	.bind(mintworks_invoice::ids::SellerId::generate().as_str())
 	.bind(org)
 	.execute(pool)
 	.await
@@ -2184,6 +2184,108 @@ async fn script_route_mechanism_rows() {
 #[tokio::test]
 async fn script_route_mechanism_rows_red() {
 	run_mech("mech-red", MECH_RED).await;
+}
+
+/// The keys every `app.oauth_provider` test below declares, so only the declaration differs.
+const OAUTH_KEYS: &str = r#"
+	app.setting("app.idp_id", #{ scope: "global", type: "text", "default": "" });
+	app.secret("app.idp_secret");
+"#;
+
+#[tokio::test]
+async fn an_oidc_and_an_oauth2_provider_install_oauth_providers() {
+	use mintworks_auth::oauth::{OauthProviders, ProviderKind, Verified};
+	let src = format!(
+		r#"pub async fn main(app) {{ {OAUTH_KEYS}
+	app.oauth_provider("oidp", #{{ issuer: "https://id.example.test", clientId: "app.idp_id", clientSecret: "app.idp_secret" }});
+	app.oauth_provider("plain", #{{ authorizeUrl: "https://p.example.test/auth", tokenUrl: "https://p.example.test/token",
+		userinfoUrl: "https://p.example.test/me", scope: "profile", subject: "id", email: "mail", emailVerified: true,
+		clientId: "app.idp_id", clientSecret: "app.idp_secret" }});
+}}"#
+	);
+	let (_db, app, _router, _store) =
+		serve_src("oauth-providers", mintworks_auth::routes::consent_gate(), true, &src, false)
+			.await;
+	let providers = app.extensions.get::<OauthProviders>().expect("no OauthProviders installed");
+	let [oidp, plain] = providers.0.as_slice() else {
+		panic!("{} providers installed", providers.0.len());
+	};
+	assert_eq!((oidp.name.as_str(), oidp.client_id_key), ("oidp", "app.idp_id"));
+	assert_eq!(oidp.client_secret_key, "app.idp_secret");
+	assert!(
+		matches!(&oidp.kind, ProviderKind::Oidc { issuer } if issuer == "https://id.example.test")
+	);
+	assert_eq!(plain.name, "plain");
+	assert!(matches!(
+		&plain.kind,
+		ProviderKind::Oauth2 { subject, email, email_verified: Verified::Trusted, .. }
+			if subject == "id" && email == "mail"
+	));
+}
+
+#[tokio::test]
+async fn a_bad_oauth_provider_declaration_fails_the_install() {
+	let ids = r#"clientId: "app.idp_id", clientSecret: "app.idp_secret""#;
+	let oauth2 = r#"authorizeUrl: "https://p.example.test/a", tokenUrl: "https://p.example.test/t",
+		userinfoUrl: "https://p.example.test/u", scope: "s", subject: "id""#;
+	for (name, body, want) in [
+		(
+			"oauth-missing-field",
+			format!(r#"app.oauth_provider("p", #{{ {oauth2}, {ids} }});"#),
+			"are all required",
+		),
+		(
+			"oauth-issuer-mixed",
+			format!(
+				r#"app.oauth_provider("p", #{{ issuer: "https://id.example.test", tokenUrl: "https://p.example.test/t", {ids} }});"#
+			),
+			"issuer excludes the OAuth2 endpoint and field keys",
+		),
+		(
+			"oauth-undeclared-id",
+			r#"app.oauth_provider("p", #{ issuer: "https://id.example.test", clientId: "app.nope", clientSecret: "app.idp_secret" });"#
+				.to_owned(),
+			"clientId 'app.nope' is not an app.setting",
+		),
+		(
+			"oauth-undeclared-secret",
+			r#"app.oauth_provider("p", #{ issuer: "https://id.example.test", clientId: "app.idp_id", clientSecret: "app.nope" });"#
+				.to_owned(),
+			"clientSecret 'app.nope' is not a declared app.secret",
+		),
+		(
+			"oauth-twice",
+			format!(
+				r#"app.oauth_provider("p", #{{ issuer: "https://id.example.test", {ids} }});
+				app.oauth_provider("p", #{{ issuer: "https://id.example.test", {ids} }});"#
+			),
+			"is declared twice",
+		),
+	] {
+		let src = format!("pub async fn main(app) {{ {OAUTH_KEYS} {body} }}");
+		let (_db, builder, _store) =
+			install(name, mintworks_auth::routes::consent_gate(), true, &src, true).await;
+		let Err(e) = builder else {
+			panic!("{name} installed");
+		};
+		assert!(e.to_string().contains(want), "{name}: {e}");
+	}
+}
+
+#[tokio::test]
+async fn app_hook_on_an_account_hook_name_fails_the_install() {
+	let src = r#"pub async fn main(app) { app.hook("auth.account_export", |ctx, input| ()); }"#;
+	let (_db, builder, _store) =
+		install("hook-account", mintworks_auth::routes::consent_gate(), true, src, true).await;
+	let Err(e) = builder else {
+		panic!("app.hook(\"auth.account_export\") installed");
+	};
+	assert!(
+		e.to_string().contains(
+			r#"app.hook("auth.account_export") is not supported; use app.on_account_export"#
+		),
+		"{e}"
+	);
 }
 
 // vim: ts=4

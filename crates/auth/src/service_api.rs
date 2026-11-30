@@ -52,7 +52,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use mintworks_core::app::App;
 use mintworks_core::auth_mw::{require_member_role_on, require_operator, require_role};
 use mintworks_core::ctx::{Actor, Ctx};
-use mintworks_core::event::{Event, emit};
+use mintworks_core::hooks::{emit, run};
 use mintworks_core::prelude::*;
 use mintworks_core::refs::{CreateRef, Ref, Refs};
 use mintworks_core::settings::{
@@ -71,13 +71,14 @@ use crate::org::{
 use crate::stepup::StepUpResponse;
 use crate::store::{
 	Account, AccountStatus, ApiKey, AuthStore, LegalKind, NewAccount, NewApiKey, NewConsent,
-	NewLegalDoc, NewWebauthnCredential, Org, OrgFact, OrgKind, OrgStatus, Role, WebauthnCredential,
+	NewLegalDoc, NewOauthIdentity, NewWebauthnCredential, Org, OrgFact, OrgKind, OrgStatus, Role,
+	WebauthnCredential,
 };
 use crate::token::Tokens;
 use crate::token_check::{TokenCheck, TokenPurpose};
 use crate::webauthn::{self, PasskeyView};
 use crate::{
-	activate, apikey, consent, gdpr, login, pow, qr, register, reset, routes, token, totp,
+	activate, apikey, consent, gdpr, login, oauth, pow, qr, register, reset, routes, token, totp,
 };
 use webauthn_rs::prelude::PublicKeyCredential;
 
@@ -489,12 +490,11 @@ impl Auth {
 	/// usable `role_invite`: `403 E-AUTH-INVITE-EMAIL` for any other address, as it carries a privilege.
 	pub async fn register(&self, ctx: &Ctx, req: &Registration) -> ClResult<()> {
 		let mode = Self::registration_mode(&self.app).await?;
-		let refused = || activate::refusal(&mode);
 		// First, before the proof of work: with signups closed there is nothing to spend that
 		// work on. A refusal here says nothing about a code, because none was given.
 		let ref_code = req.ref_code.as_deref().map(str::trim).filter(|c| !c.is_empty());
 		if ref_code.is_none()
-			&& let Some(e) = refused()
+			&& let Some(e) = activate::refusal(&mode)
 		{
 			return Err(e);
 		}
@@ -550,24 +550,7 @@ impl Auth {
 
 		// Open mode drops an unknown code silently; the others refuse it here, before any
 		// account exists, so a bogus code never leaves a PENDING account behind.
-		let pending_ref = match ref_code {
-			Some(code) => {
-				let r = mintworks_core::refs::Refs::from_app(&self.app)?.by_code(code).await?;
-				let root = self.app.store.root_org_id().await?;
-				let ok = r.as_ref().is_some_and(|r| activate::admits_now(&mode, root, r));
-				if !ok && let Some(e) = refused() {
-					return Err(e);
-				}
-				if ok
-					&& r.as_ref().is_some_and(|r| {
-						r.ref_type == "role_invite" && r.email.as_deref() != Some(email.as_str())
-					}) {
-					return Err(activate::invite_email());
-				}
-				r.map(|r| r.id)
-			}
-			None => None,
-		};
+		let pending_ref = register::registration_ref(&self.app, &mode, ref_code, &email).await?;
 		match store.create_account(&new, &consents).await {
 			Ok((account, _personal_org)) => {
 				if let Some(ref_id) = pending_ref {
@@ -663,7 +646,14 @@ impl Auth {
 		password: Option<String>,
 	) -> ClResult<Tokens> {
 		let done = activate::redeem(&self.app, token, password).await?;
-		let account = done.account;
+		self.announce_activated(ctx, &done).await;
+		self.issue_tokens(&done.account).await
+	}
+
+	/// The `ACTIVATED` audit row and the `AccountActivated` / `MembershipAccepted` events for an
+	/// [`activate::activate_pending`] that succeeded.
+	async fn announce_activated(&self, ctx: &Ctx, done: &activate::Activated) {
+		let account = &done.account;
 		// The same gap `login_totp` had: activation establishes an identity and mints a
 		// session, so it belongs in the subject's own history — `export_account`'s `auditLog`
 		// dump selects on `account_id`, and a public route's `Ctx` is `System`.
@@ -678,16 +668,18 @@ impl Auth {
 		.await;
 		emit(
 			&self.app,
-			Event::AccountActivated {
+			crate::events::AccountActivated {
 				account: account.uid.clone(),
-				org: done.personal,
-				ref_uid: done.ref_uid,
+				org: done.personal.clone(),
+				ref_uid: done.ref_uid.clone(),
 			},
 		);
-		if let Some(org) = done.joined {
-			emit(&self.app, Event::MembershipAccepted { org, account: account.uid.clone() });
+		if let Some(org) = done.joined.clone() {
+			emit(
+				&self.app,
+				crate::events::MembershipAccepted { org, account: account.uid.clone() },
+			);
 		}
-		self.issue_tokens(&account).await
 	}
 
 	/// `auth.registration`, or `closed` while the deprecated `AUTH_REGISTRATION_OPEN` is off
@@ -763,8 +755,22 @@ impl Auth {
 			return Err(login::bad_credentials());
 		}
 
-		// A confirmed second factor stops here and hands out a ticket, never a token pair.
-		if let Some(totp_token) = login::totp_ticket(&self.app, store.as_ref(), &account).await? {
+		self.finish_login(ctx, &account, "password").await
+	}
+
+	/// The end of every login once a first factor is verified: a confirmed TOTP hands out a
+	/// ticket, never a token pair; otherwise the session is minted and audited as `LOGIN`
+	/// with `{"via": via}` (`"password"`, or the OAuth provider's name).
+	///
+	/// Private for the reason [`Self::issue_tokens`] is `pub(crate)`: it verifies nothing.
+	async fn finish_login(
+		&self,
+		ctx: &Ctx,
+		account: &Account,
+		via: &str,
+	) -> ClResult<LoginOutcome> {
+		let store = self.store()?;
+		if let Some(totp_token) = login::totp_ticket(&self.app, store.as_ref(), account).await? {
 			return Ok(LoginOutcome::TotpRequired { totp_token: Some(totp_token) });
 		}
 
@@ -779,10 +785,125 @@ impl Auth {
 			"account",
 			Some(account.uid.as_str()),
 			"LOGIN",
-			None,
+			Some(json!({ "via": via })),
 		)
 		.await;
-		Ok(LoginOutcome::Signed(Box::new(self.issue_tokens(&account).await?)))
+		Ok(LoginOutcome::Signed(Box::new(self.issue_tokens(account).await?)))
+	}
+
+	/// Sign in with an identity an OAuth provider vouched for ([`oauth::oauth_exchange`]).
+	///
+	/// A known identity signs its account in. Otherwise a verified email links the identity to
+	/// the account holding that address, or registers a new one under `auth.registration` with
+	/// the carried ref — no password and no activation mail, because the provider verified the
+	/// address; consents are owed at the router gate. A `PENDING` account is activated on the
+	/// way through, exactly as a token activation would — but an unknown identity adopts one
+	/// only when it has no password or passkey. TOTP still applies.
+	///
+	/// `pub(crate)`: a caller holding an `ExternalIdentity` it built itself would mint a session
+	/// for any email.
+	///
+	/// # Errors
+	/// `403 E-AUTH-OAUTH-UNVERIFIED` for an unknown identity without a verified email,
+	/// `409 E-AUTH-OAUTH-LINKED`, the `auth.registration` refusals, and `ensure_usable`'s.
+	pub(crate) async fn oauth_login(
+		&self,
+		ctx: &Ctx,
+		ident: oauth::ExternalIdentity,
+		carried: oauth::Carried,
+	) -> ClResult<LoginOutcome> {
+		if let oauth::Mode::Link(_) = carried.mode {
+			return Err(Error::internal("oauth: link mode is not supported"));
+		}
+		let store = self.store()?;
+		let (account, identity_id) = if let Some(found) =
+			store.oauth_identity_by_subject(&ident.provider, &ident.subject).await?
+		{
+			let account = store.account_by_id(found.account_id).await?.ok_or(Error::NotFound)?;
+			(account, found.id)
+		} else {
+			// Never auto-link or register on an address the provider did not verify.
+			let email = match &ident.email {
+				Some(e) if ident.email_verified => e.to_lowercase(),
+				_ => return Err(oauth::unverified()),
+			};
+			let account = match store.account_by_email(&email).await? {
+				// Before the insert, so a suspended account gains no identity.
+				Some(a) if a.status != AccountStatus::Pending => {
+					login::ensure_usable(&a)?;
+					a
+				}
+				Some(a) => {
+					// A password or passkey on a PENDING account was set by whoever registered the
+					// address, not proven by this provider: adopting it would hand them the account.
+					if a.pwd_hash.is_some() || !store.webauthn_for_account(a.id).await?.is_empty() {
+						login::ensure_usable(&a)?;
+					}
+					a
+				}
+				None => {
+					self.oauth_register(ctx, &email, carried.ref_code.as_deref(), &ident).await?
+				}
+			};
+			let linked = store
+				.oauth_identity_insert(&NewOauthIdentity {
+					account_id: account.id,
+					provider: ident.provider.clone(),
+					subject: ident.subject.clone(),
+					email: ident.email.clone(),
+					email_verified: ident.email_verified,
+					created_at: Timestamp::now(),
+				})
+				.await?;
+			(account, linked.id)
+		};
+		// Also for a known identity: one linked to a `PENDING` account whose activation was
+		// refused last time retries the activation instead of answering `E-AUTH-PENDING`.
+		let account = if account.status == AccountStatus::Pending {
+			let done = activate::activate_pending(&self.app, store.as_ref(), account, None).await?;
+			self.announce_activated(ctx, &done).await;
+			done.account
+		} else {
+			login::ensure_usable(&account)?;
+			account
+		};
+		store.oauth_identity_touch(identity_id, Timestamp::now()).await?;
+		self.finish_login(ctx, &account, &ident.provider).await
+	}
+
+	/// A new `PENDING` account for a verified OAuth email, holding the admitted ref.
+	async fn oauth_register(
+		&self,
+		ctx: &Ctx,
+		email: &str,
+		ref_code: Option<&str>,
+		ident: &oauth::ExternalIdentity,
+	) -> ClResult<Account> {
+		register::validate(email)?;
+		let mode = Self::registration_mode(&self.app).await?;
+		let pending_ref = register::registration_ref(&self.app, &mode, ref_code, email).await?;
+		let store = self.store()?;
+		let new = NewAccount {
+			email: email.to_owned(),
+			pwd_hash: None,
+			name: None,
+			locale: DEFAULT_LOCALE.to_owned(),
+			org_name: register::local_part(email),
+		};
+		let (account, _personal_org) = store.create_account(&new, &[]).await?;
+		if let Some(ref_id) = pending_ref {
+			store.set_pending_ref(account.id, ref_id).await?;
+		}
+		mintworks_core::audit::log(
+			&self.app.store,
+			&ctx.clone().as_user(account.id),
+			"account",
+			Some(account.uid.as_str()),
+			"REGISTERED",
+			Some(json!({ "via": ident.provider })),
+		)
+		.await;
+		Ok(account)
 	}
 
 	/// A fresh access/refresh pair with `auth_at = now`, plus the login body.
@@ -1125,7 +1246,7 @@ impl Auth {
 	/// The personal org is not deletable here: it goes with the account, through
 	/// [`Auth::erase_account`]. Neither is the root org, which belongs to the deployment.
 	pub async fn delete_org(&self, ctx: &Ctx, org_uid: &str) -> ClResult<()> {
-		let (_caller, org) = self.owner_of(ctx, org_uid).await?;
+		let (caller, org) = self.owner_of(ctx, org_uid).await?;
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
 		if org.kind == OrgKind::Personal {
 			return Err(Error::conflict(
@@ -1146,11 +1267,14 @@ impl Auth {
 				 remove the members, or transfer ownership instead",
 			));
 		}
-		for hook in &self.app.account_data_hooks {
-			if let Err(e) = hook.org_deleted(&org.uid).await {
-				tracing::error!(hook = hook.name(), org = org.uid.as_str(), "org_deleted: {e}");
-			}
+		if let Err(e) = run::<crate::hooks::OrgDeleted>(&self.app, ctx, &org.uid).await {
+			tracing::error!(org = org.uid.as_str(), "org_deleted: {e}");
 		}
+		// The store refuses while any other member has accepted, so the caller's was the one.
+		emit(
+			&self.app,
+			crate::events::MembershipRemoved { org: org.uid.clone(), account: caller.uid.clone() },
+		);
 		mintworks_core::audit::log(
 			&self.app.store,
 			ctx,
@@ -1315,6 +1439,22 @@ impl Auth {
 		Ok(())
 	}
 
+	/// Removes every non-personal membership of an erased account; `MembershipRemoved` per
+	/// accepted one, so a subscriber (entitle's seat release) needs no erase hook of its own.
+	async fn drop_memberships(&self, ctx: &Ctx, account: &Account) -> ClResult<()> {
+		let store = self.store()?;
+		for m in store.orgs_for_account(account.id).await? {
+			if m.kind == OrgKind::Personal {
+				continue;
+			}
+			let Some(org) = store.org_by_uid(&m.uid).await? else { continue };
+			if store.remove_membership(org.id, account.id).await? && m.accepted_at.is_some() {
+				self.member_removed(ctx, &org, account).await;
+			}
+		}
+		Ok(())
+	}
+
 	async fn member_removed(&self, ctx: &Ctx, org: &Org, target: &Account) {
 		mintworks_core::audit::log(
 			&self.app.store,
@@ -1327,7 +1467,7 @@ impl Auth {
 		.await;
 		emit(
 			&self.app,
-			Event::MembershipRemoved { org: org.uid.clone(), account: target.uid.clone() },
+			crate::events::MembershipRemoved { org: org.uid.clone(), account: target.uid.clone() },
 		);
 	}
 
@@ -1507,7 +1647,7 @@ impl Auth {
 
 	/// `{base_url}{path}`, the link shape every auth mail uses.
 	fn link(&self, path: &str) -> String {
-		format!("{}{path}", self.app.config.base_url.trim_end_matches('/'))
+		crate::oauth::absolute(&self.app, path)
 	}
 
 	/// Queues an invitation mail for `r` and audits `action` on the ref. The mail failure is
@@ -1568,7 +1708,10 @@ impl Auth {
 			Some(json!({ "ref": r.uid.as_str() })),
 		)
 		.await;
-		emit(&self.app, Event::MembershipAccepted { org: org.clone(), account: account.uid });
+		emit(
+			&self.app,
+			crate::events::MembershipAccepted { org: org.clone(), account: account.uid },
+		);
 		Ok(org)
 	}
 
@@ -2877,20 +3020,12 @@ impl Auth {
 				.map_err(|e| Error::internal(format!("export semaphore closed: {e}")))?;
 			self.store()?.export_account(account.id, gdpr::EXPORT).await?
 		};
-		let mut doc = gdpr::document(rows)?;
-		for hook in &self.app.account_data_hooks {
-			let section = hook.export(&account.uid).await?;
-			let Some(obj) = doc.as_object_mut() else {
-				return Err(Error::internal("export document is not an object"));
-			};
-			// A hook shadowing a framework section would silently drop rows from the export.
-			if obj.insert(hook.name().to_owned(), section).is_some() {
-				return Err(Error::internal(format!(
-					"account data hook '{}' collides with an export section",
-					hook.name()
-				)));
-			}
-		}
+		let Value::Object(doc) = gdpr::document(rows)? else {
+			return Err(Error::internal("export document is not an object"));
+		};
+		let input = crate::hooks::ExportInput::new(account.uid.clone(), doc);
+		run::<crate::hooks::AccountExport>(&self.app, ctx, &input).await?;
+		let doc = input.into_document()?;
 
 		// `AUDIT_EXPORT`, the action `001_core.sql` names in its `audit_logs.action` comment:
 		// dumping every invoice, payment and consent row for an account has to leave a trace.
@@ -2950,9 +3085,7 @@ impl Auth {
 
 		// Before anonymising, never after: a failed hook then leaves a retryable account rather
 		// than app-DB personal data behind an already-erased one. Hooks are idempotent.
-		for hook in &self.app.account_data_hooks {
-			hook.erase(&account.uid).await?;
-		}
+		run::<crate::hooks::AccountErase>(&self.app, ctx, &account.uid).await?;
 
 		let now = Timestamp::now();
 		// The pre-check above is the message; this is the guarantee. It re-runs the same
@@ -2973,6 +3106,11 @@ impl Auth {
 			None,
 		)
 		.await;
+		// After anonymising: a refused erasure must keep its memberships. A failure here is
+		// logged, since the account is already erased and a retry is refused as a conflict.
+		if let Err(e) = self.drop_memberships(ctx, &account).await {
+			tracing::error!(account = account.uid.as_str(), "erasure membership removal: {e}");
+		}
 
 		Ok(Erasure {
 			status: AccountStatus::Anonymized,

@@ -2945,6 +2945,7 @@ dependencies = [
  "mintworks-search",
  "mintworks-search-linkup",
  "mintworks-search-searxng",
+ "mintworks-spend",
  "mintworks-store-postgres",
  "mintworks-store-sqlite",
  "serde_json",
@@ -2979,6 +2980,7 @@ dependencies = [
  "mintworks-plans",
  "mintworks-script",
  "mintworks-search",
+ "mintworks-spend",
  "mintworks-store-sqlite",
  "serde_json",
  "sqlx",
@@ -3072,6 +3074,7 @@ dependencies = [
  "tower",
  "tracing",
  "webauthn-rs",
+ "wiremock",
 ]
 
 [[package]]
@@ -3199,6 +3202,7 @@ dependencies = [
  "async-trait",
  "handlebars",
  "mintworks-core",
+ "mintworks-spend",
  "mintworks-store-sqlite",
  "parking_lot 0.13.0",
  "serde",
@@ -3329,6 +3333,7 @@ dependencies = [
  "mintworks-pdf",
  "mintworks-plans",
  "mintworks-search",
+ "mintworks-spend",
  "mintworks-store-sqlite",
  "rune",
  "serde",
@@ -3350,7 +3355,7 @@ dependencies = [
  "hex",
  "hyper",
  "mintworks-core",
- "mintworks-llm",
+ "mintworks-spend",
  "mintworks-store-sqlite",
  "parking_lot 0.13.0",
  "serde",
@@ -3388,6 +3393,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mintworks-spend"
+version = "0.5.0"
+dependencies = [
+ "async-trait",
+ "mintworks-core",
+ "mintworks-store-sqlite",
+ "tokio",
+]
+
+[[package]]
 name = "mintworks-store-conformance"
 version = "0.5.0"
 dependencies = [
@@ -3397,13 +3412,13 @@ dependencies = [
  "mintworks-core",
  "mintworks-entitle",
  "mintworks-invoice",
- "mintworks-llm",
  "mintworks-memory",
  "mintworks-nav",
  "mintworks-pdf",
  "mintworks-plans",
  "mintworks-script",
  "mintworks-search",
+ "mintworks-spend",
  "serde_json",
  "tokio",
 ]
@@ -3419,11 +3434,11 @@ dependencies = [
  "mintworks-core",
  "mintworks-entitle",
  "mintworks-invoice",
- "mintworks-llm",
  "mintworks-nav",
  "mintworks-pdf",
  "mintworks-plans",
  "mintworks-search",
+ "mintworks-spend",
  "mintworks-store-conformance",
  "serde_json",
  "sqlx",
@@ -3443,11 +3458,11 @@ dependencies = [
  "mintworks-core",
  "mintworks-entitle",
  "mintworks-invoice",
- "mintworks-llm",
  "mintworks-nav",
  "mintworks-pdf",
  "mintworks-plans",
  "mintworks-search",
+ "mintworks-spend",
  "mintworks-store-conformance",
  "serde_json",
  "sqlx",

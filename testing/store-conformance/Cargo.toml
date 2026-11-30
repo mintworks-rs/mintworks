@@ -24,9 +24,9 @@ mintworks-pdf.workspace = true
 mintworks-plans.workspace = true
 mintworks-script.workspace = true
 mintworks-agent.workspace = true
-mintworks-llm.workspace = true
 mintworks-memory.workspace = true
 mintworks-search.workspace = true
+mintworks-spend.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

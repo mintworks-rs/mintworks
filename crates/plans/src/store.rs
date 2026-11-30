@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `PlanStore`: the offer catalogue, subscriptions and the `plan_invoices` links.
 
+use crate::ids::{OfferId, SubscriptionId};
 use async_trait::async_trait;
+use mintworks_billing::ids::PaymentId;
 use mintworks_core::error::ClResult;
-use mintworks_core::ids::{InvoiceId, OfferId, PaymentId, SubscriptionId};
 use mintworks_core::money::{CurrencyCode, Money};
 use mintworks_core::prelude::Timestamp;
+use mintworks_invoice::ids::InvoiceId;
 use serde::{Deserialize, Serialize};
 
 /// `Money` has no `Serialize`: an amount goes out as the wire's decimal string, beside its

@@ -5,16 +5,21 @@
 //! `uid` ever appears in a URL or a response body — a sequential integer leaks row volume and
 //! invites enumeration.
 //!
-//! Nineteen prefixes exist, one per table that has a `uid`. Tables without one are addressed by their
-//! natural key instead: `settings` by `key`, `jobs` and `nav_submissions` by their integer `id`
+//! Core declares five prefixes, the ones its own traits name: `acc_` `org_` `key_` `ref_` `blb_`.
+//! Every other table with a `uid` gets its type from the feature crate that owns the table, through
+//! [`prefixed_id!`](crate::prefixed_id). Tables without one are addressed by their natural key
+//! instead: `settings` by `key`, `jobs` and `nav_submissions` by their integer `id`
 //! (operator-only).
 
-use std::{fmt, str::FromStr};
+#[doc(hidden)]
+pub mod __private {
+	pub use ::serde;
+	pub use ::ulid;
+}
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-
-use crate::error::{ClResult, Error};
-
+/// Declare a prefixed public id type. A feature crate declares its own and registers the prefix
+/// with `AppBuilder::id_prefix(T::PREFIX, "<crate>")`, so `build()` refuses a clash.
+#[macro_export]
 macro_rules! prefixed_id {
 	($(#[$meta:meta])* $name:ident, $prefix:literal) => {
 		$(#[$meta])*
@@ -22,9 +27,11 @@ macro_rules! prefixed_id {
 		pub struct $name(String);
 
 		impl $name {
+			pub const PREFIX: &'static str = $prefix;
+
 			/// Mint a fresh id.
 			pub fn generate() -> Self {
-				Self(format!(concat!($prefix, "{}"), ulid::Ulid::generate()))
+				Self(format!(concat!($prefix, "{}"), $crate::ids::__private::ulid::Ulid::generate()))
 			}
 
 			/// Parse untrusted input, checking both the prefix and the ULID body, and
@@ -33,12 +40,12 @@ macro_rules! prefixed_id {
 			/// Crockford base32 is case-insensitive and aliases `I`/`L`/`O`, so keeping the
 			/// input verbatim let two unequal values denote one row — and every `WHERE uid = ?`
 			/// on the non-canonical one answered `E-CORE-NOTFOUND` with no signal.
-			pub fn parse(s: &str) -> ClResult<Self> {
+			pub fn parse(s: &str) -> $crate::error::ClResult<Self> {
 				let body = s.strip_prefix($prefix).ok_or_else(|| {
-					Error::Validation(format!("expected an id starting with '{}'", $prefix))
+					$crate::error::Error::Validation(format!("expected an id starting with '{}'", $prefix))
 				})?;
-				let ulid = ulid::Ulid::from_string(body).map_err(|_| {
-					Error::Validation(format!("malformed ULID in '{}' id", $prefix))
+				let ulid = $crate::ids::__private::ulid::Ulid::from_string(body).map_err(|_| {
+					$crate::error::Error::Validation(format!("malformed ULID in '{}' id", $prefix))
 				})?;
 				Ok(Self(format!(concat!($prefix, "{}"), ulid)))
 			}
@@ -58,30 +65,30 @@ macro_rules! prefixed_id {
 			}
 		}
 
-		impl fmt::Display for $name {
-			fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		impl ::std::fmt::Display for $name {
+			fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
 				f.write_str(&self.0)
 			}
 		}
 
-		impl FromStr for $name {
-			type Err = Error;
+		impl ::std::str::FromStr for $name {
+			type Err = $crate::error::Error;
 
-			fn from_str(s: &str) -> ClResult<Self> {
+			fn from_str(s: &str) -> $crate::error::ClResult<Self> {
 				Self::parse(s)
 			}
 		}
 
-		impl Serialize for $name {
-			fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		impl $crate::ids::__private::serde::Serialize for $name {
+			fn serialize<S: $crate::ids::__private::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 				serializer.serialize_str(&self.0)
 			}
 		}
 
-		impl<'de> Deserialize<'de> for $name {
-			fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-				let s = String::deserialize(deserializer)?;
-				Self::parse(&s).map_err(D::Error::custom)
+		impl<'de> $crate::ids::__private::serde::Deserialize<'de> for $name {
+			fn deserialize<D: $crate::ids::__private::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+				let s = <String as $crate::ids::__private::serde::Deserialize>::deserialize(deserializer)?;
+				Self::parse(&s).map_err(<D::Error as $crate::ids::__private::serde::de::Error>::custom)
 			}
 		}
 	};
@@ -96,75 +103,27 @@ prefixed_id!(
 	OrgId, "org_"
 );
 prefixed_id!(
-	/// `billing_parties.uid`
-	PartyId, "prt_"
-);
-prefixed_id!(
-	/// `sellers.uid`
-	SellerId, "sel_"
-);
-prefixed_id!(
-	/// `services.uid`
-	ServiceId, "svc_"
-);
-prefixed_id!(
-	/// `invoices.uid`
-	InvoiceId, "inv_"
-);
-prefixed_id!(
 	/// `api_keys.uid`. Not to be confused with `api_keys.prefix`, which is the first eight
 	/// characters of the key material and serves as a lookup handle.
 	ApiKeyId, "key_"
-);
-prefixed_id!(
-	/// `payments.uid`
-	PaymentId, "pay_"
-);
-prefixed_id!(
-	/// `agent_runs.uid`
-	RunId, "run_"
-);
-prefixed_id!(
-	/// `agent_threads.uid`, in the app DB.
-	ThreadId, "thr_"
-);
-prefixed_id!(
-	/// `sources.uid`: one fetched web page, shared across orgs.
-	SourceId, "src_"
-);
-prefixed_id!(
-	/// `documents.uid`: one rendered app document.
-	DocId, "doc_"
 );
 prefixed_id!(
 	/// `refs.uid`: one redeemable code.
 	RefId, "ref_"
 );
 prefixed_id!(
-	/// `grants.uid`: one entitlement grant.
-	GrantId, "grt_"
-);
-prefixed_id!(
-	/// `offers.uid`: one sellable offer.
-	OfferId, "ofr_"
-);
-prefixed_id!(
-	/// `subscriptions.uid`: one org's subscription to a recurring offer.
-	SubscriptionId, "sub_"
-);
-prefixed_id!(
 	/// `blobs.uid`: one uploaded blob.
 	BlobId, "blb_"
 );
-prefixed_id!(
-	/// `nav_batches.uid`: one NAV request. Also its `requestId`, so 30 chars is the limit:
-	/// NAV's `EntityIdType` allows no more.
-	NavBatchId, "nvb_"
-);
-prefixed_id!(
-	/// `invoice_emails.uid`: one attempt to mail an issued invoice to its buyer.
-	MailId, "iml_"
-);
+
+/// The prefixes core itself declares; `AppBuilder::build` refuses an `id_prefix` that repeats one.
+pub(crate) const CORE_PREFIXES: &[&str] = &[
+	AccountId::PREFIX,
+	OrgId::PREFIX,
+	ApiKeyId::PREFIX,
+	RefId::PREFIX,
+	BlobId::PREFIX,
+];
 
 #[cfg(test)]
 mod tests {

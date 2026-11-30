@@ -13,6 +13,7 @@ use mintworks_core::job::{self, Job, Runner};
 use mintworks_core::prelude::*;
 use mintworks_core::refs::Refs;
 use mintworks_core::store::CoreStore;
+use mintworks_invoice::ids::InvoiceId;
 use mintworks_invoice::store::InvoiceStatus;
 use mintworks_invoice::{Invoice, Invoices, NewDraft, PaymentMethod, invoice_store};
 use serde::Serialize;
@@ -172,7 +173,7 @@ pub(crate) async fn renew_due(plans: &Plans, now: Timestamp) -> ClResult<()> {
 }
 
 /// Re-enqueues the settle job of every plan invoice paid in the last week. Events are not
-/// durable, so a crash before `events::handle` enqueued it lost the grants; the job's dedup key
+/// durable, so a crash before `events::on_settled` enqueued it lost the grants; the job's dedup key
 /// is permanent, so an invoice already handled is a no-op.
 // ponytail: catches up the settle only; a `first_payment` reward is still event-only.
 async fn settle_catch_up(plans: &Plans, now: Timestamp) -> ClResult<()> {
@@ -806,7 +807,7 @@ mod tests {
 	fn month_end_anchor_does_not_drift() {
 		let offer = Offer {
 			id: 0,
-			uid: mintworks_core::ids::OfferId::generate(),
+			uid: crate::ids::OfferId::generate(),
 			seller_org_id: 0,
 			code: "m".into(),
 			name: "m".into(),

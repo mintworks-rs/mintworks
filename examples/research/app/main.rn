@@ -185,9 +185,9 @@ pub async fn thread_create(ctx, req) {
 		},
 	};
 	let subject = subject(ctx).await?;
-	let usage = llm::usage(ctx, `${subject}`).await?;
+	let usage = spend::usage(ctx, `${subject}`).await?;
 	if match usage.budget { () => true, _ => false } {
-		llm::set_budget(ctx, `${subject}`, BUDGET_MICRO_EUR).await?;
+		spend::set_budget(ctx, `${subject}`, BUDGET_MICRO_EUR).await?;
 	}
 	let thread = agent::create_thread(ctx, #{ subject, title: truncate(question, 80) }).await?;
 	match project {
@@ -336,7 +336,7 @@ async fn numbered(ctx, body) {
 /// `{spent, budget}` in micro-EUR for the caller's org; `budget` is null until its first thread.
 pub async fn usage_get(ctx, req) {
 	let subject = subject(ctx).await?;
-	llm::usage(ctx, subject).await
+	spend::usage(ctx, subject).await
 }
 
 // vim: ts=4

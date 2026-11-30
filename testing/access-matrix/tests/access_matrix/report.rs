@@ -33,6 +33,11 @@ pub fn classify(r: &Resp) -> Result<Outcome, String> {
 	if status.is_success() {
 		return Ok(Outcome::Allow);
 	}
+	// Before the empty-body check: the OAuth navigations answer every outcome, errors included,
+	// with a bodiless 302, and only public routes redirect.
+	if status.is_redirection() {
+		return Ok(Outcome::Allow);
+	}
 	if r.empty {
 		return Err(format!("{} with an empty body (route not mounted?)", status.as_u16()));
 	}

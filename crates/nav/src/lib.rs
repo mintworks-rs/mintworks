@@ -14,6 +14,7 @@ pub(crate) mod crypto;
 pub mod diff;
 pub mod export;
 pub mod filing;
+pub mod ids;
 pub mod job;
 pub mod reply;
 pub mod routes;
@@ -269,10 +270,12 @@ pub fn install(b: mintworks_core::app::AppBuilder) -> mintworks_core::app::AppBu
 	// (the `BarionProvider::deferred` pattern).
 	let probe = Arc::new(NavProbe::default());
 	let attach = Arc::clone(&probe);
-	b.extension(probe as Arc<dyn FilingProbe>).on_init(move |app| async move {
-		let _ = attach.app.set(app);
-		Ok(())
-	})
+	b.id_prefix(ids::NavBatchId::PREFIX, "mintworks-nav")
+		.extension(probe as Arc<dyn FilingProbe>)
+		.on_init(move |app| async move {
+			let _ = attach.app.set(app);
+			Ok(())
+		})
 }
 
 /// [`FilingProbe`] over [`Nav::filing`].

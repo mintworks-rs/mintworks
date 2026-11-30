@@ -2,8 +2,8 @@
 //! `SearchStore` conformance: the newest fresh source wins, the TTL cutoff, and the search cache
 //! keyed on all four of its columns.
 
-use mintworks_core::ids::SourceId;
 use mintworks_core::prelude::Timestamp;
+use mintworks_search::ids::SourceId;
 use mintworks_search::store::{SearchKey, SearchStore, Source};
 
 use crate::{Harness, fresh};

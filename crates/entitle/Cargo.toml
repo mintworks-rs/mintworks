@@ -16,13 +16,13 @@ categories = ["web-programming"]
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+mintworks-auth.workspace = true
 mintworks-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-mintworks-auth.workspace = true
 # Dev-only, and a cycle Cargo permits: `tests/entitle.rs` needs a concrete `EntitleStore`.
 mintworks-store-sqlite = { path = "../../adapters/store-sqlite" }
 tokio.workspace = true

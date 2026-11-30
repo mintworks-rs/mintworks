@@ -186,6 +186,7 @@ impl Invoices {
 			notes: original.notes.clone(),
 			series_code: original.series_code.clone(),
 			doc_lang: original.doc_lang.clone(),
+			keep_draft: false,
 		})
 	}
 

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `DocumentStore`: the `documents` rows that give a rendered file an org owner.
 
+use crate::ids::DocId;
 use async_trait::async_trait;
 use mintworks_core::error::ClResult;
-use mintworks_core::ids::{AccountId, DocId};
+use mintworks_core::ids::AccountId;
 use mintworks_core::prelude::Timestamp;
 
 #[derive(Debug, Clone)]

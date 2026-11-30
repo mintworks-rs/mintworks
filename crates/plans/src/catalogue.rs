@@ -8,9 +8,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::ids::OfferId;
 use mintworks_core::app::App;
 use mintworks_core::error::{ClResult, Error};
-use mintworks_core::ids::OfferId;
 use mintworks_core::money::{CurrencyCode, Money};
 use mintworks_entitle::EntitlementRegistry;
 

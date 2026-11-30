@@ -1,51 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `LlmStore`: the `llm_usage` ledger and the per-subject budgets, in the core DB.
+//! `SpendStore`: the `spend_ledger` and the per-subject budgets, in the core DB.
 
 use async_trait::async_trait;
 use mintworks_core::{ClResult, prelude::Timestamp};
 
-/// What a ledger row paid for. `mintworks-search` writes `Search` and `Fetch`; `Api` is any
-/// other paid call a script books through `llm::record`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UsageKind {
-	Llm,
-	Search,
-	Fetch,
-	Api,
-}
-
-impl UsageKind {
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Llm => "llm",
-			Self::Search => "search",
-			Self::Fetch => "fetch",
-			Self::Api => "api",
-		}
-	}
-
-	pub fn parse(s: &str) -> Option<Self> {
-		[Self::Llm, Self::Search, Self::Fetch, Self::Api]
-			.into_iter()
-			.find(|k| k.as_str() == s)
-	}
-}
-
-/// One provider call, search or fetch. `account_id`/`org_id` carry no FK: the ledger outlives
-/// the account, and an erased account's row is anonymised in place, so the ids are pseudonymous.
+/// One paid call. `account_id`/`org_id` carry no FK: the ledger outlives the account, and an
+/// erased account's row is anonymised in place, so the ids are pseudonymous.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageRow {
 	pub at: Timestamp,
-	pub run: Option<String>,
+	/// An opaque reference the caller files the row under (an agent run uid today).
+	pub ref_uid: Option<String>,
 	pub account_id: Option<i64>,
 	pub org_id: Option<i64>,
 	pub subject: Option<String>,
 	pub step: String,
-	pub kind: UsageKind,
+	/// The caller's tag (`llm`, `search`, `fetch`, `api`, …); never empty.
+	pub kind: String,
 	pub provider: String,
-	pub model: String,
-	pub tokens_in: i64,
-	pub tokens_out: i64,
+	pub model: Option<String>,
+	pub units_in: i64,
+	pub units_out: i64,
 	pub cost_micro_eur: i64,
 	/// Not the call's first attempt: a fallback entry or a structured-output retry.
 	pub retry: bool,
@@ -75,7 +50,7 @@ pub struct UsageQuery {
 	pub org_id: Option<i64>,
 	/// Only this payer's rows (`acc_…`, `platform`, …); `None` = every row.
 	pub subject: Option<String>,
-	pub kind: Option<UsageKind>,
+	pub kind: Option<String>,
 	pub account_id: Option<i64>,
 }
 
@@ -95,7 +70,7 @@ pub struct UsageGroup {
 }
 
 #[async_trait]
-pub trait LlmStore: Send + Sync + 'static {
+pub trait SpendStore: Send + Sync + 'static {
 	/// Append one row; the ledger is never deleted from, and only `subject_forget` updates it.
 	async fn usage_insert(&self, row: &UsageRow) -> ClResult<()>;
 	/// Lifetime `cost_micro_eur` of `subject`, 0 when it has no rows.
@@ -110,8 +85,8 @@ pub trait LlmStore: Send + Sync + 'static {
 	async fn budget_set(&self, subject: &str, micro_eur: i64) -> ClResult<()>;
 	/// Replace the subject's whole window set in one transaction; an empty slice removes it.
 	async fn budget_windows_set(&self, subject: &str, windows: &[(i64, i64)]) -> ClResult<()>;
-	/// GDPR erase, in one transaction: deletes the subject's `llm_budgets`/`llm_budget_windows`
-	/// rows and sets `llm_usage.subject = NULL` on its rows, keeping the spend.
+	/// GDPR erase, in one transaction: deletes the subject's `spend_budgets`/`spend_budget_windows`
+	/// rows and sets `spend_ledger.subject = NULL` on its rows, keeping the spend.
 	async fn subject_forget(&self, subject: &str) -> ClResult<()>;
 	/// The subject's rolling windows as `(window_secs, cap_micro_eur, spent, oldest)`, ordered by
 	/// `window_secs`: `spent` sums `cost_micro_eur` over its rows with `at >= now - window_secs`,

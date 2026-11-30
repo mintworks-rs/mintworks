@@ -7,11 +7,12 @@
 //! `payment_allocations` row, which drops the invoice's `paid_amount` cache back without
 //! touching a figure on the document.
 
+use crate::ids::PaymentId;
 use mintworks_core::app::App;
 use mintworks_core::audit;
 use mintworks_core::ctx::Ctx;
 use mintworks_core::error::StatusCode;
-use mintworks_core::event::{self, Event};
+use mintworks_core::hooks;
 use mintworks_core::prelude::*;
 
 use crate::provider::{PaymentState, providers};
@@ -240,9 +241,9 @@ pub async fn refund(
 		}
 		None => None,
 	};
-	event::emit(
+	hooks::emit(
 		app,
-		Event::PaymentRefunded {
+		crate::events::PaymentRefunded {
 			payment: payment.uid.clone(),
 			invoice,
 			org,

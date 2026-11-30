@@ -258,7 +258,7 @@ pub(crate) fn check_patch_dates(patch: &InvoicePatch) -> ClResult<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use mintworks_core::ids::SellerId;
+	use crate::ids::SellerId;
 
 	fn seller() -> Seller {
 		Seller {

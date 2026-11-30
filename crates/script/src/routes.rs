@@ -195,6 +195,8 @@ pub struct Decls {
 	pub account_roles: BTreeSet<String>,
 	/// What `app.consent(…)` declared, installed as `mintworks_auth::consent::ConsentKinds`.
 	pub consents: BTreeMap<String, mintworks_auth::consent::ConsentKind>,
+	/// What `app.oauth_provider(…)` declared, installed as `mintworks_auth::oauth::OauthProviders`.
+	pub oauth_providers: Vec<mintworks_auth::oauth::OauthProvider>,
 	pub routes: Vec<RouteDecl>,
 	pub jobs: Vec<JobDecl>,
 	/// `app.tool(…)`: the agent tools this script defines.
@@ -203,6 +205,8 @@ pub struct Decls {
 	pub init: Vec<Hash>,
 	/// `app.on_event(kind, fn)`, in declaration order.
 	pub events: Vec<(String, Hash)>,
+	/// `app.hook(name, fn)`, in declaration order.
+	pub hooks: Vec<(String, Hash)>,
 	/// `app.on_account_export` / `app.on_account_erase` / `app.on_org_deleted`: at most one each.
 	pub account_export: Option<Hash>,
 	pub account_erase: Option<Hash>,
@@ -218,7 +222,7 @@ impl Decls {
 	}
 }
 
-/// Which of the `AccountHooks` slots a declaration fills.
+/// Which of the `jobs::account_hooks` slots a declaration fills.
 pub(crate) enum AccountHook {
 	Export,
 	Erase,
@@ -262,6 +266,29 @@ impl Decl {
 				got.join(", ")
 			));
 		}
+		// Here, after every declaration, so `app.setting`/`app.secret` may follow the provider.
+		let mut bad = Vec::new();
+		for p in &d.oauth_providers {
+			let id_ok = d.settings.iter().any(|s| {
+				s.key == p.client_id_key
+					&& matches!(s.scope, Scope::Global)
+					&& matches!(s.ty, SettingType::Text)
+			});
+			if !id_ok {
+				bad.push(format!(
+					"app.oauth_provider '{}': clientId '{}' is not an app.setting declared with \
+					 scope \"global\" and type \"text\"",
+					p.name, p.client_id_key
+				));
+			}
+			if !d.secrets.contains(&p.client_secret_key) {
+				bad.push(format!(
+					"app.oauth_provider '{}': clientSecret '{}' is not a declared app.secret",
+					p.name, p.client_secret_key
+				));
+			}
+		}
+		d.errors.extend(bad);
 		d
 	}
 
@@ -291,12 +318,26 @@ impl Decl {
 		lock(&self.0).init.push(entry);
 	}
 
+	/// The kind is checked at `build()`, against the events the installed crates declared.
 	pub(crate) fn push_event(&self, kind: String, entry: Hash) {
+		lock(&self.0).events.push((kind, entry));
+	}
+
+	/// The name is checked at `build()`, against the hook points the installed crates declared.
+	/// The three account hooks have their own `app.on_*` with different semantics (System ctx,
+	/// an export section, a swallowed `org_deleted` error), so `app.hook` refuses them.
+	pub(crate) fn push_hook(&self, name: String, entry: Hash) {
 		let mut d = lock(&self.0);
-		if !mintworks_core::event::Event::KINDS.contains(&kind.as_str()) {
-			d.fail(format!("app.on_event: unknown event kind '{kind}'"));
+		let own = match name.as_str() {
+			"auth.account_export" => Some("on_account_export"),
+			"auth.account_erase" => Some("on_account_erase"),
+			"auth.org_deleted" => Some("on_org_deleted"),
+			_ => None,
+		};
+		match own {
+			Some(f) => d.fail(format!("app.hook(\"{name}\") is not supported; use app.{f}")),
+			None => d.hooks.push((name, entry)),
 		}
-		d.events.push((kind, entry));
 	}
 
 	/// A second declaration of any one account hook fails.
@@ -686,6 +727,106 @@ fn member_role(this: &Decl, name: String, rank: String) {
 	};
 	if d.member_roles.insert(name.clone(), rank).is_some() {
 		d.fail(format!("member_role '{name}' is declared twice"));
+	}
+}
+
+/// `app.oauth_provider("acme", #{issuer?, authorizeUrl?, tokenUrl?, userinfoUrl?, scope?,
+/// subject?, email?, emailVerified?, clientId, clientSecret})` — a login provider. `issuer` makes
+/// it OIDC (discovery) and excludes the rest; otherwise `authorizeUrl`/`tokenUrl`/`userinfoUrl`/
+/// `scope`/`subject`/`email` are all required, and `emailVerified` is a userinfo field name
+/// (default `"email_verified"`) or `true` to trust every returned email. `clientId` names a global
+/// text `app.setting`, `clientSecret` an `app.secret`; [`Decl::take`] checks both.
+#[rune::function(instance)]
+fn oauth_provider(this: &Decl, name: String, decl: Value) {
+	use mintworks_auth::oauth::{OauthProvider, ProviderKind, Verified};
+	#[derive(serde::Deserialize)]
+	#[serde(rename_all = "camelCase", deny_unknown_fields)]
+	struct Arg {
+		issuer: Option<String>,
+		authorize_url: Option<String>,
+		token_url: Option<String>,
+		userinfo_url: Option<String>,
+		scope: Option<String>,
+		subject: Option<String>,
+		email: Option<String>,
+		email_verified: Option<serde_json::Value>,
+		client_id: String,
+		client_secret: String,
+	}
+	let mut d = lock(&this.0);
+	let a: Arg = match decl_arg(&decl) {
+		Ok(a) => a,
+		Err(e) => return d.fail(format!("app.oauth_provider '{name}': {e}")),
+	};
+	let mut chars = name.chars();
+	let name_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+		&& name.len() <= 32
+		&& chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+	if !name_ok {
+		return d.fail(format!(
+			"app.oauth_provider '{name}': the name must match [a-z][a-z0-9_-]{{0,31}}"
+		));
+	}
+	if d.oauth_providers.iter().any(|p| p.name == name) {
+		return d.fail(format!("app.oauth_provider '{name}' is declared twice"));
+	}
+	let https = |u: &str| u.len() > "https://".len() && u.starts_with("https://");
+	let kind = if let Some(issuer) = a.issuer {
+		let oauth2 =
+			[&a.authorize_url, &a.token_url, &a.userinfo_url, &a.scope, &a.subject, &a.email];
+		if oauth2.iter().any(|f| f.is_some()) || a.email_verified.is_some() {
+			return d.fail(format!(
+				"app.oauth_provider '{name}': issuer excludes the OAuth2 endpoint and field keys"
+			));
+		}
+		if !https(&issuer) {
+			return d.fail(format!("app.oauth_provider '{name}': issuer is not an https URL"));
+		}
+		ProviderKind::Oidc { issuer }
+	} else {
+		let (
+			Some(authorize_url),
+			Some(token_url),
+			Some(userinfo_url),
+			Some(scope),
+			Some(subject),
+			Some(email),
+		) = (a.authorize_url, a.token_url, a.userinfo_url, a.scope, a.subject, a.email)
+		else {
+			return d.fail(format!(
+				"app.oauth_provider '{name}': without issuer, authorizeUrl, tokenUrl, userinfoUrl, \
+				 scope, subject and email are all required"
+			));
+		};
+		if ![&authorize_url, &token_url, &userinfo_url].iter().all(|u| https(u)) {
+			return d.fail(format!("app.oauth_provider '{name}': an endpoint is not an https URL"));
+		}
+		let email_verified = match a.email_verified {
+			None => Verified::Field("email_verified".to_owned()),
+			Some(serde_json::Value::Bool(true)) => Verified::Trusted,
+			Some(serde_json::Value::String(f)) if !f.is_empty() => Verified::Field(f),
+			Some(_) => {
+				return d.fail(format!(
+					"app.oauth_provider '{name}': emailVerified is a field name or true"
+				));
+			}
+		};
+		ProviderKind::Oauth2 {
+			authorize_url,
+			token_url,
+			userinfo_url,
+			scope,
+			subject,
+			email,
+			email_verified,
+		}
+	};
+	match intern(&a.client_id).and_then(|id| Ok((id, intern(&a.client_secret)?))) {
+		Ok((client_id_key, client_secret_key)) => {
+			d.oauth_providers
+				.push(OauthProvider { name, client_id_key, client_secret_key, kind });
+		}
+		Err(e) => d.fail(format!("app.oauth_provider '{name}': {e}")),
 	}
 }
 
@@ -1263,6 +1404,7 @@ pub fn modules() -> Result<Vec<Module>, ContextError> {
 	m.function_meta(migration)?;
 	m.function_meta(entitlement)?;
 	m.function_meta(member_role)?;
+	m.function_meta(oauth_provider)?;
 	m.function_meta(account_role)?;
 	m.function_meta(consent)?;
 	m.function_meta(offer)?;
@@ -1271,6 +1413,7 @@ pub fn modules() -> Result<Vec<Module>, ContextError> {
 	m.function_meta(crate::jobs::next)?;
 	m.function_meta(crate::jobs::on_init)?;
 	m.function_meta(crate::jobs::on_event)?;
+	m.function_meta(crate::jobs::hook)?;
 	m.function_meta(crate::jobs::on_account_export)?;
 	m.function_meta(crate::jobs::on_account_erase)?;
 	m.function_meta(crate::jobs::on_org_deleted)?;

@@ -137,7 +137,8 @@ async fn system() -> Result<ScriptCtx, ScriptError> {
 /// a case can reach what follows a NAV answer without a NAV endpoint.
 #[rune::function]
 async fn nav_verdict(uid: String, verdict: String) -> Result<(), ScriptError> {
-	use mintworks_core::{ids::InvoiceId, prelude::Timestamp};
+	use mintworks_core::prelude::Timestamp;
+	use mintworks_invoice::ids::InvoiceId;
 	use mintworks_invoice::store::InvoiceStore;
 	use mintworks_nav::submission::{NavOp, NavVerdict};
 	let h = harness()?;

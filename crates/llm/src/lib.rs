@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-//! An OpenAI-compatible chat client behind role profiles, provider fallback and a cost ledger.
+//! An OpenAI-compatible chat client behind role profiles and provider fallback; spend is
+//! recorded through `mintworks-spend`.
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod fake;
-pub mod ledger;
+pub mod pricing;
 pub mod prompts;
 pub mod provider;
 pub mod service;
 pub mod sse;
-pub mod store;
 pub mod structured;
 pub mod wire;
 
@@ -18,10 +18,12 @@ pub use fake::{Canned, FakeQueue};
 pub use prompts::Prompts;
 pub use provider::{ChatStream, OpenAi, Provider};
 pub use service::{CallSpec, Completion, Llm, LlmState, LlmStream};
-pub use store::{LlmStore, UsageDim, UsageGroup, UsageKind, UsageQuery, UsageRow};
 pub use wire::{ChatEvent, ChatRequest, Message, Tool, ToolCall, Usage};
 
 use mintworks_core::settings::SettingDef;
+
+/// The `kind` this crate's ledger rows carry.
+pub const KIND: &str = "llm";
 
 /// This crate's declared settings, registered with `AppBuilder::settings(mintworks_llm::SETTINGS)`.
 /// Per-provider keys are families suffixed by provider name: families match a prefix only.
@@ -66,18 +68,6 @@ pub static SETTINGS: &[SettingDef] = &[
 	)
 	.family()
 	.check(config::check_price),
-	SettingDef::int(
-		"llm.daily_ceiling_micro_eur",
-		"5000000",
-		"Deployment-wide LLM spend per UTC day in micro-EUR; 0 disables.",
-	)
-	.range(0, i64::MAX),
-	SettingDef::int(
-		"llm.alert_loaded_cost_micro_eur",
-		"800000",
-		"Daily LLM spend in micro-EUR above which A-LLM-LOADED-COST is raised.",
-	)
-	.range(0, i64::MAX),
 ];
 
 /// `llm.api_key.<provider>`: a family, per the trailing `.`.

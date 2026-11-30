@@ -2,7 +2,8 @@
 //! `SearchStore` over PostgreSQL: `sources` (insert-only) and `search_cache`.
 
 use async_trait::async_trait;
-use mintworks_core::{ids::SourceId, prelude::*};
+use mintworks_core::prelude::*;
+use mintworks_search::ids::SourceId;
 use mintworks_search::store::{SearchKey, SearchStore, Source};
 use sqlx::Row;
 use sqlx::postgres::PgRow;

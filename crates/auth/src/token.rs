@@ -296,14 +296,20 @@ pub struct Tokens {
 }
 
 /// [`Tokens`] as the §4.2 HTTP answer: the body, plus both `HttpOnly` cookies.
+#[allow(clippy::needless_pass_by_value)] // by value: a caller is done with its tokens
 pub fn respond(tokens: Tokens) -> ClResult<Response> {
-	let mut resp = (StatusCode::OK, Json(tokens.body)).into_response();
-	set_cookie(&mut resp, &cookie(ACCESS_COOKIE, &tokens.access_token, ACCESS_TTL_SECONDS, "/"))?;
-	set_cookie(
-		&mut resp,
-		&cookie(REFRESH_COOKIE, &tokens.refresh_token, REFRESH_TTL_SECONDS, REFRESH_PATH),
-	)?;
+	let mut resp = (StatusCode::OK, Json(&tokens.body)).into_response();
+	set_token_cookies(&mut resp, &tokens)?;
 	Ok(resp)
+}
+
+/// Both token cookies on `resp` — [`respond`]'s, and the OAuth callback's on its redirect.
+pub(crate) fn set_token_cookies(resp: &mut Response, tokens: &Tokens) -> ClResult<()> {
+	set_cookie(resp, &cookie(ACCESS_COOKIE, &tokens.access_token, ACCESS_TTL_SECONDS, "/"))?;
+	set_cookie(
+		resp,
+		&cookie(REFRESH_COOKIE, &tokens.refresh_token, REFRESH_TTL_SECONDS, REFRESH_PATH),
+	)
 }
 
 /// A QR poll's outcome as the SPA reads it: an approval is the login body and both cookies —

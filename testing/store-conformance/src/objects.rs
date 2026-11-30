@@ -6,9 +6,10 @@
 //! The service-handle half lives in the feature crates: a test that drives `Invoices` goes in
 //! `crates/invoice/tests/`, a test that drives a store trait goes here.
 
-use mintworks_core::ids::SellerId;
 use mintworks_core::objects::{ObjectStore, ObjectType};
 use mintworks_core::prelude::*;
+use mintworks_invoice::ids::PartyId;
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::store::{InvoiceKind, InvoiceStore, NewInvoice, PaymentMethod, Seller};
 use serde_json::json;
 
@@ -458,7 +459,7 @@ where
 
 	// A horizon one second ahead: `updated_at < ?` matches the draft, and `LIVE` lets it through
 	// because no payment row is linked to it.
-	let swept = store.sweep_drafts(Timestamp(Timestamp::now().0 + 1)).await.unwrap();
+	let swept = crate::sweep(store, Timestamp(Timestamp::now().0 + 1)).await;
 	assert_eq!(swept, 1);
 	assert!(store.object_get(ORG, "invoice.ext", inv.uid.as_str()).await.unwrap().is_none());
 }

@@ -22,6 +22,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use mintworks_auth::consent::PublishLegalDoc;
+use mintworks_auth::hooks::{AccountErase, AccountExport, ExportInput, OrgDeleted};
 use mintworks_auth::service_api::{
 	Auth, ConsentGrant, Credentials, InviteOutcome, LoginOutcome, Registration,
 };
@@ -31,7 +32,6 @@ use mintworks_auth::store::{
 };
 use mintworks_auth::store::{LegalKind, NewConsent, NewLegalDoc};
 use mintworks_auth::{pow, register};
-use mintworks_core::account_data::AccountDataHook;
 use mintworks_core::app::RouterScopeExt;
 use mintworks_core::auth_mw::ClientIp;
 use mintworks_core::ctx::{Actor, Ctx};
@@ -472,25 +472,23 @@ async fn an_export_and_a_totp_removal_each_leave_an_audit_row() {
 #[derive(Default)]
 struct RecordingHook(parking_lot::Mutex<Vec<String>>);
 
-#[async_trait::async_trait]
-impl AccountDataHook for RecordingHook {
-	fn name(&self) -> &'static str {
-		"recorder"
-	}
-
-	async fn export(&self, acc: &AccountId) -> ClResult<serde_json::Value> {
-		self.0.lock().push(format!("export {acc}"));
-		Ok(serde_json::json!({ "notes": 2 }))
-	}
-
-	async fn erase(&self, acc: &AccountId) -> ClResult<()> {
-		self.0.lock().push(format!("erase {acc}"));
-		Ok(())
-	}
-
-	async fn org_deleted(&self, org: &OrgId) -> ClResult<()> {
-		self.0.lock().push(format!("org_deleted {org}"));
-		Ok(())
+impl RecordingHook {
+	/// A builder with this recorder on all three account hook points, export section `"recorder"`.
+	fn builder(self: &Arc<Self>) -> AppBuilder {
+		let (export, erase, org) = (Arc::clone(self), Arc::clone(self), Arc::clone(self));
+		AppBuilder::new()
+			.hook::<AccountExport, _, _>(move |_, _, input: ExportInput| {
+				export.0.lock().push(format!("export {}", input.account));
+				std::future::ready(input.section("recorder", serde_json::json!({ "notes": 2 })))
+			})
+			.hook::<AccountErase, _, _>(move |_, _, acc| {
+				erase.0.lock().push(format!("erase {acc}"));
+				std::future::ready(Ok(()))
+			})
+			.hook::<OrgDeleted, _, _>(move |_, _, o| {
+				org.0.lock().push(format!("org_deleted {o}"));
+				std::future::ready(Ok(()))
+			})
 	}
 }
 
@@ -498,7 +496,7 @@ impl AccountDataHook for RecordingHook {
 async fn account_data_hooks_see_export_and_erase() {
 	let db = TmpDb::new("account-data-hook");
 	let hook = Arc::new(RecordingHook::default());
-	let (app, store) = setup_with(&db, AppBuilder::new().account_data_hook(hook.clone())).await;
+	let (app, store) = setup_with(&db, hook.builder()).await;
 	let account = account(&store, "hook@e.st").await;
 	let auth = Auth::new(app.clone());
 
@@ -1740,6 +1738,7 @@ async fn the_export_still_carries_every_section_after_the_single_snapshot_refact
 		"payments",
 		"apiKeys",
 		"passkeys",
+		"oauthIdentities",
 		"auditLog",
 		"refUses",
 		"usage",
@@ -1747,7 +1746,7 @@ async fn the_export_still_carries_every_section_after_the_single_snapshot_refact
 	] {
 		assert!(sections[key].is_array(), "{key} is missing or not an array: {export}");
 	}
-	assert_eq!(sections.len(), 18, "a section appeared or vanished: {export}");
+	assert_eq!(sections.len(), 19, "a section appeared or vanished: {export}");
 	// The four that actually have rows for this fixture, so this is not passing on empties.
 	assert_eq!(export["accounts"].as_array().unwrap().len(), 1);
 	assert_eq!(export["orgs"].as_array().unwrap().len(), 1, "the personal org");
@@ -2249,17 +2248,15 @@ async fn neither_the_invite_nor_the_pending_row_says_the_address_was_registered(
 /// removal of a gone member emits nothing.
 #[tokio::test]
 async fn removing_a_member_emits_membership_removed() {
-	use mintworks_core::event::Event;
+	use mintworks_auth::events::MembershipRemoved;
 	use std::time::Duration;
 
 	let db = TmpDb::new("member-removed-event");
 	let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-	let builder = AppBuilder::new().on_event(move |_, ev| {
+	let builder = AppBuilder::new().on::<MembershipRemoved, _, _>(move |_, ev| {
 		let tx = tx.clone();
 		async move {
-			if matches!(ev, Event::MembershipRemoved { .. }) {
-				tx.send(ev).unwrap();
-			}
+			tx.send(ev).unwrap();
 			Ok(())
 		}
 	});
@@ -2293,10 +2290,10 @@ async fn removing_a_member_emits_membership_removed() {
 	for _ in 0..2 {
 		got.push(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap());
 	}
-	got.sort_by_key(|e| e.to_json().to_string());
+	got.sort_by_key(|e| e.account.to_string());
 	let mut want = [&by_uid, &by_email]
-		.map(|a| Event::MembershipRemoved { org: org.uid.clone(), account: a.uid.clone() });
-	want.sort_by_key(|e| e.to_json().to_string());
+		.map(|a| MembershipRemoved { org: org.uid.clone(), account: a.uid.clone() });
+	want.sort_by_key(|e| e.account.to_string());
 	assert_eq!(got, want);
 
 	auth.remove_member_by_email(&ctx, &by_email.email).await.unwrap();
@@ -2649,7 +2646,15 @@ async fn a_solo_owner_can_delete_the_organisation_and_then_erase() {
 async fn delete_org_refuses_documents_and_tells_the_hooks() {
 	let db = TmpDb::new("delete-org-hooks");
 	let hook = Arc::new(RecordingHook::default());
-	let (app, store) = setup_with(&db, AppBuilder::new().account_data_hook(hook.clone())).await;
+	let (tx, mut removed) = tokio::sync::mpsc::unbounded_channel();
+	let builder =
+		hook.builder()
+			.on::<mintworks_auth::events::MembershipRemoved, _, _>(move |_, ev| {
+				std::future::ready(
+					tx.send(ev.account).map_err(|_| mintworks_core::error::Error::internal("gone")),
+				)
+			});
+	let (app, store) = setup_with(&db, builder).await;
 	let owner = account(&store, "docs@e.st").await;
 	let auth = Auth::new(app.clone());
 	let org = auth.create_org(&ctx_for(&owner), "Docs Kft.", None).await.unwrap();
@@ -2678,6 +2683,8 @@ async fn delete_org_refuses_documents_and_tells_the_hooks() {
 	auth.delete_org(&ctx_for(&owner), org.uid.as_str()).await.unwrap();
 
 	assert_eq!(*hook.0.lock(), vec![format!("org_deleted {}", org.uid)]);
+	let gone = tokio::time::timeout(std::time::Duration::from_secs(5), removed.recv()).await;
+	assert_eq!(gone.unwrap().unwrap(), owner.uid, "delete_org emits MembershipRemoved");
 	let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_runs")
 		.fetch_one(store.write_pool())
 		.await

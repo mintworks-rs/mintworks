@@ -63,7 +63,7 @@ async fn a_fresh_database_gets_the_framework_schema_and_a_rerun_is_a_no_op() {
 
 static SEEN: AtomicI64 = AtomicI64::new(-1);
 
-/// Undoes blocks 12–26 of `migrations.rs` and stamps v11. A new block needs its undo added here.
+/// Undoes blocks 12–29 of `migrations.rs` and stamps v11. A new block needs its undo added here.
 /// Block 19 rebuilds the filing tables, so the stubs carry only what blocks 13 and 17 touch.
 async fn rewind_to_v11(store: &PgStore) {
 	sqlx::raw_sql(
@@ -88,6 +88,9 @@ async fn rewind_to_v11(store: &PgStore) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v29(store).await;
+	undo_v28(store).await;
+	undo_v27(store).await;
 	undo_v26(store).await;
 	sqlx::query("UPDATE schema_version SET version = 11 WHERE module = $1")
 		.bind(schema::MODULE_NAME)
@@ -121,6 +124,52 @@ const FLAGS_V26: [(&str, &str, Option<&str>); 22] = [
 	("offer_entitlements", "per_seat", Some("FALSE")),
 	("subscriptions", "cancel_at_period_end", Some("FALSE")),
 ];
+
+/// Undoes block 29: the OAuth identity table.
+async fn undo_v29(store: &PgStore) {
+	sqlx::raw_sql("DROP TABLE oauth_identities")
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+}
+
+/// Undoes block 28: the draft keep-alive flag.
+async fn undo_v28(store: &PgStore) {
+	sqlx::raw_sql("ALTER TABLE invoices DROP COLUMN keep_draft")
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+}
+
+/// Undoes block 27: the spend tables back to their `llm_*` names and shape.
+async fn undo_v27(store: &PgStore) {
+	sqlx::raw_sql(
+		"ALTER TABLE spend_ledger RENAME TO llm_usage;
+		 ALTER TABLE llm_usage RENAME COLUMN ref_uid TO run_uid;
+		 ALTER TABLE llm_usage RENAME COLUMN units_in TO tokens_in;
+		 ALTER TABLE llm_usage RENAME COLUMN units_out TO tokens_out;
+		 UPDATE llm_usage SET model = '' WHERE model IS NULL;
+		 ALTER TABLE llm_usage ALTER COLUMN model SET NOT NULL,
+			DROP CONSTRAINT spend_ledger_kind_check,
+			ADD CONSTRAINT llm_usage_kind_check CHECK (kind IN ('llm','search','fetch','api'));
+		 ALTER INDEX spend_ledger_pkey RENAME TO llm_usage_pkey;
+		 ALTER INDEX idx_spend_ledger_at RENAME TO idx_llm_usage_at;
+		 ALTER INDEX idx_spend_ledger_subject RENAME TO idx_llm_usage_subject;
+		 ALTER TABLE spend_budgets RENAME TO llm_budgets;
+		 ALTER INDEX spend_budgets_pkey RENAME TO llm_budgets_pkey;
+		 ALTER TABLE llm_budgets RENAME CONSTRAINT spend_budgets_budget_micro_eur_check
+			TO llm_budgets_budget_micro_eur_check;
+		 ALTER TABLE spend_budget_windows RENAME TO llm_budget_windows;
+		 ALTER INDEX spend_budget_windows_pkey RENAME TO llm_budget_windows_pkey;
+		 ALTER TABLE llm_budget_windows RENAME CONSTRAINT spend_budget_windows_window_secs_check
+			TO llm_budget_windows_window_secs_check;
+		 ALTER TABLE llm_budget_windows RENAME CONSTRAINT spend_budget_windows_cap_micro_eur_check
+			TO llm_budget_windows_cap_micro_eur_check;",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+}
 
 /// Undoes block 26: the flags still present back to BIGINT 0/1, skipping the ones an earlier
 /// undo already dropped.
@@ -216,6 +265,9 @@ async fn a_v25_database_keeps_its_flag_values_as_booleans() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v29(&store).await;
+	undo_v28(&store).await;
+	undo_v27(&store).await;
 	undo_v26(&store).await;
 	sqlx::query("UPDATE schema_version SET version = 25 WHERE module = $1")
 		.bind(schema::MODULE_NAME)
@@ -258,6 +310,9 @@ async fn a_v19_database_gains_the_comparison_columns() {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v29(&store).await;
+	undo_v28(&store).await;
+	undo_v27(&store).await;
 	sqlx::query("UPDATE schema_version SET version = 19 WHERE module = $1")
 		.bind(schema::MODULE_NAME)
 		.execute(store.write_pool())

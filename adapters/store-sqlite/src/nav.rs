@@ -9,7 +9,8 @@
 //! is one `write_tx`, rolled back by `refuse` when its guard fails, so a refusal leaves nothing.
 
 use async_trait::async_trait;
-use mintworks_core::{ids::NavBatchId, prelude::*};
+use mintworks_core::prelude::*;
+use mintworks_nav::ids::NavBatchId;
 use mintworks_nav::store::NavStore;
 use mintworks_nav::submission::{
 	AdoptResult, BatchState, FilingState, NavArchive, NavBatch, NavFiling, NavOp, NavSellerHold,

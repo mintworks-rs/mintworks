@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The `on_event` handler: grants a purchase's entitlements when its invoice is paid, and cuts
-//! them when the payment is refunded in full. A partial refund cuts nothing. A paid subscription
+//! The event subscribers and this crate's own events. The subscribers grant a purchase's
+//! entitlements when its invoice is paid, and cut them when the payment is refunded in full. A partial refund cuts nothing. A paid subscription
 //! period's grants are written (or extended) to `period_end`, and a paid CARD upgrade applies
 //! its tier. It also fires the `plans.reward_on` rewards.
 //!
@@ -9,16 +9,22 @@
 
 use std::sync::Arc;
 
+use mintworks_billing::ids::PaymentId;
+use mintworks_invoice::ids::InvoiceId;
+
+use crate::ids::SubscriptionId;
 use async_trait::async_trait;
+use mintworks_billing::events::{PaymentRefunded, PaymentSettled};
 use mintworks_billing::provider::{RecurrenceHook, providers};
 use mintworks_core::app::App;
 use mintworks_core::ctx::Ctx;
-use mintworks_core::event::{Event, emit};
+use mintworks_core::hooks::{EventKind, emit};
 use mintworks_core::job;
 use mintworks_core::prelude::*;
 use mintworks_entitle::{Entitle, GrantReq, Source};
 use mintworks_invoice::store::InvoiceStatus;
 use mintworks_invoice::{Invoices, invoice_store};
+use serde::{Serialize, Serializer};
 
 use crate::service::Plans;
 use crate::store::{LinkKind, PayMethod, PlanInvoice, SubStatus, Subscription};
@@ -33,22 +39,74 @@ pub const SETTLED_KIND: &str = "PLANS_SETTLED";
 /// How long the job waits for the inline pass before redoing it.
 const SETTLED_RETRY_SECS: i64 = 60;
 
-/// Registered by [`crate::install`] as `.on_event(events::handle)`.
-pub async fn handle(app: App, ev: Event) -> ClResult<()> {
-	match &ev {
-		Event::PaymentSettled { payment, invoice, .. } => {
-			let payload = serde_json::json!({ "payment": payment, "invoice": invoice }).to_string();
-			let key = format!("plans:settled:{invoice}");
-			let at = Timestamp(Timestamp::now().0 + SETTLED_RETRY_SECS);
-			let _ = job::enqueue(&app.store, SETTLED_KIND, &payload, Some(&key), at).await?;
-			let done = settled(&app, payment, invoice).await;
-			// A failed settlement must not starve the rewards; the job retries both.
-			let rewarded = crate::rewards::first_payment(&app, payment, invoice).await;
-			done.and(rewarded)
+/// `from`/`to` are `subscriptions.status` values (`TRIALING`, `ACTIVE`, …).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionChanged {
+	pub subscription: SubscriptionId,
+	pub from: String,
+	pub to: String,
+}
+
+impl EventKind for SubscriptionChanged {
+	const NAME: &'static str = "plans.subscription_changed";
+}
+
+/// An upgrade applied now: the sub's offer and/or seats moved up mid-period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionTierChanged {
+	pub subscription: SubscriptionId,
+}
+
+impl EventKind for SubscriptionTierChanged {
+	const NAME: &'static str = "plans.subscription_tier_changed";
+}
+
+/// An operator rewrote the sub's price; it is billed from the next renewal. On the wire `price`
+/// is `{amount, currency}` and `currency` has no field of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionRepriced {
+	pub subscription: SubscriptionId,
+	pub price: Money,
+	pub currency: CurrencyCode,
+}
+
+impl Serialize for SubscriptionRepriced {
+	fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+		#[derive(Serialize)]
+		struct Wire<'a> {
+			subscription: &'a SubscriptionId,
+			price: MoneyWire,
 		}
-		// ponytail: no retry for a lost refund cut; add a job when one is observed.
-		Event::PaymentRefunded { invoice: Some(invoice), .. } => refunded(&app, invoice).await,
-		_ => Ok(()),
+		Wire { subscription: &self.subscription, price: self.price.to_wire(&self.currency) }
+			.serialize(s)
+	}
+}
+
+impl EventKind for SubscriptionRepriced {
+	const NAME: &'static str = "plans.subscription_repriced";
+}
+
+/// Registered by [`crate::install`] as `.on::<PaymentSettled>(events::on_settled)`.
+pub async fn on_settled(app: App, ev: PaymentSettled) -> ClResult<()> {
+	let PaymentSettled { payment, invoice, .. } = &ev;
+	let payload = serde_json::json!({ "payment": payment, "invoice": invoice }).to_string();
+	let key = format!("plans:settled:{invoice}");
+	let at = Timestamp(Timestamp::now().0 + SETTLED_RETRY_SECS);
+	let _ = job::enqueue(&app.store, SETTLED_KIND, &payload, Some(&key), at).await?;
+	let done = settled(&app, payment, invoice).await;
+	// A failed settlement must not starve the rewards; the job retries both.
+	let rewarded = crate::rewards::first_payment(&app, payment, invoice).await;
+	done.and(rewarded)
+}
+
+/// Registered by [`crate::install`] as `.on::<PaymentRefunded>(events::on_refunded)`.
+// No retry for a lost refund cut; add a job when one is observed.
+pub async fn on_refunded(app: App, ev: PaymentRefunded) -> ClResult<()> {
+	match &ev.invoice {
+		Some(invoice) => refunded(&app, invoice).await,
+		None => Ok(()),
 	}
 }
 
@@ -359,7 +417,7 @@ async fn upgrade_paid(plans: &Plans, link: &PlanInvoice) -> ClResult<()> {
 	})
 	.await?;
 	if (saved.offer_id, saved.qty) == tier {
-		emit(&plans.app, Event::SubscriptionTierChanged { subscription: saved.uid });
+		emit(&plans.app, SubscriptionTierChanged { subscription: saved.uid });
 	}
 	Ok(())
 }

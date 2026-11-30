@@ -16,10 +16,10 @@ use mintworks_core::{
 	App, AppBuilder,
 	config::Config,
 	ctx::Ctx,
-	ids::SellerId,
 	job::{Job, Next, enqueue},
 	prelude::*,
 };
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::{
 	KIND_NAV_REPORT,
 	draft::Priced,

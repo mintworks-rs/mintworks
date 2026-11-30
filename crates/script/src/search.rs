@@ -2,7 +2,7 @@
 //! `search::` — `mintworks-search` for script.
 //!
 //! Compiled into every `ai` build; without `app.feature("search")` no `SearchStore` is
-//! registered and a call fails `E-LLM-CONFIG`.
+//! registered and a call fails `E-SEARCH-CONFIG`.
 
 use mintworks_search::Search;
 use rune::{ContextError, Module, Value, runtime::Ref};

@@ -9,12 +9,13 @@ use mintworks_core::app::App;
 use mintworks_core::auth_mw::{require_member_role_on, require_operator};
 use mintworks_core::ctx::{Actor, Ctx};
 use mintworks_core::error::{ClResult, Error, StatusCode};
-use mintworks_core::ids::{AccountId, GrantId, OrgId};
+use mintworks_core::ids::{AccountId, OrgId};
 use mintworks_core::prelude::Timestamp;
 use mintworks_core::store::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::ids::GrantId;
 use crate::store::{Debit, EntitleStore, Grant, NewGrant, SeatOutcome, Source};
 use crate::{EntitlementRegistry, Kind};
 

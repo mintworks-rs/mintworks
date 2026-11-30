@@ -77,10 +77,9 @@ mod agent {
 	mintworks_store_conformance::agent_tests!(PgHarness);
 }
 
-#[cfg(feature = "ai")]
-mod llm {
+mod spend {
 	use super::common::PgHarness;
-	mintworks_store_conformance::llm_tests!(PgHarness);
+	mintworks_store_conformance::spend_tests!(PgHarness);
 }
 
 #[cfg(feature = "ai")]

@@ -2,23 +2,17 @@
 //! GDPR: an account's memory is its personal org's spaces. Shared-org spaces belong to the org;
 //! versions the account wrote there keep its `acc_` author, since versions are immutable.
 
-use async_trait::async_trait;
 use mintworks_auth::store::personal_org;
 use mintworks_core::ClResult;
-use mintworks_core::account_data::AccountDataHook;
 use mintworks_core::ids::{AccountId, OrgId};
 use serde_json::{Value, json};
 
 use crate::service::Memory;
 
-#[async_trait]
-impl AccountDataHook for Memory {
-	fn name(&self) -> &'static str {
-		"memory"
-	}
-
+/// Registered on `mintworks_auth::hooks` by the composition root, as export section `"memory"`.
+impl Memory {
 	/// Every space of the personal org, with every version of every doc.
-	async fn export(&self, acc: &AccountId) -> ClResult<Value> {
+	pub async fn export(&self, acc: &AccountId) -> ClResult<Value> {
 		let Some(org) = personal_org(self.orgs.as_ref(), acc).await? else {
 			return Ok(Value::Null);
 		};
@@ -47,14 +41,14 @@ impl AccountDataHook for Memory {
 		Ok(json!({ "spaces": spaces }))
 	}
 
-	async fn erase(&self, acc: &AccountId) -> ClResult<()> {
+	pub async fn erase(&self, acc: &AccountId) -> ClResult<()> {
 		if let Some(org) = personal_org(self.orgs.as_ref(), acc).await? {
 			self.store.org_erase(&org).await?;
 		}
 		Ok(())
 	}
 
-	async fn org_deleted(&self, org: &OrgId) -> ClResult<()> {
+	pub async fn org_deleted(&self, org: &OrgId) -> ClResult<()> {
 		self.store.org_erase(org.as_str()).await.map(|_| ())
 	}
 }

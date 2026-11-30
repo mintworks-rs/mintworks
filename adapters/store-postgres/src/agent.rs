@@ -2,6 +2,7 @@
 //! `AgentRunStore` over PostgreSQL: `agent_runs` and the append-only `agent_run_events`.
 
 use async_trait::async_trait;
+use mintworks_agent::ids::{RunId, ThreadId};
 use mintworks_agent::store::{AgentRunStore, EventKind, NewRun, Run, RunEvent, RunStatus};
 use mintworks_core::prelude::*;
 use sqlx::Row;

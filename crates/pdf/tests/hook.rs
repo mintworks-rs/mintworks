@@ -6,11 +6,8 @@
 
 use std::sync::Arc;
 
-use mintworks_core::{
-	account_data::AccountDataHook,
-	config::Config,
-	ids::{AccountId, DocId},
-};
+use mintworks_core::{config::Config, ids::AccountId};
+use mintworks_pdf::ids::DocId;
 use mintworks_pdf::{DocumentHook, DocumentStore, doc_path};
 use mintworks_store_sqlite::{FRAMEWORK, SqliteStore};
 

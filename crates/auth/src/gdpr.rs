@@ -12,6 +12,7 @@
 //!   stamped, `token_epoch` bumped so every live token dies; a `refs.email` naming the address
 //!   takes the same placeholder.
 //! - `totp_credentials` — the row is deleted; `api_keys` — every key revoked.
+//! - `webauthn_credentials` and `oauth_identities` — every row deleted.
 //! - `settings` — every row of the account deleted.
 //! - `billing_parties` where `kind = 'P'` — `name`, `postcode`, `city`, `street`, `email`,
 //!   `emails` (to `[]`); the `invoice_emails` of invoices billed to such a party — `recipient`
@@ -32,7 +33,7 @@
 //!
 //! `agent_runs` the account started, in any org — `spec` (prompt vars) blanked to `{}`, `error`
 //! and `account_id` nulled, and the run's `agent_run_events` (prompts, deltas, tool arguments
-//! and results) deleted; the run row stays for the cost audit, as `llm_usage` does.
+//! and results) deleted; the run row stays for the cost audit, as `spend_ledger` does.
 //!
 //! Never touched, by this path or any other: `invoices`, `invoice_lines`,
 //! `invoice_vat_groups`, `invoice_documents`, `nav_submissions`, `nav_batches`, `nav_batch_xml`,
@@ -329,6 +330,15 @@ pub(crate) const EXPORT: &[ExportSection] = &[
 		scaled: &[],
 		mask: &[],
 	},
+	// `AccountId`, like `passkeys`; erasure deletes the rows.
+	ExportSection {
+		key: "oauthIdentities",
+		table: "oauth_identities",
+		scope: AccountId,
+		columns: &["provider", "subject", "email", "email_verified", "created_at", "last_login_at"],
+		scaled: &[],
+		mask: &[],
+	},
 	ExportSection {
 		key: "auditLog",
 		table: "audit_logs",
@@ -394,12 +404,18 @@ pub(crate) const ERASURE: ErasurePlan = ErasurePlan {
 	// turns the scrub on: the store drops the `object_index` rows in the same transaction.
 	objects: &[("body", Some("{}"))],
 	agent_runs: &[("spec", Some("{}")), ("error", None), ("account_id", None)],
-	// Both are account-scoped credential tables, and the account row is anonymized rather than
+	// All three are account-scoped credential tables, and the account row is anonymized rather than
 	// deleted, so no `ON DELETE CASCADE` ever reaches them: an erased account keeping a live
-	// passkey would still authenticate.
+	// passkey or OAuth identity would still authenticate.
 	// `settings` matches account rows only: global and org rows carry `account_id = 0`.
 	// `account_roles`: a permission has no reason to outlive the person it was granted to.
-	delete_by_account: &["totp_credentials", "webauthn_credentials", "settings", "account_roles"],
+	delete_by_account: &[
+		"totp_credentials",
+		"webauthn_credentials",
+		"oauth_identities",
+		"settings",
+		"account_roles",
+	],
 	// The granting operator's uid is their personal id.
 	null_uid_refs: &[("account_roles", "granted_by")],
 	// `Runner::complete` blanks a DONE payload, but FAILED keeps its own as the delivery

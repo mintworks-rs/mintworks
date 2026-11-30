@@ -15,6 +15,7 @@ use mintworks_core::prelude::*;
 use mintworks_core::store::CoreStore;
 
 use crate::currency::{self, Currency};
+use crate::ids::PartyId;
 use crate::money::{Discount, DraftLine};
 use crate::store::{
 	self, InvoiceLine, InvoiceStore, InvoiceVatGroup, NewInvoiceLine, PaymentMethod, Service,
@@ -133,6 +134,8 @@ pub struct NewDraft {
 	pub series_code: Option<String>,
 	/// `hu`, `en` or `hu-en`; `None` takes the billing party's.
 	pub doc_lang: Option<String>,
+	/// Exempts the draft from the `invoice.draft_ttl_days` sweep; ignored by `issue_now`.
+	pub keep_draft: bool,
 }
 
 /// `issue_now` takes exactly what `draft` takes — it is the same request, issued in one go.
@@ -610,6 +613,25 @@ pub fn to_draft(line: &InvoiceLine) -> ClResult<DraftLine> {
 	})
 }
 
+/// Deletes the drafts [`InvoiceStore::sweepable_drafts`] lists, each through `invoice.on_delete`
+/// as `Invoices::delete_draft` does; a vetoed one stays. Returns how many went.
+pub async fn sweep_drafts(app: &App, store: &dyn InvoiceStore, cutoff: Timestamp) -> ClResult<u64> {
+	let ctx = mintworks_core::Ctx::system("invoice.sweep");
+	let mut gone = 0;
+	for id in store.sweepable_drafts(cutoff).await? {
+		let Some(invoice) = store.invoice_by_id(id).await? else { continue };
+		let op = async { store.sweep_draft(id, cutoff).await };
+		match crate::hooks::in_tx::<crate::hooks::OnDelete, _, _>(app, &ctx, store, &invoice, op)
+			.await
+		{
+			Ok(true) => gone += 1,
+			Ok(false) => {}
+			Err(e) => tracing::debug!(invoice = %invoice.uid, error = %e, "draft sweep vetoed"),
+		}
+	}
+	Ok(gone)
+}
+
 /// The `SWEEP_DRAFTS` job kind. `mintworks-core` reserves it and registers no handler.
 pub const KIND_SWEEP: &str = "SWEEP_DRAFTS";
 
@@ -632,7 +654,7 @@ pub fn register(runner: &mut Runner, app: App, store: std::sync::Arc<dyn Invoice
 			// on in release, so an operator-set `invoice.draft_ttl_days` large enough to
 			// overflow the multiply would panic inside the handler rather than sweep nothing.
 			let cutoff = Timestamp(Timestamp::now().0.saturating_sub(days.saturating_mul(86_400)));
-			let gone = store.sweep_drafts(cutoff).await?;
+			let gone = sweep_drafts(&app, store.as_ref(), cutoff).await?;
 			tracing::info!(gone, "swept abandoned drafts");
 
 			let batch = app.settings.int("invoice.pdf_sweep_batch").await?;
@@ -672,6 +694,7 @@ pub async fn seed(store: &Arc<dyn CoreStore>) -> ClResult<()> {
 mod tests {
 	use super::*;
 	use crate::currency::RateMode;
+	use crate::ids::ServiceId;
 	use crate::store::ServicePrice;
 
 	const SVC: i64 = 7;

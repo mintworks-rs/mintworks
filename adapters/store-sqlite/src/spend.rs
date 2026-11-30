@@ -1,33 +1,33 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `LlmStore` over SQLite: the `llm_usage` ledger (insert-only), `llm_budgets` and
-//! `llm_budget_windows`.
+//! `SpendStore` over SQLite: the `spend_ledger` (insert-only), `spend_budgets` and
+//! `spend_budget_windows`.
 
 use async_trait::async_trait;
 use mintworks_core::prelude::*;
-use mintworks_llm::store::{LlmStore, UsageDim, UsageGroup, UsageKind, UsageQuery, UsageRow};
+use mintworks_spend::{SpendStore, UsageDim, UsageGroup, UsageQuery, UsageRow};
 
 use crate::SqliteStore;
 use crate::util::DbExt;
 
 #[async_trait]
-impl LlmStore for SqliteStore {
+impl SpendStore for SqliteStore {
 	async fn usage_insert(&self, row: &UsageRow) -> ClResult<()> {
 		sqlx::query(
-			"INSERT INTO llm_usage (at, run_uid, account_id, org_id, subject, step, kind, provider,
-				model, tokens_in, tokens_out, cost_micro_eur, retry)
+			"INSERT INTO spend_ledger (at, ref_uid, account_id, org_id, subject, step, kind, provider,
+				model, units_in, units_out, cost_micro_eur, retry)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		)
 		.bind(row.at.0)
-		.bind(&row.run)
+		.bind(&row.ref_uid)
 		.bind(row.account_id)
 		.bind(row.org_id)
 		.bind(&row.subject)
 		.bind(&row.step)
-		.bind(row.kind.as_str())
+		.bind(&row.kind)
 		.bind(&row.provider)
 		.bind(&row.model)
-		.bind(row.tokens_in)
-		.bind(row.tokens_out)
+		.bind(row.units_in)
+		.bind(row.units_out)
 		.bind(row.cost_micro_eur)
 		.bind(row.retry)
 		.execute(&mut *self.conn().await?)
@@ -38,7 +38,7 @@ impl LlmStore for SqliteStore {
 
 	async fn usage_cost_for_subject(&self, subject: &str) -> ClResult<i64> {
 		sqlx::query_scalar(
-			"SELECT COALESCE(SUM(cost_micro_eur), 0) FROM llm_usage WHERE subject = ?",
+			"SELECT COALESCE(SUM(cost_micro_eur), 0) FROM spend_ledger WHERE subject = ?",
 		)
 		.bind(subject)
 		.fetch_one(&mut *self.reader().await?)
@@ -47,11 +47,13 @@ impl LlmStore for SqliteStore {
 	}
 
 	async fn usage_cost_since(&self, since: Timestamp) -> ClResult<i64> {
-		sqlx::query_scalar("SELECT COALESCE(SUM(cost_micro_eur), 0) FROM llm_usage WHERE at >= ?")
-			.bind(since.0)
-			.fetch_one(&mut *self.reader().await?)
-			.await
-			.db()
+		sqlx::query_scalar(
+			"SELECT COALESCE(SUM(cost_micro_eur), 0) FROM spend_ledger WHERE at >= ?",
+		)
+		.bind(since.0)
+		.fetch_one(&mut *self.reader().await?)
+		.await
+		.db()
 	}
 
 	async fn usage_grouped(&self, q: &UsageQuery) -> ClResult<Vec<UsageGroup>> {
@@ -76,9 +78,9 @@ impl LlmStore for SqliteStore {
 		};
 		// Only the fixed fragments above reach the SQL text; the bounds are bound.
 		let sql = format!(
-			"SELECT {}, COUNT(*), COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0),
+			"SELECT {}, COUNT(*), COALESCE(SUM(units_in), 0), COALESCE(SUM(units_out), 0),
 				COALESCE(SUM(cost_micro_eur), 0)
-			 FROM llm_usage WHERE at >= ? AND at < ? AND (? IS NULL OR org_id = ?)
+			 FROM spend_ledger WHERE at >= ? AND at < ? AND (? IS NULL OR org_id = ?)
 				AND (? IS NULL OR subject = ?) AND (? IS NULL OR kind = ?)
 				AND (? IS NULL OR account_id = ?) {tail}",
 			cols.join(", ")
@@ -101,8 +103,8 @@ impl LlmStore for SqliteStore {
 			.bind(q.org_id)
 			.bind(&q.subject)
 			.bind(&q.subject)
-			.bind(q.kind.map(UsageKind::as_str))
-			.bind(q.kind.map(UsageKind::as_str))
+			.bind(&q.kind)
+			.bind(&q.kind)
 			.bind(q.account_id)
 			.bind(q.account_id)
 			.fetch_all(&mut *self.reader().await?)
@@ -141,7 +143,7 @@ impl LlmStore for SqliteStore {
 	}
 
 	async fn budget_get(&self, subject: &str) -> ClResult<Option<i64>> {
-		sqlx::query_scalar("SELECT budget_micro_eur FROM llm_budgets WHERE subject = ?")
+		sqlx::query_scalar("SELECT budget_micro_eur FROM spend_budgets WHERE subject = ?")
 			.bind(subject)
 			.fetch_optional(&mut *self.reader().await?)
 			.await
@@ -150,7 +152,7 @@ impl LlmStore for SqliteStore {
 
 	async fn budget_set(&self, subject: &str, micro_eur: i64) -> ClResult<()> {
 		sqlx::query(
-			"INSERT INTO llm_budgets (subject, budget_micro_eur, updated_at) VALUES (?, ?, ?)
+			"INSERT INTO spend_budgets (subject, budget_micro_eur, updated_at) VALUES (?, ?, ?)
 			 ON CONFLICT (subject) DO UPDATE
 			 SET budget_micro_eur = excluded.budget_micro_eur, updated_at = excluded.updated_at",
 		)
@@ -166,14 +168,14 @@ impl LlmStore for SqliteStore {
 	async fn budget_windows_set(&self, subject: &str, windows: &[(i64, i64)]) -> ClResult<()> {
 		let now = Timestamp::now().0;
 		let tx = self.write_tx().await?;
-		sqlx::query("DELETE FROM llm_budget_windows WHERE subject = ?")
+		sqlx::query("DELETE FROM spend_budget_windows WHERE subject = ?")
 			.bind(subject)
 			.execute(&mut *tx.lock().await?)
 			.await
 			.db()?;
 		for &(window_secs, cap) in windows {
 			sqlx::query(
-				"INSERT INTO llm_budget_windows (subject, window_secs, cap_micro_eur, updated_at)
+				"INSERT INTO spend_budget_windows (subject, window_secs, cap_micro_eur, updated_at)
 				 VALUES (?, ?, ?, ?)",
 			)
 			.bind(subject)
@@ -191,9 +193,9 @@ impl LlmStore for SqliteStore {
 	async fn subject_forget(&self, subject: &str) -> ClResult<()> {
 		let tx = self.write_tx().await?;
 		for sql in [
-			"DELETE FROM llm_budgets WHERE subject = ?",
-			"DELETE FROM llm_budget_windows WHERE subject = ?",
-			"UPDATE llm_usage SET subject = NULL WHERE subject = ?",
+			"DELETE FROM spend_budgets WHERE subject = ?",
+			"DELETE FROM spend_budget_windows WHERE subject = ?",
+			"UPDATE spend_ledger SET subject = NULL WHERE subject = ?",
 		] {
 			sqlx::query(sql).bind(subject).execute(&mut *tx.lock().await?).await.db()?;
 		}
@@ -208,8 +210,8 @@ impl LlmStore for SqliteStore {
 	) -> ClResult<Vec<(i64, i64, i64, Option<Timestamp>)>> {
 		let rows: Vec<(i64, i64, i64, Option<i64>)> = sqlx::query_as(
 			"SELECT w.window_secs, w.cap_micro_eur, COALESCE(SUM(u.cost_micro_eur), 0), MIN(u.at)
-			   FROM llm_budget_windows w
-			   LEFT JOIN llm_usage u ON u.subject = w.subject AND u.at >= ? - w.window_secs
+			   FROM spend_budget_windows w
+			   LEFT JOIN spend_ledger u ON u.subject = w.subject AND u.at >= ? - w.window_secs
 			  WHERE w.subject = ?
 			  GROUP BY w.window_secs, w.cap_micro_eur
 			  ORDER BY w.window_secs",

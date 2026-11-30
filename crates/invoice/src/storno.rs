@@ -8,6 +8,7 @@
 //! in one transaction and flips the original to `STORNOED`.
 
 use axum::http::StatusCode;
+use mintworks_core::Ctx;
 use mintworks_core::app::App;
 use mintworks_core::prelude::*;
 use serde::Serialize;
@@ -102,8 +103,11 @@ pub(crate) fn confirmed(f: &FilingSummary) -> bool {
 ///
 /// `idx_invoice_storno_once` is what makes a second attempt `E-INV-ALREADY-STORNOED`; the
 /// store maps that unique violation, so there is deliberately no read-then-write check here.
+///
+/// `invoice.on_storno` runs in one transaction with the counter-invoice's write.
 pub async fn run(
 	app: &App,
+	ctx: &Ctx,
 	store: &dyn InvoiceStore,
 	original: &Invoice,
 	reason: &str,
@@ -248,7 +252,14 @@ pub async fn run(
 		doc_lang: original.doc_lang.clone(),
 	};
 
-	let storno = store.storno(original.id, &new, &plan).await?;
+	let storno = crate::hooks::in_tx::<crate::hooks::OnStorno, _, _>(
+		app,
+		ctx,
+		store,
+		original,
+		store.storno(original.id, &new, &plan),
+	)
+	.await?;
 	issue::enqueue_render(app, &storno).await;
 	Ok(storno)
 }

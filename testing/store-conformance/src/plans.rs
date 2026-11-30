@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `PlanStore` conformance: offer reconcile, one live subscription per family, the
 //! invoice-to-subscription link, the dunning clock and the draft sweep's renewal guard.
-
-use mintworks_core::ids::{SellerId, SubscriptionId};
 use mintworks_core::prelude::*;
 use mintworks_core::store::CoreStore;
 use mintworks_entitle::{EntitlementDef, EntitlementRegistry};
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::store::{
 	Invoice, InvoiceKind, InvoiceStore, NewInvoice, PaymentMethod, Seller, SellerVersionPatch,
 };
+use mintworks_plans::ids::SubscriptionId;
 use mintworks_plans::{
 	Interval, LinkKind, NewPlanInvoice, OfferDef, PayMethod, PlanStore, SubStatus, Subscription,
 	reconcile_with,
@@ -448,12 +448,12 @@ where
 	};
 	let cutoff = Timestamp(Timestamp::now().0 + 10);
 
-	assert_eq!(store.sweep_drafts(cutoff).await.unwrap(), 1);
+	assert_eq!(crate::sweep(store, cutoff).await, 1);
 	assert_eq!((exists(ids[0]).await, exists(ids[1]).await), (1, 0));
 
 	h.exec("UPDATE subscriptions SET status = 'CANCELED' WHERE id = ?", &[json!(s.id)])
 		.await;
-	assert_eq!(store.sweep_drafts(cutoff).await.unwrap(), 1);
+	assert_eq!(crate::sweep(store, cutoff).await, 1);
 	assert_eq!(exists(ids[0]).await, 0);
 }
 

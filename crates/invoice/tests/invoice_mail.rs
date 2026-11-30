@@ -8,7 +8,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use mintworks_core::job::{Job, Next};
-use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, ids::SellerId, prelude::*};
+use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, prelude::*};
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::{
 	draft::{Line, NewDraft, Party},
 	mail,

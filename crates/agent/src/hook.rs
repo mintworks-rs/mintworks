@@ -4,11 +4,9 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use mintworks_auth::store::{AuthStore, personal_org};
 use mintworks_core::{
 	ClResult,
-	account_data::AccountDataHook,
 	ids::{AccountId, OrgId},
 };
 use serde_json::{Value, json};
@@ -20,14 +18,10 @@ pub struct AgentHook {
 	pub orgs: Arc<dyn AuthStore>,
 }
 
-#[async_trait]
-impl AccountDataHook for AgentHook {
-	fn name(&self) -> &'static str {
-		"agent"
-	}
-
+/// Registered on `mintworks_auth::hooks` by the composition root, as export section `"agent"`.
+impl AgentHook {
 	/// Every thread of the personal org with every message, compacted ones included.
-	async fn export(&self, acc: &AccountId) -> ClResult<Value> {
+	pub async fn export(&self, acc: &AccountId) -> ClResult<Value> {
 		let Some(org) = personal_org(self.orgs.as_ref(), acc).await? else {
 			return Ok(Value::Null);
 		};
@@ -60,14 +54,14 @@ impl AccountDataHook for AgentHook {
 		Ok(json!({ "threads": threads }))
 	}
 
-	async fn erase(&self, acc: &AccountId) -> ClResult<()> {
+	pub async fn erase(&self, acc: &AccountId) -> ClResult<()> {
 		if let Some(org) = personal_org(self.orgs.as_ref(), acc).await? {
 			self.threads.org_erase(&org).await?;
 		}
 		Ok(())
 	}
 
-	async fn org_deleted(&self, org: &OrgId) -> ClResult<()> {
+	pub async fn org_deleted(&self, org: &OrgId) -> ClResult<()> {
 		self.threads.org_erase(org.as_str()).await.map(|_| ())
 	}
 }

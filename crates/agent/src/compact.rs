@@ -4,9 +4,10 @@
 
 use std::sync::Arc;
 
-use mintworks_core::{ClResult, Ctx, prelude::RunId};
+use mintworks_core::{ClResult, Ctx};
 use mintworks_llm::{CallSpec, ChatRequest, Llm, Message as Wire};
 
+use crate::ids::RunId;
 use crate::{
 	run::{est, est_sent},
 	store::{Message, Thread, ThreadStore},

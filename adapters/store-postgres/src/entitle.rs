@@ -4,8 +4,8 @@
 
 use async_trait::async_trait;
 use mintworks_core::error::StatusCode;
-use mintworks_core::ids::GrantId;
 use mintworks_core::prelude::*;
+use mintworks_entitle::ids::GrantId;
 use mintworks_entitle::{Debit, EntitleStore, Grant, NewGrant, SeatOutcome, Source};
 use sqlx::{Row, postgres::PgRow};
 

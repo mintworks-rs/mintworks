@@ -285,6 +285,44 @@ pub struct NewWebauthnCredential {
 	pub created_at: Timestamp,
 }
 
+/// One row of `oauth_identities`: an external login (`provider`, `subject`) bound to an account.
+/// `(provider, subject)` is unique, so one external identity never resolves to two accounts.
+#[derive(Clone, Debug)]
+pub struct OauthIdentity {
+	pub id: i64,
+	pub uid: crate::ids::OauthIdentityId,
+	pub account_id: i64,
+	/// The registered provider's name, the `{p}` path segment.
+	pub provider: String,
+	/// The provider's stable user id, stringified.
+	pub subject: String,
+	/// As the provider reported it when the identity was linked; informational only.
+	pub email: Option<String>,
+	pub email_verified: bool,
+	pub created_at: Timestamp,
+	pub last_login_at: Option<Timestamp>,
+}
+
+/// Link input; the adapter generates the `uid`.
+#[derive(Clone, Debug)]
+pub struct NewOauthIdentity {
+	pub account_id: i64,
+	pub provider: String,
+	pub subject: String,
+	pub email: Option<String>,
+	pub email_verified: bool,
+	pub created_at: Timestamp,
+}
+
+/// `E-AUTH-OAUTH-LINKED`: the external identity is already bound to an account.
+pub fn oauth_linked() -> Error {
+	Error::coded(
+		mintworks_core::error::StatusCode::CONFLICT,
+		"E-AUTH-OAUTH-LINKED",
+		"that external identity is already linked to an account",
+	)
+}
+
 /// One version of one consentable text, in one locale.
 #[derive(Clone, Debug)]
 pub struct LegalDoc {
@@ -742,6 +780,33 @@ pub trait AuthStore: Send + Sync + 'static {
 		credential: &str,
 		at: Timestamp,
 	) -> ClResult<()>;
+
+	// -- oauth identities
+
+	/// The login lookup, run before any account is known.
+	async fn oauth_identity_by_subject(
+		&self,
+		provider: &str,
+		subject: &str,
+	) -> ClResult<Option<OauthIdentity>>;
+
+	/// [`oauth_linked`] when `(provider, subject)` is already bound — to this account or another.
+	async fn oauth_identity_insert(&self, new: &NewOauthIdentity) -> ClResult<OauthIdentity>;
+
+	/// Oldest first.
+	async fn oauth_identities(&self, account_id: i64) -> ClResult<Vec<OauthIdentity>>;
+
+	/// `false` when the identity is absent, another account's — the same collapse as
+	/// [`Self::delete_webauthn`] — or the account's last sign-in method (no password, passkey
+	/// or other identity). The last-method check and the delete must be atomic.
+	async fn oauth_identity_delete(
+		&self,
+		account_id: i64,
+		uid: &crate::ids::OauthIdentityId,
+	) -> ClResult<bool>;
+
+	/// Stamps `last_login_at`.
+	async fn oauth_identity_touch(&self, id: i64, at: Timestamp) -> ClResult<()>;
 
 	// -- totp
 

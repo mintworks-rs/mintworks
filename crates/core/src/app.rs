@@ -32,11 +32,9 @@ use axum::http::Extensions;
 use axum::response::IntoResponse;
 use tokio::task::JoinHandle;
 
-use crate::account_data::AccountDataHook;
 use crate::alert::Alert;
 use crate::config::Config;
 use crate::error::{ClResult, Error};
-use crate::event::{Event, EventHandler};
 use crate::job;
 use crate::ratelimit::RateLimiter;
 use crate::refs::RefPurpose;
@@ -66,10 +64,8 @@ pub struct AppState {
 	pub extensions: Extensions,
 	/// Condition alerts the feature crates registered, read by [`crate::alert::alerts`].
 	pub alert_sources: Vec<AlertSource>,
-	/// Run by `mintworks-auth`'s account export and erasure, in registration order.
-	pub account_data_hooks: Vec<Arc<dyn AccountDataHook>>,
-	/// Called by [`crate::event::emit`], in registration order, one after another.
-	pub event_handlers: Vec<EventHandler>,
+	/// Typed events and hook points; see [`crate::hooks`].
+	pub hooks: crate::hooks::Registry,
 	/// Every scope prefix the mounted bundles registered, served by
 	/// `GET /api/api-keys/scopes` for the mint UI.
 	///
@@ -220,8 +216,8 @@ pub struct AppBuilder {
 	extensions: Extensions,
 	jobs: Vec<JobRegistrar>,
 	alert_sources: Vec<AlertSource>,
-	account_data_hooks: Vec<Arc<dyn AccountDataHook>>,
-	event_handlers: Vec<EventHandler>,
+	pub(crate) hooks: crate::hooks::Pend,
+	id_prefixes: Vec<(&'static str, &'static str)>,
 	on_init: Vec<InitCallback>,
 	settings: Vec<&'static [SettingDef]>,
 	ref_purposes: Vec<&'static [RefPurpose]>,
@@ -308,6 +304,14 @@ impl AppBuilder {
 		self
 	}
 
+	/// Declares a uid prefix (`"inv_"`) and the crate that owns it. A prefix declared twice, or
+	/// one `mintworks-core` already declares, refuses to boot.
+	#[must_use]
+	pub fn id_prefix(mut self, prefix: &'static str, owner: &'static str) -> Self {
+		self.id_prefixes.push((prefix, owner));
+		self
+	}
+
 	/// A value for an already-declared key, below the environment and above the registry
 	/// default. For a constant the application compiles in — `nav.software_id` — rather than a
 	/// row, which would sit above everything and shadow the environment forever.
@@ -373,25 +377,6 @@ impl AppBuilder {
 		self
 	}
 
-	/// Registers personal data kept outside the framework's tables with account export and
-	/// erasure.
-	pub fn account_data_hook(mut self, hook: Arc<dyn AccountDataHook>) -> Self {
-		self.account_data_hooks.push(hook);
-		self
-	}
-
-	/// Registers a handler for every [`Event`] emitted after commit. Handlers run off the
-	/// emitter's task in registration order, each after the previous one finishes; an `Err` is
-	/// logged and never reaches the emitter.
-	pub fn on_event<F, Fut>(mut self, f: F) -> Self
-	where
-		F: Fn(App, Event) -> Fut + Send + Sync + 'static,
-		Fut: Future<Output = ClResult<()>> + Send + 'static,
-	{
-		self.event_handlers.push(Arc::new(move |app, ev| Box::pin(f(app, ev))));
-		self
-	}
-
 	/// Runs once `AppState` exists, before the job runner starts.
 	pub fn on_init<F, Fut>(mut self, f: F) -> Self
 	where
@@ -441,6 +426,16 @@ impl AppBuilder {
 				return Err(Error::internal(format!("ref purpose '{}' declared twice", p.name)));
 			}
 		}
+		let mut prefixes: HashMap<&str, &str> =
+			crate::ids::CORE_PREFIXES.iter().map(|p| (*p, "mintworks-core")).collect();
+		for (prefix, owner) in &self.id_prefixes {
+			if let Some(prev) = prefixes.insert(prefix, owner) {
+				return Err(Error::internal(format!(
+					"id prefix '{prefix}' declared by both {prev} and {owner}"
+				)));
+			}
+		}
+		let hooks = std::mem::take(&mut self.hooks).finish()?;
 
 		let app = App(Arc::new(AppState {
 			settings: Arc::new(Settings::new(Arc::clone(&store), Arc::clone(&registry))),
@@ -448,8 +443,7 @@ impl AppBuilder {
 			limits: RateLimiter::new(),
 			extensions: std::mem::take(&mut self.extensions),
 			alert_sources: std::mem::take(&mut self.alert_sources),
-			account_data_hooks: std::mem::take(&mut self.account_data_hooks),
-			event_handlers: std::mem::take(&mut self.event_handlers),
+			hooks,
 			route_scopes: std::mem::take(&mut self.scopes),
 			ref_purposes,
 			started_at: Timestamp::now(),

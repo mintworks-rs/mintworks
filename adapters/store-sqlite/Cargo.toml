@@ -20,11 +20,11 @@ mintworks-auth.workspace = true
 mintworks-billing.workspace = true
 mintworks-invoice.workspace = true
 mintworks-agent = { workspace = true, optional = true }
-mintworks-llm = { workspace = true, optional = true }
 mintworks-nav.workspace = true
 mintworks-entitle.workspace = true
 mintworks-pdf.workspace = true
 mintworks-plans.workspace = true
+mintworks-spend.workspace = true
 mintworks-search = { workspace = true, optional = true }
 async-trait.workspace = true
 sqlx.workspace = true
@@ -37,7 +37,7 @@ mintworks-store-conformance.workspace = true
 
 [features]
 # The AI crates; `mintworks --features ai` enables it.
-ai = ["dep:mintworks-agent", "dep:mintworks-llm", "dep:mintworks-search", "mintworks-store-conformance/ai"]
+ai = ["dep:mintworks-agent", "dep:mintworks-search", "mintworks-store-conformance/ai"]
 
 [lints]
 workspace = true

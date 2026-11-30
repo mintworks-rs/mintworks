@@ -2,13 +2,10 @@
 //! `DocumentStore` and the `jobs.result` column `RENDER_DOC` hands its sha256 back through —
 //! the conformance a store adapter must pass for `mintworks-pdf`.
 
-use mintworks_core::{
-	ids::{AccountId, DocId},
-	store::CoreStore,
-	types::Timestamp,
-};
+use mintworks_core::{ids::AccountId, store::CoreStore, types::Timestamp};
 use mintworks_invoice::store::InvoiceStore;
 use mintworks_pdf::DocumentStore;
+use mintworks_pdf::ids::DocId;
 use serde_json::json;
 
 use crate::invoice::{issued, setup};

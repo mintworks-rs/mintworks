@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mintworks_core::prelude::*;
+use mintworks_invoice::ids::InvoiceId;
 
+use crate::ids::PaymentId;
 use crate::provider::PaymentState;
 
 /// A row of `payments`.
@@ -264,23 +266,28 @@ pub trait BillingStore: Send + Sync + 'static {
 	/// only path by which a gateway-settled invoice becomes paid. A second adapter that
 	/// refreshes only the amounts leaves every settled invoice reading `ISSUED` forever.
 	///
-	/// `false` means nothing was written at all, and the caller treats it as a conflict, never
+	/// `Some(newly_paid)` when applied: `true` only for the one settlement that moved the
+	/// invoice to `PAID`, read inside the same transaction, so a `payment_settled` event keyed on
+	/// it fires once however settlements race.
+	///
+	/// `None` means nothing was written at all, and the caller treats it as a conflict, never
 	/// as success: either the payment had already left `Settlement::from`, in which case the
 	/// allocation would have settled the same money twice, or the invoice is not `ISSUED`/
 	/// `PAID`, in which case the money would have landed nowhere.
 	///
 	/// Partial payment, overpayment and one payment settling two invoices are all this method
 	/// called again with a different `amount` or `invoice_id`; none is a special case.
-	async fn settle(&self, s: &Settlement) -> ClResult<bool>;
+	async fn settle(&self, s: &Settlement) -> ClResult<Option<bool>>;
 
 	/// [`Self::create_payment`] and [`Self::settle`] in **one** transaction, `s.payment_id`
-	/// ignored for the new row's id. `None` when `settle` would answer `false`, and then no
-	/// payment row exists: a refused allocation must not leave committed, unallocated money.
+	/// ignored for the new row's id, with `settle`'s `newly_paid`. `None` when `settle` would
+	/// answer `None`, and then no payment row exists: a refused allocation must not leave
+	/// committed, unallocated money.
 	async fn create_settled_payment(
 		&self,
 		new: &NewPayment,
 		s: &Settlement,
-	) -> ClResult<Option<Payment>>;
+	) -> ClResult<Option<(Payment, bool)>>;
 
 	/// Newest first, filtered by [`PaymentFilter`]. `org_id` `None` is every org's: the
 	/// operator's seller-side list.

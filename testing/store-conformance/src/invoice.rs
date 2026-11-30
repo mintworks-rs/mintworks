@@ -10,7 +10,8 @@
 //! drives `Invoices` goes there, a test that drives `InvoiceStore` goes here.
 
 use mintworks_auth::store::AuthStore;
-use mintworks_core::{ids::SellerId, prelude::*, store::CoreStore};
+use mintworks_core::{prelude::*, store::CoreStore};
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::{
 	draft::Priced,
 	invoice_job_key,
@@ -573,20 +574,26 @@ where
 
 	let live = draft(store, Some("live")).await;
 	let abandoned = draft(store, Some("abandoned")).await;
-	// Both created well before the cutoff; only one has been touched since.
+	let kept = draft(store, Some("kept")).await;
+	let keep = InvoicePatch { keep_draft: Some(true), ..Default::default() };
+	assert!(store.update_draft(kept.id, &keep).await.unwrap().unwrap().keep_draft);
+	// All created well before the cutoff; only `live` has been touched since.
 	h.exec(
 		"UPDATE invoices SET created_at = ?, updated_at = ? WHERE id = ?",
 		&[json!(old), json!(now), json!(live.id)],
 	)
 	.await;
-	h.exec(
-		"UPDATE invoices SET created_at = ?, updated_at = ? WHERE id = ?",
-		&[json!(old), json!(old), json!(abandoned.id)],
-	)
-	.await;
+	for id in [abandoned.id, kept.id] {
+		h.exec(
+			"UPDATE invoices SET created_at = ?, updated_at = ? WHERE id = ?",
+			&[json!(old), json!(old), json!(id)],
+		)
+		.await;
+	}
 
-	assert_eq!(store.sweep_drafts(cutoff).await.unwrap(), 1);
+	assert_eq!(crate::sweep(store, cutoff).await, 1);
 	assert!(store.invoice_by_id(live.id).await.unwrap().is_some(), "an edited cart survives");
+	assert!(store.invoice_by_id(kept.id).await.unwrap().is_some(), "a kept draft survives");
 	assert!(store.invoice_by_id(abandoned.id).await.unwrap().is_none());
 }
 
@@ -643,7 +650,7 @@ where
 		.await;
 	}
 
-	assert_eq!(store.sweep_drafts(cutoff).await.unwrap(), 1);
+	assert_eq!(crate::sweep(store, cutoff).await, 1);
 	assert!(store.invoice_by_id(dead.id).await.unwrap().is_none(), "a dead lock is a cart again");
 	assert!(store.invoice_by_id(held.id).await.unwrap().is_some(), "a live payment holds it");
 }
@@ -2246,7 +2253,7 @@ where
 
 fn new_mail(invoice_id: i64, recipient: &str, manual: bool) -> NewMail {
 	NewMail {
-		uid: mintworks_core::ids::MailId::generate(),
+		uid: mintworks_invoice::ids::MailId::generate(),
 		org_id: ORG,
 		invoice_id,
 		kind: MailKind::Invoice,

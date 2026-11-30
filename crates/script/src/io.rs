@@ -119,8 +119,7 @@ impl IoProfile {
 			out.push(crate::sys::module().map_err(ce)?);
 			out.push(crate::jobs::module().map_err(ce)?);
 			out.push(crate::email::module().map_err(ce)?);
-			#[cfg(feature = "ai")]
-			out.push(crate::llm::sys_module().map_err(ce)?);
+			out.push(crate::spend::sys_module().map_err(ce)?);
 		}
 		Ok(out)
 	}
@@ -569,8 +568,7 @@ mod tests {
 	#[test]
 	fn the_sandboxed_profile_registers_nothing() {
 		assert_eq!(IoProfile::sandboxed().modules(&TestEnv::default()).unwrap().len(), 0);
-		let app = if cfg!(feature = "ai") { 8 } else { 7 };
-		assert_eq!(IoProfile::app(tmp()).modules(&TestEnv::default()).unwrap().len(), app);
+		assert_eq!(IoProfile::app(tmp()).modules(&TestEnv::default()).unwrap().len(), 8);
 		assert!(!IoProfile::sandboxed().sys);
 	}
 

@@ -4,6 +4,7 @@
 
 export * from './agent'
 export * from './auth/context'
+export * from './auth/oauth'
 export * from './auth/passkey-hooks'
 export * from './auth/protected-route'
 export * from './auth/qr'

@@ -6,7 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod account_data;
 pub mod alert;
 pub mod app;
 pub mod audit;
@@ -16,9 +15,9 @@ pub mod config;
 pub mod crypto;
 pub mod ctx;
 pub mod error;
-pub mod event;
 pub mod gencache;
 pub mod health;
+pub mod hooks;
 pub mod http;
 pub mod ids;
 pub mod job;

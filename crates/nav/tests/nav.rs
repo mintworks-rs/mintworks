@@ -16,14 +16,8 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use mintworks_core::{
-	App, AppBuilder,
-	config::Config,
-	ctx::Ctx,
-	ids::{NavBatchId, SellerId},
-	job::Next,
-	prelude::*,
-};
+use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, job::Next, prelude::*};
+use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::{
 	draft::Priced,
 	store::{
@@ -33,6 +27,7 @@ use mintworks_invoice::{
 	},
 	vat::VatCode,
 };
+use mintworks_nav::ids::NavBatchId;
 use mintworks_nav::{
 	AdoptResult, BatchState, FilingState, Nav, NavBatch, NavFiling, NavOp, NavSellerHold, NavStore,
 	NavSubmission, NavVerdict,
@@ -1091,7 +1086,15 @@ async fn a_test_mode_invoice_and_its_storno_are_never_reported() {
 	let (app, store) = setup(&db).await;
 	let invoice = issue_mode(&store, SELLER, FEB10, SELLER_VER, true).await;
 	mintworks_invoice::issue::enqueue_render(&app, &invoice).await;
-	let storno = mintworks_invoice::storno::run(&app, &store, &invoice, "teszt").await.unwrap();
+	let storno = mintworks_invoice::storno::run(
+		&app,
+		&mintworks_core::ctx::Ctx::system("test"),
+		&store,
+		&invoice,
+		"teszt",
+	)
+	.await
+	.unwrap();
 	assert!(storno.test_mode);
 
 	for inv in [&invoice, &storno] {
@@ -3016,7 +3019,7 @@ async fn an_export_spanning_a_seller_edit_gives_each_invoice_its_own_supplier() 
 fn xml_parts() -> (Invoice, Vec<mintworks_invoice::store::InvoiceLine>, Vec<InvoiceVatGroup>) {
 	let mut invoice = Invoice {
 		id: 1,
-		uid: mintworks_core::prelude::InvoiceId::generate(),
+		uid: mintworks_invoice::ids::InvoiceId::generate(),
 		request_id: None,
 		org_id: ORG,
 		seller_id: SELLER,
@@ -3063,6 +3066,7 @@ fn xml_parts() -> (Invoice, Vec<mintworks_invoice::store::InvoiceLine>, Vec<Invo
 		doc_lang: None,
 		created_at: Timestamp(0),
 		updated_at: Timestamp(0),
+		keep_draft: false,
 		version: 1,
 		period_start: None,
 		period_end: None,

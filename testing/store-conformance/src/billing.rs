@@ -184,7 +184,7 @@ where
 	let two =
 		Settlement { ceiling, ..settlement(payment.id, second.id, GROSS, PaymentState::Succeeded) };
 	let (a, b) = tokio::join!(store.settle(&one), other.settle(&two));
-	let applied = usize::from(a.unwrap()) + usize::from(b.unwrap());
+	let applied = usize::from(a.unwrap().is_some()) + usize::from(b.unwrap().is_some());
 	assert_eq!(applied, 1, "exactly one may take the headroom");
 
 	let allocated: i64 =
@@ -217,7 +217,11 @@ where
 		});
 	}
 	let (a, b) = tokio::join!(store.settle(&ss[0]), other.settle(&ss[1]));
-	assert_eq!(usize::from(a.unwrap()) + usize::from(b.unwrap()), 1, "exactly one may pay it");
+	assert_eq!(
+		usize::from(a.unwrap().is_some()) + usize::from(b.unwrap().is_some()),
+		1,
+		"exactly one may pay it"
+	);
 	let back = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!(back.paid_amount, Money(GROSS), "never more than the invoice ceiling");
 }
@@ -246,7 +250,7 @@ where
 	assert_eq!(h.scalar_i64("SELECT COUNT(*) FROM payments", &[]).await, 0);
 
 	let s = Settlement { invoice_ceiling: Some(Money(GROSS)), ..s };
-	let p = store.create_settled_payment(&new, &s).await.unwrap().unwrap();
+	let (p, _) = store.create_settled_payment(&new, &s).await.unwrap().unwrap();
 	assert_eq!(store.payment(p.id).await.unwrap().unwrap().status, PaymentState::Succeeded);
 	let back = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!((back.status, back.paid_amount), (InvoiceStatus::Paid, Money(GROSS)));
@@ -335,10 +339,11 @@ where
 	let p = store.create_payment(&new_payment(Some(inv.id), None)).await.unwrap();
 
 	assert!(
-		!store
+		store
 			.settle(&settlement(p.id, inv.id, GROSS, PaymentState::Pending))
 			.await
 			.unwrap()
+			.is_none()
 	);
 	assert_eq!(store.payment(p.id).await.unwrap().unwrap().status, PaymentState::Pending);
 	let rows = store.allocations(p.id).await.unwrap();
@@ -360,22 +365,25 @@ where
 	let inv = issued(store).await;
 	let p = store.create_payment(&new_payment(Some(inv.id), None)).await.unwrap();
 
-	assert!(
+	assert_eq!(
 		store
 			.settle(&settlement(p.id, inv.id, 40_000, PaymentState::Pending))
 			.await
-			.unwrap()
+			.unwrap(),
+		Some(false)
 	);
 	let part = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!(part.paid_amount, Money(40_000));
 	assert!(part.paid_at.is_none(), "a partial payment does not mark the invoice paid");
 	assert_eq!(part.status, InvoiceStatus::Issued);
 
-	assert!(
+	assert_eq!(
 		store
 			.settle(&settlement(p.id, inv.id, GROSS - 40_000, PaymentState::Succeeded))
 			.await
-			.unwrap()
+			.unwrap(),
+		Some(true),
+		"only the settlement that pays the invoice reports it newly paid"
 	);
 	let rows = store.allocations(p.id).await.unwrap();
 	assert_eq!(rows.len(), 1, "one row per (payment, invoice) pair, never a second");
@@ -390,11 +398,12 @@ where
 	assert_eq!(store.payment(p.id).await.unwrap().unwrap().status, PaymentState::Succeeded);
 
 	// A reversal is the negative on the same pair, and drops `paid_at` again with the total.
-	assert!(
+	assert_eq!(
 		store
 			.settle(&settlement(p.id, inv.id, -GROSS, PaymentState::Succeeded))
 			.await
-			.unwrap()
+			.unwrap(),
+		Some(false)
 	);
 	let reversed = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!(reversed.paid_amount, Money::ZERO);
@@ -693,6 +702,7 @@ async fn settled<S: BillingStore>(store: &S, invoice_id: i64) -> i64 {
 			.settle(&settlement(p.id, invoice_id, GROSS, PaymentState::Pending))
 			.await
 			.unwrap()
+			.is_some()
 	);
 	p.id
 }
@@ -793,6 +803,7 @@ where
 			.settle(&settlement(p.id, inv.id, GROSS - 1, PaymentState::Pending))
 			.await
 			.unwrap()
+			.is_some()
 	);
 	assert!(store.mark_stornoed(inv.id).await.unwrap());
 
@@ -829,6 +840,7 @@ where
 			.settle(&settlement(part_p.id, part.id, GROSS - 1, PaymentState::Pending))
 			.await
 			.unwrap()
+			.is_some()
 	);
 	let paid_p = store
 		.create_payment(&NewPayment {
@@ -842,6 +854,7 @@ where
 			.settle(&settlement(paid_p.id, paid.id, GROSS, PaymentState::Pending))
 			.await
 			.unwrap()
+			.is_some()
 	);
 
 	let rows = store.overdue_invoices(None, None, 50).await.unwrap();
@@ -963,7 +976,13 @@ where
 		})
 		.await
 		.unwrap();
-	assert!(store.settle(&settlement(p1.id, b.id, 1, PaymentState::Pending)).await.unwrap());
+	assert!(
+		store
+			.settle(&settlement(p1.id, b.id, 1, PaymentState::Pending))
+			.await
+			.unwrap()
+			.is_some()
+	);
 
 	let rows = store.allocations_for(&[p2.id, p1.id]).await.unwrap();
 	assert_eq!(
@@ -999,7 +1018,7 @@ where
 	assert_eq!(store.payment(failed.id).await.unwrap().unwrap().status, PaymentState::Failed);
 
 	let cutoff = Timestamp(Timestamp::now().0 + 60);
-	assert_eq!(store.sweep_drafts(cutoff).await.unwrap(), 1);
+	assert_eq!(crate::sweep(store, cutoff).await, 1);
 	assert!(store.invoice_by_id(live.id).await.unwrap().is_some(), "its gateway payment is live");
 	assert!(store.invoice_by_id(dead.id).await.unwrap().is_none());
 }
@@ -1031,7 +1050,7 @@ where
 		.await;
 
 	let cutoff = Timestamp(Timestamp::now().0 + 60);
-	assert_eq!(store.sweep_drafts(cutoff).await.unwrap(), 0);
+	assert_eq!(crate::sweep(store, cutoff).await, 0);
 	assert!(store.invoice_by_id(paid.id).await.unwrap().is_some());
 	assert_eq!(store.allocations(p.id).await.unwrap().len(), 1, "the money trail survives too");
 }

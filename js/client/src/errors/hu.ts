@@ -61,6 +61,13 @@ export const ERRORS_HU: ErrorDict = {
 	'E-AUTH-HANDLE-TAKEN': 'Ez a felhasználónév már foglalt.',
 	'E-AUTH-APP-ROLE': 'Ismeretlen szerepkör.',
 	'E-AUTH-TOO-MANY': 'Túl sok elemet kért.',
+	'E-AUTH-OAUTH-PROVIDER': 'Ez a bejelentkezési szolgáltató nem érhető el.',
+	'E-AUTH-OAUTH-EXCHANGE': 'A bejelentkezési szolgáltató nem érhető el. Próbálja újra.',
+	'E-AUTH-OAUTH-STATE': 'A bejelentkezés lejárt vagy megszakadt. Kezdje újra.',
+	'E-AUTH-OAUTH-DENIED': 'A bejelentkezést a szolgáltatónál megszakították.',
+	'E-AUTH-OAUTH-UNVERIFIED': 'A szolgáltató nem igazolta az e-mail-címét.',
+	'E-AUTH-OAUTH-LAST-METHOD': 'Ez az utolsó bejelentkezési módja, ezért nem távolítható el.',
+	'E-AUTH-OAUTH-LINKED': 'Ez a bejelentkezés már egy másik fiókhoz tartozik.',
 
 	// --- E-INV-* ---
 	'E-INV-IMMUTABLE': 'Kiállított számla nem módosítható.',

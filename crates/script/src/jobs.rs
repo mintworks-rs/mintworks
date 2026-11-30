@@ -5,13 +5,15 @@
 //! privileged actor there is, so its `source` is interned to `&'static str` **at load time**
 //! from the registered name and can carry nothing computed during a call.
 
-use std::sync::{Arc, OnceLock};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
-use async_trait::async_trait;
+use mintworks_auth::hooks::{AccountErase, AccountExport, ExportInput, OrgDeleted};
 use mintworks_core::{
-	App, Ctx,
-	account_data::AccountDataHook,
-	error::{ClResult, Error},
+	App, AppBuilder, Ctx,
+	error::ClResult,
+	hooks::NamedHookFn,
 	ids::{AccountId, OrgId},
 	job::{Job, Next, Runner},
 	types::Timestamp,
@@ -68,10 +70,19 @@ pub(crate) fn on_init(this: &Decl, handler: Function) {
 	this.push_init(handler.type_hash());
 }
 
-/// `app.on_event(kind, fn(ctx, event))` — `event` is `Event::to_json`, `kind` a variant name.
+/// `app.on_event(kind, fn(ctx, event))` — `kind` a declared dotted event name (`invoice.issued`),
+/// `event` its JSON (fields plus `kind`). An undeclared name fails the boot.
 #[rune::function(instance)]
 pub(crate) fn on_event(this: &Decl, kind: String, handler: Function) {
 	this.push_event(kind, handler.type_hash());
+}
+
+/// `app.hook(name, fn(ctx, input))` — `name` a declared hook point (`invoice.before_issue`), `input`
+/// its JSON. Returning `Err(err::…)` (or failing) vetoes the operation. An undeclared name fails
+/// the boot.
+#[rune::function(instance)]
+pub(crate) fn hook(this: &Decl, name: String, handler: Function) {
+	this.push_hook(name, handler.type_hash());
 }
 
 /// `app.on_account_export(fn(ctx, account_uid))` — the returned value is the export's `"script"`
@@ -185,78 +196,118 @@ pub async fn init(script: &Script, app: &App, entries: &[Hash]) -> ClResult<()> 
 /// The `source` an event handler's `System` ctx carries.
 pub const EVENT_SOURCE: &str = "script.on_event";
 
-/// Runs every `app.on_event` handler declared for `ev`'s kind, in declaration order. Called
-/// by `mintworks_core::event::emit` after the handlers registered before it, so an error here is
-/// logged there, never raised.
+/// Runs the `app.on_event` handlers declared for one kind, in declaration order, on that
+/// event's JSON. Registered by name, so `mintworks_core::hooks::emit` runs it after the
+/// subscribers registered before it and logs its error, never raising it.
 ///
 /// # Errors
 /// The first handler's error; the handlers after it do not run.
 pub async fn dispatch(
 	script: &Script,
 	app: &App,
-	events: &[(String, Hash)],
-	ev: mintworks_core::event::Event,
+	entries: &[Hash],
+	payload: serde_json::Value,
 ) -> ClResult<()> {
-	let kind = ev.kind();
-	let payload = ev.to_json();
-	for (_, entry) in events.iter().filter(|(k, _)| k == kind) {
+	for entry in entries {
 		let ctx = ScriptCtx::new(app.clone(), system_ctx(app, intern(EVENT_SOURCE)?).await?);
 		let _: Discard = script.invoke(*entry, (ctx, crate::routes::Arg(payload.clone()))).await?;
 	}
 	Ok(())
 }
 
+/// Registers each `app.hook(name, fn)` by name, in declaration order.
+///
+/// The body runs on the operation's task — so an owner's in-tx transaction, which is
+/// task-scoped, is the one its framework writes join — under the operation's own `Ctx`. Inside
+/// such a transaction its deadline is `script.tx_timeout_ms`, as it holds the writer.
+pub fn hooks(
+	mut builder: AppBuilder,
+	script: &Arc<Script>,
+	hooks: &[(String, Hash)],
+) -> AppBuilder {
+	for (name, entry) in hooks {
+		let (script, entry) = (Arc::clone(script), *entry);
+		let f: NamedHookFn = Arc::new(move |app: App, ctx: Ctx, input: serde_json::Value| {
+			let script = Arc::clone(&script);
+			Box::pin(async move { hook_call(&script, &app, ctx, entry, input).await })
+				as Pin<Box<dyn Future<Output = ClResult<()>> + Send>>
+		});
+		builder = builder.hook_named(name.clone(), f);
+	}
+	builder
+}
+
+async fn hook_call(
+	script: &Script,
+	app: &App,
+	ctx: Ctx,
+	entry: Hash,
+	input: serde_json::Value,
+) -> ClResult<()> {
+	let deadline = if crate::tx::in_block() {
+		let ms = app.settings.int("script.tx_timeout_ms").await?;
+		Some(Duration::from_millis(u64::try_from(ms).unwrap_or(crate::tx::DEFAULT_TX_TIMEOUT_MS)))
+	} else {
+		None
+	};
+	let args = (ScriptCtx::new(app.clone(), ctx), crate::routes::Arg(input));
+	let _: Discard = script.invoke_with(entry, args, deadline).await?;
+	Ok(())
+}
+
 /// The `source` an account hook's `System` ctx carries.
 pub const ACCOUNT_SOURCE: &str = "script.account_data";
 
-/// The one `AccountDataHook` a script registers, fanning out to its declared handlers.
-pub struct AccountHooks {
-	pub script: Arc<Script>,
-	pub export: Option<Hash>,
-	pub erase: Option<Hash>,
-	pub org_deleted: Option<Hash>,
-	/// Set by `ScriptApp`'s `on_init`: the hook is registered on the builder, before an `App`
-	/// exists.
-	pub app: Arc<OnceLock<App>>,
+/// Registers the script's `app.on_account_export/erase/on_org_deleted` handlers on
+/// `mintworks-auth`'s hook points; the export's section is `"script"`.
+pub fn account_hooks(
+	mut builder: AppBuilder,
+	script: &Arc<Script>,
+	export: Option<Hash>,
+	erase: Option<Hash>,
+	org_deleted: Option<Hash>,
+) -> AppBuilder {
+	if let Some(entry) = export {
+		let script = Arc::clone(script);
+		builder = builder.hook::<AccountExport, _, _>(move |app, _, input: ExportInput| {
+			let script = Arc::clone(&script);
+			async move {
+				let section = account_call::<Json>(&script, &app, entry, input.account.as_str());
+				input.section("script", section.await?.0?)
+			}
+		});
+	}
+	if let Some(entry) = erase {
+		let script = Arc::clone(script);
+		builder = builder.hook::<AccountErase, _, _>(move |app, _, acc: AccountId| {
+			let script = Arc::clone(&script);
+			async move { account_call::<Discard>(&script, &app, entry, acc.as_str()).await.map(|_| ()) }
+		});
+	}
+	if let Some(entry) = org_deleted {
+		let script = Arc::clone(script);
+		builder = builder.hook::<OrgDeleted, _, _>(move |app, _, org: OrgId| {
+			let script = Arc::clone(&script);
+			async move {
+				// Logged, not returned: an `Err` would skip the implementations after this one.
+				if let Err(e) = account_call::<Discard>(&script, &app, entry, org.as_str()).await {
+					tracing::error!(org = org.as_str(), "script org_deleted: {e}");
+				}
+				Ok(())
+			}
+		});
+	}
+	builder
 }
 
-impl AccountHooks {
-	async fn call<T: FromValue>(&self, entry: Hash, uid: &str) -> ClResult<T> {
-		let app = self
-			.app
-			.get()
-			.ok_or_else(|| Error::internal("script account hook called before on_init"))?;
-		let ctx = ScriptCtx::new(app.clone(), system_ctx(app, intern(ACCOUNT_SOURCE)?).await?);
-		self.script.invoke(entry, (ctx, uid.to_owned())).await
-	}
-}
-
-#[async_trait]
-impl AccountDataHook for AccountHooks {
-	fn name(&self) -> &'static str {
-		"script"
-	}
-
-	async fn export(&self, acc: &AccountId) -> ClResult<serde_json::Value> {
-		match self.export {
-			Some(entry) => self.call::<Json>(entry, acc.as_str()).await?.0,
-			None => Ok(serde_json::Value::Null),
-		}
-	}
-
-	async fn erase(&self, acc: &AccountId) -> ClResult<()> {
-		match self.erase {
-			Some(entry) => self.call::<Discard>(entry, acc.as_str()).await.map(|_| ()),
-			None => Ok(()),
-		}
-	}
-
-	async fn org_deleted(&self, org: &OrgId) -> ClResult<()> {
-		match self.org_deleted {
-			Some(entry) => self.call::<Discard>(entry, org.as_str()).await.map(|_| ()),
-			None => Ok(()),
-		}
-	}
+async fn account_call<T: FromValue>(
+	script: &Script,
+	app: &App,
+	entry: Hash,
+	uid: &str,
+) -> ClResult<T> {
+	let ctx = ScriptCtx::new(app.clone(), system_ctx(app, intern(ACCOUNT_SOURCE)?).await?);
+	script.invoke(entry, (ctx, uid.to_owned())).await
 }
 
 /// A handler's return value as JSON, converted inside `FromValue` for the reason `Discard` gives.

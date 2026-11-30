@@ -7,10 +7,10 @@
 use std::sync::Arc;
 
 use mintworks_core::{App, Ctx};
-use mintworks_llm::LlmStore;
 use mintworks_search::{
 	E_BLOCKED, E_FAKE_EMPTY, Fixtures, Page, Search, SearchBackends, SearchHit, SearchStore,
 };
+use mintworks_spend::SpendStore;
 
 /// A temp directory that takes the database with it.
 struct TmpDb(std::path::PathBuf);
@@ -41,13 +41,13 @@ async fn app(db: &TmpDb, fixtures: &Fixtures) -> App {
 	};
 	let store = mintworks_store_sqlite::SqliteStore::open(&config).await.unwrap();
 	store.migrate(&[mintworks_store_sqlite::FRAMEWORK]).await.unwrap();
-	let ledger: Arc<dyn LlmStore> = Arc::new(store.clone());
+	let ledger: Arc<dyn SpendStore> = Arc::new(store.clone());
 	let sources: Arc<dyn SearchStore> = Arc::new(store.clone());
 	let app = mintworks_core::AppBuilder::new()
 		.config(config)
 		.store(Arc::new(store) as Arc<dyn mintworks_core::store::CoreStore>)
-		.settings(mintworks_llm::SETTINGS)
 		.settings(mintworks_search::SETTINGS)
+		.settings(mintworks_spend::SETTINGS)
 		.secrets(mintworks_search::SECRETS)
 		.extension(ledger)
 		.extension(sources)
@@ -78,7 +78,7 @@ async fn set(app: &App, pairs: &[(&str, &str)]) {
 }
 
 async fn spent(app: &App, subject: &str) -> i64 {
-	let ledger = app.extensions.get::<Arc<dyn LlmStore>>().unwrap();
+	let ledger = app.extensions.get::<Arc<dyn SpendStore>>().unwrap();
 	ledger.usage_cost_for_subject(subject).await.unwrap()
 }
 
@@ -270,7 +270,7 @@ async fn unknown_provider_is_a_config_error() {
 	let Err(e) = Search::new(app).search(&ctx, "q", None, None, None, None).await else {
 		panic!("an unregistered provider answered")
 	};
-	assert_eq!(e.parts().1, mintworks_llm::service::E_CONFIG);
+	assert_eq!(e.parts().1, mintworks_search::E_CONFIG);
 }
 
 // vim: ts=4

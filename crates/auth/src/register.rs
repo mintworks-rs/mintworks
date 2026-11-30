@@ -30,15 +30,16 @@ use axum::http::header::USER_AGENT;
 use mintworks_core::app::App;
 use mintworks_core::auth_mw::ClientIp;
 use mintworks_core::prelude::*;
+use mintworks_core::refs::Refs;
 use serde::Deserialize;
 use std::sync::LazyLock;
 use tokio::sync::Semaphore;
 
 use mintworks_core::ctx::Ctx;
 
-use crate::pow;
 use crate::service_api::{Auth, Registration};
 use crate::store::{Account, AccountStatus, AuthStore, LegalDoc, LegalKind};
+use crate::{activate, pow};
 
 /// Shortest password accepted. Length is the only rule: composition rules push people
 /// towards worse passwords, and argon2id carries the rest. Enforced at activation and at
@@ -259,6 +260,36 @@ fn shape_ok(email: &str, local: &str, domain: &str) -> bool {
 		&& !domain.contains('@')
 		&& !email.contains(char::is_whitespace)
 		&& email.len() <= 254
+}
+
+/// The ref a new registration is admitted with under `mode` (`auth.registration`), judged but
+/// not redeemed — activation redeems it. `email` is the lowercased registering address.
+///
+/// No code, or one that does not admit now, is [`activate::refusal`] under `invite`/`closed`
+/// and `Ok(None)` under `open`, which drops an unknown code silently. A usable `role_invite`
+/// addressed to another email is `E-AUTH-INVITE-EMAIL`: it carries a privilege.
+pub(crate) async fn registration_ref(
+	app: &App,
+	mode: &str,
+	code: Option<&str>,
+	email: &str,
+) -> ClResult<Option<i64>> {
+	let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
+		return activate::refusal(mode).map_or(Ok(None), Err);
+	};
+	let r = Refs::from_app(app)?.by_code(code).await?;
+	let root = app.store.root_org_id().await?;
+	let ok = r.as_ref().is_some_and(|r| activate::admits_now(mode, root, r));
+	if !ok && let Some(e) = activate::refusal(mode) {
+		return Err(e);
+	}
+	if ok
+		&& r.as_ref()
+			.is_some_and(|r| r.ref_type == "role_invite" && r.email.as_deref() != Some(email))
+	{
+		return Err(activate::invite_email());
+	}
+	Ok(r.map(|r| r.id))
 }
 
 pub(crate) fn local_part(email: &str) -> String {

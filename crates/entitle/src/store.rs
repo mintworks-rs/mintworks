@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `EntitleStore`: the `grants` rows and the `usage` ledger drawn from them.
 
+use crate::ids::GrantId;
 use async_trait::async_trait;
 use mintworks_core::error::ClResult;
-use mintworks_core::ids::{AccountId, GrantId, OrgId};
+use mintworks_core::ids::{AccountId, OrgId};
 use mintworks_core::prelude::Timestamp;
 use serde::{Deserialize, Serialize};
 

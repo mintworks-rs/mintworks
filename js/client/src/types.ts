@@ -391,6 +391,8 @@ export interface InvoiceView {
 	/** Every applicable Áfa tv. 169. § note key, in issue order. */
 	vatNotes: string[]
 	notes: string | null
+	/** Exempt from the `invoice.draft_ttl_days` sweep while `DRAFT`. */
+	keepDraft: boolean
 	/** As asked for; the resolved figure is apportioned into each line's `discountAmount`. */
 	discountKind: 'AMOUNT' | 'PERCENT' | null
 	/** Basis points, on `PERCENT` only. */

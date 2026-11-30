@@ -5,8 +5,8 @@
 //! backend-specific and stay in each adapter's own tests.
 
 use mintworks_auth::store::{
-	AccountStatus, AuthStore, ErasurePlan, NewAccount, NewApiKey, NewTotpCredential,
-	NewWebauthnCredential, OrgKind, OrgStatus, Role,
+	AccountStatus, AuthStore, ErasurePlan, NewAccount, NewApiKey, NewOauthIdentity,
+	NewTotpCredential, NewWebauthnCredential, OrgKind, OrgStatus, Role,
 };
 use mintworks_core::ids::RefId;
 use mintworks_core::objects::ObjectStore;
@@ -1793,6 +1793,80 @@ where
 	};
 	assert!(store.put_webauthn_credential(&new("cred-one"), 1).await.unwrap().is_some());
 	assert!(store.put_webauthn_credential(&new("cred-two"), 1).await.unwrap().is_none());
+}
+
+/// The OAuth identity round trip: link, look up by `(provider, subject)`, list, touch, delete —
+/// and the refusal of a second link of the same identity, which is what stops one external
+/// login from resolving to two accounts.
+pub async fn an_oauth_identity_round_trips_and_a_second_link_is_refused<H: Harness>()
+where
+	H::Store: AuthStore + CoreStore,
+{
+	let h = fresh!(H, "oauth-round-trip");
+	let store = h.store();
+	let (alice, _) = store.create_account(&new_account("alice@e.st"), &[]).await.unwrap();
+	let (bob, _) = store.create_account(&new_account("bob@e.st"), &[]).await.unwrap();
+
+	let new = |account_id: i64, provider: &str, subject: &str| NewOauthIdentity {
+		account_id,
+		provider: provider.to_owned(),
+		subject: subject.to_owned(),
+		email: Some("alice@e.st".to_owned()),
+		email_verified: true,
+		created_at: Timestamp(10),
+	};
+	let linked = store.oauth_identity_insert(&new(alice.id, "acme", "42")).await.unwrap();
+	assert!(linked.uid.as_str().starts_with("oid_"));
+	assert_eq!(linked.account_id, alice.id);
+	assert_eq!(linked.email.as_deref(), Some("alice@e.st"));
+	assert!(linked.email_verified);
+	assert_eq!(linked.last_login_at, None);
+
+	let found = store.oauth_identity_by_subject("acme", "42").await.unwrap().unwrap();
+	assert_eq!(found.uid, linked.uid);
+	// The same subject at another provider is another identity.
+	assert!(store.oauth_identity_by_subject("other", "42").await.unwrap().is_none());
+
+	// Already linked — to another account or to the same one.
+	for account_id in [bob.id, alice.id] {
+		let err = store.oauth_identity_insert(&new(account_id, "acme", "42")).await.unwrap_err();
+		assert_eq!(err.parts().1, "E-AUTH-OAUTH-LINKED");
+	}
+	let unverified =
+		NewOauthIdentity { email: None, email_verified: false, ..new(alice.id, "other", "42") };
+	let second = store.oauth_identity_insert(&unverified).await.unwrap();
+	assert_eq!(second.email, None);
+	assert!(!second.email_verified);
+	let listed = store.oauth_identities(alice.id).await.unwrap();
+	assert_eq!(listed.len(), 2);
+	assert_eq!(listed[0].uid, linked.uid);
+	assert!(store.oauth_identities(bob.id).await.unwrap().is_empty());
+
+	store.oauth_identity_touch(linked.id, Timestamp(20)).await.unwrap();
+	assert_eq!(
+		store
+			.oauth_identity_by_subject("acme", "42")
+			.await
+			.unwrap()
+			.unwrap()
+			.last_login_at,
+		Some(Timestamp(20))
+	);
+
+	// Only the owner may delete, and deleting twice is false the second time.
+	assert!(!store.oauth_identity_delete(bob.id, &linked.uid).await.unwrap());
+	assert!(store.oauth_identity_delete(alice.id, &linked.uid).await.unwrap());
+	assert!(!store.oauth_identity_delete(alice.id, &linked.uid).await.unwrap());
+	assert!(store.oauth_identity_by_subject("acme", "42").await.unwrap().is_none());
+	// Unlinked, the identity is free to link again.
+	store.oauth_identity_insert(&new(bob.id, "acme", "42")).await.unwrap();
+
+	// An account whose only sign-in method is one identity keeps it.
+	let carol = NewAccount { pwd_hash: None, ..new_account("carol@e.st") };
+	let (carol, _) = store.create_account(&carol, &[]).await.unwrap();
+	let only = store.oauth_identity_insert(&new(carol.id, "acme", "77")).await.unwrap();
+	assert!(!store.oauth_identity_delete(carol.id, &only.uid).await.unwrap());
+	assert!(store.oauth_identity_by_subject("acme", "77").await.unwrap().is_some());
 }
 
 /// "Live" is unrevoked *and* unexpired, as the setting's own text says: counting expired rows

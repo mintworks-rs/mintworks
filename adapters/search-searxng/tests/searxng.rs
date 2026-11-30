@@ -66,7 +66,7 @@ async fn searxng_json_disabled_is_rejected() {
 #[tokio::test]
 async fn searxng_without_base_url_is_a_config_error() {
 	let e = Searxng.search(&Endpoint::default(), "q", 3).await.unwrap_err();
-	assert_eq!(e.parts().1, "E-LLM-CONFIG");
+	assert_eq!(e.parts().1, "E-SEARCH-CONFIG");
 }
 
 // vim: ts=4

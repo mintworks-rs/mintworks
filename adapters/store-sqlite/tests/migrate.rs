@@ -197,7 +197,21 @@ async fn a_v48_database_gains_the_comparison_columns() {
 		 ALTER TABLE services DROP COLUMN product;
 		 ALTER TABLE invoice_lines DROP COLUMN product;
 		 ALTER TABLE seller_versions DROP COLUMN prior_revenue_year;
-		 ALTER TABLE seller_versions DROP COLUMN prior_revenue_huf;",
+		 ALTER TABLE seller_versions DROP COLUMN prior_revenue_huf;
+		 DROP TABLE spend_ledger;
+		 CREATE TABLE llm_usage (
+			id INTEGER NOT NULL PRIMARY KEY, at INTEGER NOT NULL, run_uid TEXT,
+			account_id INTEGER, org_id INTEGER, subject TEXT, step TEXT NOT NULL,
+			kind TEXT NOT NULL CHECK (kind IN ('llm','search','fetch','api')),
+			provider TEXT NOT NULL, model TEXT NOT NULL, tokens_in INTEGER NOT NULL,
+			tokens_out INTEGER NOT NULL, cost_micro_eur INTEGER NOT NULL,
+			retry INTEGER NOT NULL CHECK (retry IN (0,1)));
+		 CREATE INDEX idx_llm_usage_at ON llm_usage(at, cost_micro_eur);
+		 CREATE INDEX idx_llm_usage_subject ON llm_usage(subject, at) WHERE subject IS NOT NULL;
+		 ALTER TABLE spend_budgets RENAME TO llm_budgets;
+		 ALTER TABLE spend_budget_windows RENAME TO llm_budget_windows;
+		 ALTER TABLE invoices DROP COLUMN keep_draft;
+		 DROP TABLE oauth_identities;",
 	)
 	.execute(store.write_pool())
 	.await

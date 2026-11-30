@@ -12,6 +12,7 @@ pub mod catalogue;
 pub mod checkout;
 pub mod coupon;
 pub mod events;
+pub mod ids;
 pub mod invite_gate;
 pub mod quote;
 pub mod renew;
@@ -75,8 +76,9 @@ pub static SETTINGS: &[SettingDef] = &[
 /// `plans.quote_key` signs quote tokens; minted on first use.
 pub static SECRETS: &[&str] = &["plans.quote_key"];
 
-/// Registers the declared offers, their boot reconcile and the grant/cut event handler. The
-/// renewal job is the app's: `.jobs(mintworks_plans::renew::register)` plus [`renew::seed`] at boot. The store is registered
+/// Registers the declared offers, their boot reconcile, this crate's events and the grant/cut
+/// subscribers. The renewal job is the app's: `.jobs(mintworks_plans::renew::register)` plus
+/// [`renew::seed`] at boot. The store is registered
 /// separately, as `.extension(Arc::new(store) as Arc<dyn PlanStore>)`, and so is
 /// `mintworks-auth`'s `Arc<dyn AuthStore>`, without which the boot fails. `on_init`s run in
 /// registration order, so call this after whatever seeds the `services` the offers name.
@@ -84,7 +86,13 @@ pub fn install(builder: AppBuilder, offers: impl IntoIterator<Item = OfferDef>) 
 	builder
 		.extension(OfferCatalogue(std::sync::Arc::new(offers.into_iter().collect())))
 		.on_init(reconcile)
-		.on_event(events::handle)
+		.id_prefix(ids::OfferId::PREFIX, "mintworks-plans")
+		.id_prefix(ids::SubscriptionId::PREFIX, "mintworks-plans")
+		.event::<events::SubscriptionChanged>()
+		.event::<events::SubscriptionTierChanged>()
+		.event::<events::SubscriptionRepriced>()
+		.on::<mintworks_billing::events::PaymentSettled, _, _>(events::on_settled)
+		.on::<mintworks_billing::events::PaymentRefunded, _, _>(events::on_refunded)
 }
 
 /// A path on this site: `//host`, `@host` or a `\` would turn `BASE_URL` + path into another

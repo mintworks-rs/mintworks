@@ -14,6 +14,7 @@ use mintworks_core::ctx::Ctx;
 use mintworks_core::prelude::*;
 use mintworks_invoice::Invoices;
 use mintworks_invoice::draft::{Line, NewDraft, Party};
+use mintworks_invoice::ids::InvoiceId;
 use mintworks_invoice::routes::Page;
 use mintworks_invoice::service_api::MAX_PAGE_LIMIT;
 use mintworks_invoice::store::{Invoice, InvoicePatch, PaymentMethod};
@@ -110,8 +111,8 @@ impl Bookings {
 		}
 		self.store()?
 			.create(&NewBooking {
-				// `mintworks_core::ids::prefixed_id!` is private, so a consumer cannot mint its own
-				// prefixed uid type and formats the prefix by hand.
+				// Formatted by hand rather than through `mintworks_core::prefixed_id!`: the row
+				// stores the uid as a plain string.
 				uid: format!("bkg_{}", ulid::Ulid::generate()),
 				org_id,
 				service_code: req.service_code.clone(),

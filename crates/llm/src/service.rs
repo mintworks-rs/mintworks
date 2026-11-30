@@ -5,15 +5,15 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use mintworks_core::{App, ClResult, Ctx, Error, Retry, error::StatusCode, prelude::Timestamp};
+use mintworks_spend::UsageRow;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
 	config::{Price, Target, parse_profile},
 	fake::FakeQueue,
-	ledger,
+	pricing,
 	provider::{ChatStream, OpenAi, Provider},
-	store::{UsageKind, UsageRow},
 	structured,
 	wire::{ChatEvent, ChatRequest, Message, ToolCall, Usage},
 };
@@ -152,15 +152,15 @@ struct Pending {
 impl Pending {
 	/// A recording failure is logged, not returned: the provider has already answered.
 	async fn record(mut self, usage: Usage) {
-		self.row.tokens_in = i64::try_from(usage.input).unwrap_or(i64::MAX);
-		self.row.tokens_out = i64::try_from(usage.output).unwrap_or(i64::MAX);
+		self.row.units_in = i64::try_from(usage.input).unwrap_or(i64::MAX);
+		self.row.units_out = i64::try_from(usage.output).unwrap_or(i64::MAX);
 		self.row.cost_micro_eur = if let Some(price) = self.price {
-			ledger::cost_micro_eur(price, usage)
+			pricing::cost_micro_eur(price, usage)
 		} else {
-			tracing::warn!(provider = %self.row.provider, model = %self.row.model, "no llm.price for model, recorded at 0");
+			tracing::warn!(provider = %self.row.provider, model = ?self.row.model, "no llm.price for model, recorded at 0");
 			0
 		};
-		if let Err(e) = ledger::record(&self.app, &self.row).await {
+		if let Err(e) = mintworks_spend::record(&self.app, &self.row).await {
 			tracing::error!(error = %e, provider = %self.row.provider, cost = self.row.cost_micro_eur, "llm ledger row lost");
 		}
 	}
@@ -201,8 +201,8 @@ impl Llm {
 	/// timeout or slot-wait timeout moves to the next profile entry, any other error returns.
 	///
 	/// # Errors
-	/// `E-LLM-CONFIG`, `E-LLM-BUSY`, `E-LLM-CEILING`, `E-LLM-BUDGET`, or the last entry's
-	/// provider error.
+	/// `E-LLM-CONFIG`, `E-LLM-BUSY`, `E-SPEND-CONFIG`, `E-SPEND-CEILING`, `E-SPEND-BUDGET`, or the
+	/// last entry's provider error.
 	pub async fn stream(&self, ctx: &Ctx, spec: &CallSpec) -> ClResult<LlmStream> {
 		self.stream_with(ctx, spec, &spec.request, false).await
 	}
@@ -216,7 +216,7 @@ impl Llm {
 		retry: bool,
 	) -> ClResult<LlmStream> {
 		let state = self.state()?;
-		ledger::store(&self.app)?;
+		mintworks_spend::store(&self.app)?;
 		let settings = &self.app.settings;
 		let profile = settings.text(&format!("llm.profile.{}", spec.role)).await?;
 		if profile.trim().is_empty() {
@@ -247,25 +247,25 @@ impl Llm {
 				continue;
 			};
 			let provider = self.provider(state, &target.provider).await?;
-			ledger::check(&self.app, spec.subject.as_deref()).await?;
+			mintworks_spend::check(&self.app, spec.subject.as_deref()).await?;
 			let pending = Pending {
 				app: self.app.clone(),
 				row: UsageRow {
 					at: Timestamp::now(),
-					run: spec.run.clone(),
+					ref_uid: spec.run.clone(),
 					account_id: ctx.actor.account_id(),
 					org_id: ctx.org_id,
 					subject: spec.subject.clone(),
 					step: spec.step.clone(),
-					kind: UsageKind::Llm,
+					kind: crate::KIND.into(),
 					provider: target.provider.clone(),
-					model: target.model.clone(),
-					tokens_in: 0,
-					tokens_out: 0,
+					model: Some(target.model.clone()),
+					units_in: 0,
+					units_out: 0,
 					cost_micro_eur: 0,
 					retry: retry || attempts > 0,
 				},
-				price: ledger::price(&self.app, &target).await?,
+				price: pricing::price(&self.app, &target).await?,
 			};
 			attempts += 1;
 			match provider.stream(&target.model, request).await {

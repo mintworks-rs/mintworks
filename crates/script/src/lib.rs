@@ -43,6 +43,7 @@ pub mod secret;
 pub mod settings;
 #[cfg(feature = "ai")]
 pub mod skills;
+pub mod spend;
 pub mod stream;
 pub mod sys;
 pub mod testing;
@@ -294,6 +295,10 @@ impl ScriptApp {
 			builder =
 				builder.extension(mintworks_auth::org::MemberRoles(decls.member_roles.clone()));
 		}
+		if !decls.oauth_providers.is_empty() {
+			builder = builder
+				.extension(mintworks_auth::oauth::OauthProviders(decls.oauth_providers.clone()));
+		}
 		if !decls.consents.is_empty() {
 			builder =
 				builder.extension(mintworks_auth::consent::ConsentKinds(decls.consents.clone()));
@@ -319,18 +324,14 @@ impl ScriptApp {
 			}
 		}
 		let hook_app = Arc::new(std::sync::OnceLock::new());
-		if decls.account_export.is_some()
-			|| decls.account_erase.is_some()
-			|| decls.org_deleted.is_some()
-		{
-			builder = builder.account_data_hook(Arc::new(jobs::AccountHooks {
-				script: Arc::clone(&script),
-				export: decls.account_export,
-				erase: decls.account_erase,
-				org_deleted: decls.org_deleted,
-				app: Arc::clone(&hook_app),
-			}));
-		}
+		builder = jobs::account_hooks(
+			builder,
+			&script,
+			decls.account_export,
+			decls.account_erase,
+			decls.org_deleted,
+		);
+		builder = jobs::hooks(builder, &script, &decls.hooks);
 		#[cfg(feature = "ai")]
 		{
 			let rune = agent::RuneTools::new(&script, &decls.tools, &hook_app);
@@ -340,9 +341,10 @@ impl ScriptApp {
 			builder = builder.extension(rune).extension(tools);
 		}
 		let decls = Arc::new(decls);
-		let (events_script, events_decls) = (Arc::clone(&script), Arc::clone(&decls));
+		let events_script = Arc::clone(&script);
 		let (jobs_script, jobs_decls) = (Arc::clone(&script), Arc::clone(&decls));
 		let init_script = Arc::clone(&script);
+		let init_decls = Arc::clone(&decls);
 		let init_runtime = runtime.clone();
 
 		// After the script's `on_init` below, whose seed creates the `services` offers name.
@@ -369,11 +371,11 @@ impl ScriptApp {
 				// Before anything queries: the index follows the declarations, so a path added
 				// to `app.object_type` is queryable on the first request after the restart.
 				init_runtime.objects.object_index_reconcile(&init_runtime.declared()).await?;
-				jobs::init(&init_script, &app, &decls.init).await?;
+				jobs::init(&init_script, &app, &init_decls.init).await?;
 				// After the script's own seeds. `register_periodic`/`register_next` only install
 				// a handler, so without a first row an `app.every`/`app.next` kind never runs.
 				// Core registers the handlers *after* every `on_init`, so the row waits for them.
-				for job in &decls.jobs {
+				for job in &init_decls.jobs {
 					match job.schedule {
 						jobs::Schedule::Once => {}
 						jobs::Schedule::Every(_) => {
@@ -390,13 +392,24 @@ impl ScriptApp {
 			Some(offers) => mintworks_plans::install(builder, offers),
 			None => builder,
 		};
-		// After `install`: handlers run in registration order, so a script's `PaymentSettled`
-		// handler sees the grants `mintworks-plans` wrote for it.
-		if !events_decls.events.is_empty() {
-			builder = builder.on_event(move |app, ev| {
-				let (script, decls) = (Arc::clone(&events_script), Arc::clone(&events_decls));
-				async move { jobs::dispatch(&script, &app, &decls.events, ev).await }
-			});
+		// After `install`: handlers run in registration order, so a script's
+		// `billing.payment_settled` handler sees the grants `mintworks-plans` wrote for it.
+		let mut kinds: Vec<(&str, Vec<rune::Hash>)> = Vec::new();
+		for (kind, entry) in &decls.events {
+			match kinds.iter_mut().find(|(k, _)| *k == kind.as_str()) {
+				Some((_, entries)) => entries.push(*entry),
+				None => kinds.push((kind.as_str(), vec![*entry])),
+			}
+		}
+		for (kind, entries) in kinds {
+			let (script, entries) = (Arc::clone(&events_script), Arc::new(entries));
+			let f: mintworks_core::hooks::NamedEventFn =
+				Arc::new(move |app: mintworks_core::App, payload: serde_json::Value| {
+					let (script, entries) = (Arc::clone(&script), Arc::clone(&entries));
+					Box::pin(async move { jobs::dispatch(&script, &app, &entries, payload).await })
+						as Pin<Box<dyn Future<Output = ClResult<()>> + Send>>
+				});
+			builder = builder.on_named(kind, f);
 		}
 		Ok(builder)
 	}
@@ -423,6 +436,7 @@ impl ScriptApp {
 		modules.push(stream::module().map_err(ce)?);
 		modules.push(time::module().map_err(ce)?);
 		modules.push(settings::module().map_err(ce)?);
+		modules.push(spend::module().map_err(ce)?);
 		#[cfg(feature = "ai")]
 		modules.push(llm::module().map_err(ce)?);
 		#[cfg(feature = "ai")]

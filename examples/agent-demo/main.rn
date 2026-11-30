@@ -111,7 +111,7 @@ pub async fn note_count(ctx, req) {
 /// One `writer` completion over the posted text, budgeted per account.
 pub async fn llm_echo(ctx, req) {
 	let subject = `account:${req.body.accountUid}`;
-	llm::set_budget(ctx, `${subject}`, 50000).await?;
+	spend::set_budget(ctx, `${subject}`, 50000).await?;
 	let r = llm::complete(ctx, #{
 		role: "writer",
 		messages: [#{ role: "user", content: `${req.body.text}` }],
@@ -133,7 +133,7 @@ pub async fn llm_tuned(ctx, req) {
 }
 
 pub async fn llm_report(ctx, req) {
-	llm::usage_report(ctx, #{ since: 0, by: req.body.by }).await
+	spend::usage_report(ctx, #{ since: 0, by: req.body.by }).await
 }
 
 /// The script's own tool loop: answer each returned `toolCalls` entry, feed both back as-is.
@@ -156,29 +156,29 @@ pub async fn llm_tools(ctx, req) {
 /// Books a non-LLM call against the posted payer, then reads it back two ways.
 pub async fn llm_cost(ctx, req) {
 	let subject = `${req.body.subject}`;
-	llm::record(ctx, #{
+	spend::record(ctx, #{
 		provider: "deepl", model: "v2", step: "translate", subject, units: 42, costMicroEur: 300,
 	}).await?;
-	let spent = llm::spent(ctx, #{ subject, since: 0 }).await?;
-	let report = llm::usage_report(ctx, #{
+	let spent = spend::spent(ctx, #{ subject, since: 0 }).await?;
+	let report = spend::usage_report(ctx, #{
 		since: 0, kind: "api", subject, by: ["subject", "account"],
 	}).await?;
 	Ok(#{ spent, report })
 }
 
 /// `op: "cap"` sets a 3600 s window of 100 and books 300 past it; `op: "lift"` clears the
-/// windows. Either answers the windows as `llm::windows` reads them.
+/// windows. Either answers the windows as `spend::windows` reads them.
 pub async fn llm_windows(ctx, req) {
 	let subject = `${req.body.subject}`;
 	if `${req.body.op}` == "cap" {
-		llm::set_budgets(ctx, `${subject}`, [#{ window: 3600, cap: 100 }]).await?;
-		llm::record(ctx, #{
+		spend::set_budgets(ctx, `${subject}`, [#{ window: 3600, cap: 100 }]).await?;
+		spend::record(ctx, #{
 			provider: "deepl", model: "v2", step: "translate", subject, costMicroEur: 300,
 		}).await?;
 	} else {
-		llm::set_budgets(ctx, `${subject}`, []).await?;
+		spend::set_budgets(ctx, `${subject}`, []).await?;
 	}
-	let windows = llm::windows(ctx, `${req.body.subject}`).await?;
+	let windows = spend::windows(ctx, `${req.body.subject}`).await?;
 	Ok(#{ windows })
 }
 
@@ -254,7 +254,7 @@ pub async fn skills_read(ctx, req) {
 /// A run over a thread whose subject has a zero budget: its first model call is refused.
 pub async fn broke_run(ctx, req) {
 	let thread = agent::create_thread(ctx, #{ subject: "broke" }).await?;
-	llm::set_budget(ctx, "broke", 0).await?;
+	spend::set_budget(ctx, "broke", 0).await?;
 	let run = agent::start(ctx, `${thread}`, #{ role: "writer", input: `${req.body.input}` }).await?;
 	Ok(#{ thread, run })
 }
@@ -265,7 +265,7 @@ pub async fn thread_messages(ctx, req) {
 }
 
 pub async fn subject_usage(ctx, req) {
-	llm::usage(ctx, `${req.path.subject}`).await
+	spend::usage(ctx, `${req.path.subject}`).await
 }
 
 pub async fn note_tool(ctx, args) {
@@ -306,7 +306,7 @@ pub async fn export_notes(ctx, account) {
 /// Idempotent, as an erase hook must be: a retried erasure deletes nothing the second time.
 pub async fn erase_notes(ctx, account) {
 	db::exec(ctx, "DELETE FROM notes WHERE account_uid = ?", [account]).await?;
-	llm::forget_subject(ctx, `account:${account}`).await?;
+	spend::forget_subject(ctx, `account:${account}`).await?;
 	Ok(())
 }
 

@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
+use mintworks_auth::hooks::{AccountErase, AccountExport, ExportInput};
 use mintworks_auth::store::AuthStore;
 use mintworks_billing::provider::{
 	CallbackRef, PaymentProvider, PaymentProviders, PaymentState, ProviderCaps, RefundResult,
@@ -130,6 +131,10 @@ async fn build() -> Fixture {
 		});
 
 	let docs: Arc<dyn mintworks_pdf::DocumentStore> = Arc::new(store.clone());
+	let doc_hook = Arc::new(mintworks_pdf::DocumentHook {
+		docs: Arc::clone(&docs),
+		data_dir: tmp.0.to_string_lossy().into_owned(),
+	});
 	let b = AppBuilder::new()
 		.config(tmp.config())
 		.store(Arc::new(store.clone()) as Arc<dyn CoreStore>)
@@ -141,6 +146,7 @@ async fn build() -> Fixture {
 		.settings(mintworks_nav::SETTINGS)
 		.settings(mintworks_billing::SETTINGS)
 		.settings(mintworks_plans::SETTINGS)
+		.settings(mintworks_spend::SETTINGS)
 		.secrets(mintworks_auth::SECRETS)
 		.secrets(mintworks_email::SECRETS)
 		.secrets(mintworks_nav::SECRETS)
@@ -162,13 +168,21 @@ async fn build() -> Fixture {
 		.extension(Arc::new(store.clone()) as Arc<dyn NavStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn BillingStore>)
 		.extension(Arc::new(PaymentProviders::new().with(Arc::new(Stub("stub")))))
-		.account_data_hook(Arc::new(mintworks_pdf::DocumentHook {
-			docs: Arc::clone(&docs),
-			data_dir: tmp.0.to_string_lossy().into_owned(),
-		}))
+		.hook::<AccountExport, _, _>({
+			let h = Arc::clone(&doc_hook);
+			move |_, _, input: ExportInput| {
+				let h = Arc::clone(&h);
+				async move { input.section("documents", h.export(&input.account).await?) }
+			}
+		})
+		.hook::<AccountErase, _, _>(move |_, _, acc| {
+			let h = Arc::clone(&doc_hook);
+			async move { h.erase(&acc).await }
+		})
 		.extension(docs)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_entitle::EntitleStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_plans::PlanStore>)
+		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_spend::SpendStore>)
 		.extension(Arc::new(mintworks_plans::events::Recurrence)
 			as Arc<dyn mintworks_billing::provider::RecurrenceHook>);
 	let b = mintworks_nav::install(b);
@@ -230,6 +244,8 @@ async fn ai(b: AppBuilder, store: &SqliteStore, tmp: &TmpDb, mock: &str) -> AppB
 		auth(),
 	));
 	let threads = Arc::clone(&app_db) as Arc<dyn mintworks_agent::ThreadStore>;
+	let agent_hook =
+		Arc::new(mintworks_agent::AgentHook { threads: Arc::clone(&threads), orgs: auth() });
 	let base: &'static str = Box::leak(mock.to_owned().into_boxed_str());
 	b.settings(mintworks_llm::SETTINGS)
 		.secrets(mintworks_llm::SECRETS)
@@ -242,15 +258,54 @@ async fn ai(b: AppBuilder, store: &SqliteStore, tmp: &TmpDb, mock: &str) -> AppB
 		.setting_default("search.fetcher", "fake")
 		.setting_default("search.base_url.fake", base)
 		.extension(mintworks_llm::LlmState::default())
-		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_llm::LlmStore>)
 		.extension(Arc::new(mintworks_llm::Prompts::load(&tmp.0).unwrap()))
 		.extension(Arc::clone(&memory))
-		.account_data_hook(memory)
+		.hook::<AccountExport, _, _>({
+			let m = Arc::clone(&memory);
+			move |_, _, input: ExportInput| {
+				let m = Arc::clone(&m);
+				async move { input.section("memory", m.export(&input.account).await?) }
+			}
+		})
+		.hook::<AccountErase, _, _>({
+			let m = Arc::clone(&memory);
+			move |_, _, acc| {
+				let m = Arc::clone(&m);
+				async move { m.erase(&acc).await }
+			}
+		})
+		.hook::<mintworks_auth::hooks::OrgDeleted, _, _>(move |_, _, org| {
+			let m = Arc::clone(&memory);
+			async move {
+				let _ = m.org_deleted(&org).await;
+				Ok(())
+			}
+		})
 		.extension(mintworks_agent::RunPool::default())
 		.extension(Arc::new(mintworks_agent::Skills::load(&tmp.0).unwrap()))
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_agent::AgentRunStore>)
 		.extension(Arc::clone(&threads))
-		.account_data_hook(Arc::new(mintworks_agent::AgentHook { threads, orgs: auth() }))
+		.hook::<AccountExport, _, _>({
+			let h = Arc::clone(&agent_hook);
+			move |_, _, input: ExportInput| {
+				let h = Arc::clone(&h);
+				async move { input.section("agent", h.export(&input.account).await?) }
+			}
+		})
+		.hook::<AccountErase, _, _>({
+			let h = Arc::clone(&agent_hook);
+			move |_, _, acc| {
+				let h = Arc::clone(&h);
+				async move { h.erase(&acc).await }
+			}
+		})
+		.hook::<mintworks_auth::hooks::OrgDeleted, _, _>(move |_, _, org| {
+			let h = Arc::clone(&agent_hook);
+			async move {
+				let _ = h.org_deleted(&org).await;
+				Ok(())
+			}
+		})
 		.extension(mintworks_search::Fixtures::default())
 		.extension(Arc::new(
 			mintworks_search::SearchBackends::new()
@@ -276,7 +331,7 @@ impl PaymentProvider for Stub {
 	async fn start(&self, _req: &StartPayment) -> ClResult<StartedPayment> {
 		Ok(StartedPayment {
 			// `(provider, provider_ref)` is unique, so each payment needs its own.
-			provider_ref: mintworks_core::ids::PaymentId::generate().into_string(),
+			provider_ref: mintworks_billing::ids::PaymentId::generate().into_string(),
 			redirect_url: Some("https://stub.invalid/pay".to_string()),
 			state: PaymentState::Pending,
 		})
@@ -301,7 +356,7 @@ impl PaymentProvider for Stub {
 		_req: &StartPayment,
 	) -> ClResult<StartedPayment> {
 		Ok(StartedPayment {
-			provider_ref: mintworks_core::ids::PaymentId::generate().into_string(),
+			provider_ref: mintworks_billing::ids::PaymentId::generate().into_string(),
 			redirect_url: None,
 			state: PaymentState::Pending,
 		})

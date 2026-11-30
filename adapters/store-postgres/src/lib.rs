@@ -61,8 +61,6 @@ mod entitle;
 mod invoice;
 mod invoice_doc;
 mod invoice_mail;
-#[cfg(feature = "ai")]
-mod llm;
 pub mod migrate;
 mod migrations;
 mod nav;
@@ -73,6 +71,7 @@ mod refs;
 pub mod schema;
 #[cfg(feature = "ai")]
 mod search;
+mod spend;
 mod tx;
 pub mod util;
 

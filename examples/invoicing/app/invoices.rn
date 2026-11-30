@@ -31,6 +31,15 @@ pub async fn inv_delete(ctx, req) {
 	resp::no_content()
 }
 
+/// `invoice.on_delete`: a draft flagged `keepDraft` is refused until the flag is cleared.
+pub async fn inv_on_delete(ctx, input) {
+	let inv = invoices::invoice(ctx, input.invoice).await?;
+	if inv.keepDraft {
+		return Err(err::app(409, "E-APP-DRAFT-KEPT", "clear keepDraft before deleting")?);
+	}
+	Ok(())
+}
+
 pub async fn inv_add_line(ctx, req) {
 	invoices::add_line(ctx, req.path.uid, to_line(req.body)?).await?
 }
@@ -73,7 +82,8 @@ pub async fn inv_issue_now(ctx, req) {
 /// reach the binding as `Qty` and `Money`, not as the string and map they arrive as.
 fn new_draft(b) {
 	let d = copy_present(#{}, b, ["requestId", "partyUid", "currency", "paymentMethod",
-	                             "fulfilmentDate", "dueDate", "notes", "discount", "seriesCode"]);
+	                             "fulfilmentDate", "dueDate", "notes", "discount", "seriesCode",
+	                             "keepDraft"]);
 	let lines = [];
 	for l in required(b, "lines")? {
 		lines.push(to_line(l)?);

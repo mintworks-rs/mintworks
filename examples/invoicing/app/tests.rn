@@ -211,6 +211,36 @@ pub async fn a_draft_picks_a_series_and_its_plan_follows() {
 	assert_eq!(unknown.body.error.errCode, "E-INV-SERIES-UNKNOWN");
 }
 
+/// `keepDraft` through the draft and patch bindings, and the app's `invoice.on_delete` hook
+/// vetoing a delete from inside its transaction.
+#[test]
+pub async fn the_on_delete_hook_keeps_a_flagged_draft() {
+	let s = seller_session().await?;
+	let p = new_partner(`${s.token}`).await?;
+	let drafted = test::request("POST", "/api/app/invoices", Some(`${s.token}`), #{
+		partyUid: p.body.uid,
+		keepDraft: true,
+		lines: [#{ serviceCode: "RENTAL", qty: "1" }],
+	}).await?;
+	assert_eq!(drafted.status, 201);
+	assert_eq!(drafted.body.keepDraft, true);
+	let uid = drafted.body.uid;
+
+	let refused = test::request("DELETE", `/api/app/invoices/${uid}`, Some(`${s.token}`), ()).await?;
+	assert_eq!(refused.status, 409);
+	assert_eq!(refused.body.error.errCode, "E-APP-DRAFT-KEPT");
+	let seen = test::request("GET", `/api/invoices/${uid}`, Some(`${s.token}`), ()).await?;
+	assert_eq!(seen.status, 200);
+
+	let cleared = test::request("PATCH", `/api/app/invoices/${uid}`, Some(`${s.token}`), #{
+		keepDraft: false,
+	}).await?;
+	assert_eq!(cleared.status, 200);
+	assert_eq!(cleared.body.keepDraft, false);
+	let gone = test::request("DELETE", `/api/app/invoices/${uid}`, Some(`${s.token}`), ()).await?;
+	assert_eq!(gone.status, 204);
+}
+
 /// The three branches of Áfa tv. 58. § (1a) a), plus the 60-day cap. Pure: no ctx.
 #[test]
 pub async fn fulfilment_58_covers_its_three_branches() {

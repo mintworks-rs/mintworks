@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::HeaderMap;
+use mintworks_billing::ids::PaymentId;
 use mintworks_billing::provider::{
 	CallbackRef, PaymentProvider, PaymentProviders, PaymentState, ProviderCaps, RefundResult,
 	StartPayment, StartedPayment,
@@ -28,7 +29,8 @@ use mintworks_billing::provider::{
 use mintworks_billing::store::{BillingStore, PaymentFilter, RefundRecord, store as billing_store};
 use mintworks_billing::{Allocation, ManualPayment, StartRequest, allocate, webhook};
 use mintworks_core::error::{Retry, StatusCode};
-use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, ids::SellerId, prelude::*};
+use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, prelude::*};
+use mintworks_invoice::ids::{InvoiceId, SellerId};
 use mintworks_invoice::{
 	draft::{Line, NewDraft, Party},
 	service_api::Invoices,
@@ -188,14 +190,14 @@ impl BillingStore for Racy {
 	) -> ClResult<bool> {
 		self.inner.advance_status(id, to, from).await
 	}
-	async fn settle(&self, s: &mintworks_billing::store::Settlement) -> ClResult<bool> {
+	async fn settle(&self, s: &mintworks_billing::store::Settlement) -> ClResult<Option<bool>> {
 		self.inner.settle(s).await
 	}
 	async fn create_settled_payment(
 		&self,
 		new: &mintworks_billing::store::NewPayment,
 		s: &mintworks_billing::store::Settlement,
-	) -> ClResult<Option<mintworks_billing::Payment>> {
+	) -> ClResult<Option<(mintworks_billing::Payment, bool)>> {
 		self.inner.create_settled_payment(new, s).await
 	}
 	async fn list_payments(
@@ -527,7 +529,9 @@ async fn draft(invoices: &Invoices) -> Invoice {
 
 async fn issued(app: &App, invoices: &Invoices, store: &SqliteStore) -> Invoice {
 	let d = draft(invoices).await;
-	mintworks_invoice::issue::run(app, store, d).await.unwrap()
+	mintworks_invoice::issue::run(app, &mintworks_core::ctx::Ctx::system("test"), store, d)
+		.await
+		.unwrap()
 }
 
 /// The webhook as the gateway calls it: a path segment, a body, and nothing else.
@@ -1319,7 +1323,14 @@ async fn another_orgs_request_id_discloses_nothing() {
 		)
 		.await
 		.unwrap();
-	let theirs = mintworks_invoice::issue::run(&app, &store, theirs).await.unwrap();
+	let theirs = mintworks_invoice::issue::run(
+		&app,
+		&mintworks_core::ctx::Ctx::system("test"),
+		&store,
+		theirs,
+	)
+	.await
+	.unwrap();
 
 	// `UNIQUE (org_id, request_id)`, so org B's own `"req-shared"` is its own payment —
 	// a global key gave B a permanent conflict on a key it had never used, and a probe for A's.
@@ -1735,25 +1746,35 @@ async fn a_full_refund_walks_the_invoice_back() {
 
 #[tokio::test]
 async fn settled_and_refunded_events_name_the_payers_org() {
-	use mintworks_core::event::Event;
+	use mintworks_billing::events::{PaymentRefunded, PaymentSettled};
+	use mintworks_core::hooks::EventKind;
 	let db = TmpDb::new("event-org");
 	let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-	let builder = AppBuilder::new().on_event(move |_, ev| {
-		let tx = tx.clone();
-		async move {
-			if let Event::PaymentSettled { org, .. } | Event::PaymentRefunded { org, .. } = &ev {
-				tx.send((ev.kind(), org.clone(), ev.to_json())).unwrap();
+	let tx2 = tx.clone();
+	let builder = AppBuilder::new()
+		.on::<PaymentSettled, _, _>(move |_, ev| {
+			let tx = tx.clone();
+			async move {
+				let json = serde_json::to_value(&ev).unwrap();
+				tx.send((PaymentSettled::NAME, ev.org, json)).unwrap();
+				Ok(())
 			}
-			Ok(())
-		}
-	});
+		})
+		.on::<PaymentRefunded, _, _>(move |_, ev| {
+			let tx = tx2.clone();
+			async move {
+				let json = serde_json::to_value(&ev).unwrap();
+				tx.send((PaymentRefunded::NAME, ev.org, json)).unwrap();
+				Ok(())
+			}
+		});
 	let (app, invoices, store) = service_on(&db, Stub::new(PaymentState::Succeeded), builder).await;
 	let inv = issued(&app, &invoices, &store).await;
 	let payment = start_payment(&app, &inv).await;
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
 	mintworks_billing::refund(&app, &ctx(), &payment.uid, None, None).await.unwrap();
 
-	for want in ["PaymentSettled", "PaymentRefunded"] {
+	for want in ["billing.payment_settled", "billing.payment_refunded"] {
 		let (kind, org, json) = rx.recv().await.unwrap();
 		assert_eq!(kind, want);
 		assert_eq!(billing_store(&app).unwrap().org_id_by_uid(&org).await.unwrap(), Some(ORG));
@@ -1763,15 +1784,13 @@ async fn settled_and_refunded_events_name_the_payers_org() {
 
 #[tokio::test]
 async fn a_second_partial_refund_reports_the_first_as_refunded_before() {
-	use mintworks_core::event::Event;
+	use mintworks_billing::events::PaymentRefunded;
 	let db = TmpDb::new("event-refunded-before");
 	let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-	let builder = AppBuilder::new().on_event(move |_, ev| {
+	let builder = AppBuilder::new().on::<PaymentRefunded, _, _>(move |_, ev| {
 		let tx = tx.clone();
 		async move {
-			if let Event::PaymentRefunded { .. } = &ev {
-				tx.send(ev.to_json()).unwrap();
-			}
+			tx.send(serde_json::to_value(&ev).unwrap()).unwrap();
 			Ok(())
 		}
 	});
@@ -2020,7 +2039,10 @@ async fn the_dunning_sweep_mails_each_step_once() {
 	let db = TmpDb::new("dunning");
 	let (app, invoices, store) = service(&db, PaymentState::Succeeded).await;
 	let d = overdue_draft(&invoices).await;
-	let inv = mintworks_invoice::issue::run(&app, &store, d).await.unwrap();
+	let inv =
+		mintworks_invoice::issue::run(&app, &mintworks_core::ctx::Ctx::system("test"), &store, d)
+			.await
+			.unwrap();
 
 	let queued = || async {
 		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jobs WHERE kind = 'SEND_EMAIL'")
@@ -2152,7 +2174,10 @@ async fn a_huf_invoice_is_payable_in_whole_forints() {
 		)
 		.await
 		.unwrap();
-	let inv = mintworks_invoice::issue::run(&app, &store, d).await.unwrap();
+	let inv =
+		mintworks_invoice::issue::run(&app, &mintworks_core::ctx::Ctx::system("test"), &store, d)
+			.await
+			.unwrap();
 
 	// The VAT engine rounded the group VAT, so the invoice itself is whole forints.
 	assert_eq!(inv.net, Money(499_000));
@@ -2486,7 +2511,17 @@ async fn the_dunning_sweep_reminds_every_overdue_invoice() {
 	let mut ids = Vec::new();
 	for _ in 0..3 {
 		let d = overdue_draft(&invoices).await;
-		ids.push(mintworks_invoice::issue::run(&app, &store, d).await.unwrap().id);
+		ids.push(
+			mintworks_invoice::issue::run(
+				&app,
+				&mintworks_core::ctx::Ctx::system("test"),
+				&store,
+				d,
+			)
+			.await
+			.unwrap()
+			.id,
+		);
 	}
 
 	mintworks_billing::dunning::sweep(&app).await.unwrap();
@@ -3298,7 +3333,14 @@ async fn the_operator_lists_and_refreshes_every_orgs_payments() {
 	let draft =
 		NewDraft { billing_party: Party::OrgDefault, lines: vec![line], ..Default::default() };
 	let theirs = invoices.draft(&other_ctx, &draft).await.unwrap();
-	let theirs = mintworks_invoice::issue::run(&app, &store, theirs).await.unwrap();
+	let theirs = mintworks_invoice::issue::run(
+		&app,
+		&mintworks_core::ctx::Ctx::system("test"),
+		&store,
+		theirs,
+	)
+	.await
+	.unwrap();
 	let request = StartRequest {
 		provider: "stub".into(),
 		request_id: None,

@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::ids::DocId;
 use mintworks_core::app::App;
 use mintworks_core::error::{ClResult, Error};
-use mintworks_core::ids::DocId;
 use mintworks_core::job::{Job, Runner};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};

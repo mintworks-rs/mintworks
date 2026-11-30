@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use crate::org::Items;
 use crate::store::AuthStore;
 use crate::{
-	account, activate, apikey, consent, gdpr, login, org, pow, qr, register, reset, stepup, token,
-	token_check, totp, webauthn,
+	account, activate, apikey, consent, gdpr, login, oauth, org, pow, qr, register, reset, stepup,
+	token, token_check, totp, webauthn,
 };
 
 /// The routes that need no credential. The PoW challenge is specified as `mintworks-core`'s, but it
@@ -30,8 +30,8 @@ use crate::{
 /// mark which documents the caller has already accepted, and `POST /api/auth/logout` is here
 /// because clearing your own cookies must not need a credential — see [`login::logout`].
 ///
-/// Eight routes carry a named rate limit of their own, on top of the blanket `ratelimit.default`
-/// tier `AppBuilder::run` applies. All eight key on IP, because the account they concern lives in
+/// Twelve routes carry a named rate limit of their own, on top of the blanket `ratelimit.default`
+/// tier `AppBuilder::run` applies. All twelve key on IP, because the account they concern lives in
 /// the request body or behind a ticket, neither of which a layer can read. The per-account half
 /// on login is the `login.email` scope `Auth::login` charges itself.
 pub fn public() -> Router<App> {
@@ -71,6 +71,15 @@ pub fn public() -> Router<App> {
 			get(wa_login_challenge).layer(from_fn_with_state("wa.challenge", scoped_ip_mw)),
 		)
 		.route("/api/auth/wa/login", post(wa_login))
+		// Browser navigations: every outcome is a 302, an error carried in the target's fragment.
+		.route(
+			"/api/auth/oauth/{provider}/start",
+			get(oauth::start).layer(from_fn_with_state("oauth", scoped_ip_mw)),
+		)
+		.route(
+			"/api/auth/oauth/{provider}/callback",
+			get(oauth::callback).layer(from_fn_with_state("oauth", scoped_ip_mw)),
+		)
 		// The desktop's own bucket, not `wa.challenge`'s 60: this is a deliberate act, and every
 		// init mints a session a phone might later approve.
 		.route(
@@ -205,6 +214,8 @@ fn consent_exempt() -> Router<App> {
 		// and removing are in [`consent_gated`].
 		.route("/api/auth/wa/credentials", get(wa_credentials))
 		.route("/api/auth/wa/credentials/{credentialId}", patch(wa_rename))
+		// Listing grants nothing, like the passkey list; connecting and unlinking are gated.
+		.route("/api/account/oauth", get(account::oauth_list))
 		// Login-adjacent, so exempt: approving a login must not be blocked by a ToS published
 		// since the phone last accepted one. The approving device is authenticated; the
 		// initiating browser never reaches these two. `details` is a named bucket (`qr.details`),
@@ -271,6 +282,8 @@ fn consent_gated() -> Router<App> {
 		.route("/api/auth/wa/register/challenge", post(wa_register_challenge))
 		.route("/api/auth/wa/register", post(wa_register))
 		.route("/api/auth/wa/credentials/{credentialId}", delete(wa_remove))
+		.route("/api/account/oauth/{provider}/connect", post(account::oauth_connect))
+		.route("/api/account/oauth/{uid}", delete(account::oauth_unlink))
 }
 
 /// The revocation levers, operator-only and step-up — both gates are

@@ -10,11 +10,13 @@ use crate::core::MAX_ORG_DEPTH;
 use async_trait::async_trait;
 // The *same* function `gdpr::rescale` looks these keys back up with, not a second copy.
 use mintworks_auth::gdpr::camel;
+use mintworks_auth::ids::OauthIdentityId;
 use mintworks_auth::store::{
 	Account, AccountOrg, AccountStatus, ApiKey, AuthStore, Consent, ErasedCol, ErasurePlan,
 	ExportScope, ExportSection, LegalDoc, LegalKind, Member, NewAccount, NewApiKey, NewConsent,
-	NewLegalDoc, NewTotpCredential, NewWebauthnCredential, Org, OrgFact, OrgKind, OrgStatus, Role,
-	TotpCredential, WebauthnCredential, erasable_party_emails, too_many,
+	NewLegalDoc, NewOauthIdentity, NewTotpCredential, NewWebauthnCredential, OauthIdentity, Org,
+	OrgFact, OrgKind, OrgStatus, Role, TotpCredential, WebauthnCredential, erasable_party_emails,
+	oauth_linked, too_many,
 };
 use mintworks_core::error::StatusCode;
 use mintworks_core::prelude::*;
@@ -118,6 +120,20 @@ fn webauthn_row(row: &PgRow) -> ClResult<WebauthnCredential> {
 		name: row.try_get("name").db()?,
 		created_at: Timestamp(row.try_get("created_at").db()?),
 		last_used_at: row.try_get::<Option<i64>, _>("last_used_at").db()?.map(Timestamp),
+	})
+}
+
+fn oauth_identity_row(row: &PgRow) -> ClResult<OauthIdentity> {
+	Ok(OauthIdentity {
+		id: row.try_get("id").db()?,
+		uid: OauthIdentityId::from_trusted(row.try_get::<String, _>("uid").db()?),
+		account_id: row.try_get("account_id").db()?,
+		provider: row.try_get("provider").db()?,
+		subject: row.try_get("subject").db()?,
+		email: row.try_get("email").db()?,
+		email_verified: row.try_get("email_verified").db()?,
+		created_at: Timestamp(row.try_get("created_at").db()?),
+		last_login_at: row.try_get::<Option<i64>, _>("last_login_at").db()?.map(Timestamp),
 	})
 }
 
@@ -911,7 +927,7 @@ impl AuthStore for PgStore {
 				.execute(&mut *tx.lock().await?)
 				.await
 				.db()?;
-		// FK-less, so nothing cascades: runs, settings and secrets go with the org. `llm_usage`
+		// FK-less, so nothing cascades: runs, settings and secrets go with the org. `spend_ledger`
 		// stays: it is the cost ledger.
 		if gone.rows_affected() > 0 {
 			for sql in [
@@ -1536,6 +1552,90 @@ impl AuthStore for PgStore {
 		.execute(&mut *self.conn().await?)
 		.await
 		.db()?;
+		Ok(())
+	}
+
+	// -- oauth identities
+
+	async fn oauth_identity_by_subject(
+		&self,
+		provider: &str,
+		subject: &str,
+	) -> ClResult<Option<OauthIdentity>> {
+		sqlx::query("SELECT * FROM oauth_identities WHERE provider = $1 AND subject = $2")
+			.bind(provider)
+			.bind(subject)
+			.fetch_optional(&mut *self.reader().await?)
+			.await
+			.one(oauth_identity_row)
+	}
+
+	async fn oauth_identity_insert(&self, new: &NewOauthIdentity) -> ClResult<OauthIdentity> {
+		let uid = OauthIdentityId::generate();
+		let row = sqlx::query(
+			"INSERT INTO oauth_identities
+				(uid, account_id, provider, subject, email, email_verified, created_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7)
+			 RETURNING *",
+		)
+		.bind(uid.as_str())
+		.bind(new.account_id)
+		.bind(&new.provider)
+		.bind(&new.subject)
+		.bind(&new.email)
+		.bind(new.email_verified)
+		.bind(new.created_at.0)
+		.fetch_one(&mut *self.conn().await?)
+		.await
+		.map_err(|e| match &e {
+			sqlx::Error::Database(db) if db.is_unique_violation() => oauth_linked(),
+			_ => crate::util::map_db(&e),
+		})?;
+		oauth_identity_row(&row)
+	}
+
+	async fn oauth_identities(&self, account_id: i64) -> ClResult<Vec<OauthIdentity>> {
+		sqlx::query("SELECT * FROM oauth_identities WHERE account_id = $1 ORDER BY created_at, id")
+			.bind(account_id)
+			.fetch_all(&mut *self.reader().await?)
+			.await
+			.all(oauth_identity_row)
+	}
+
+	async fn oauth_identity_delete(
+		&self,
+		account_id: i64,
+		uid: &OauthIdentityId,
+	) -> ClResult<bool> {
+		let tx = self.write_tx().await?;
+		// Two concurrent unlinks serialize here, so the second's predicate sees the first's delete.
+		sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE")
+			.bind(account_id)
+			.execute(&mut *tx.lock().await?)
+			.await
+			.db()?;
+		let res = sqlx::query(
+			"DELETE FROM oauth_identities WHERE uid = $1 AND account_id = $2 \
+			   AND (EXISTS (SELECT 1 FROM accounts WHERE id = $2 AND pwd_hash IS NOT NULL) \
+				 OR EXISTS (SELECT 1 FROM webauthn_credentials WHERE account_id = $2) \
+				 OR EXISTS (SELECT 1 FROM oauth_identities WHERE account_id = $2 AND uid <> $1))",
+		)
+		.bind(uid.as_str())
+		.bind(account_id)
+		.execute(&mut *tx.lock().await?)
+		.await
+		.db()?;
+		tx.commit().await?;
+		Ok(res.rows_affected() == 1)
+	}
+
+	async fn oauth_identity_touch(&self, id: i64, at: Timestamp) -> ClResult<()> {
+		sqlx::query("UPDATE oauth_identities SET last_login_at = $1 WHERE id = $2")
+			.bind(at.0)
+			.bind(id)
+			.execute(&mut *self.conn().await?)
+			.await
+			.db()?;
 		Ok(())
 	}
 

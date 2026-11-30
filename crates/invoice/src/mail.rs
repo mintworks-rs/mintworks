@@ -451,7 +451,7 @@ mod tests {
 	fn party(email: Option<&str>, emails: &[&str]) -> BillingParty {
 		BillingParty {
 			id: 1,
-			uid: mintworks_core::ids::PartyId::generate(),
+			uid: crate::ids::PartyId::generate(),
 			org_id: 1,
 			kind: crate::store::PartyKind::Company,
 			name: "Vevo".into(),
@@ -543,7 +543,7 @@ mod tests {
 	fn decide_applies_the_caps_in_order() {
 		use crate::store::ResendCaps;
 		let new = |manual: bool, to: &str, cc: usize| NewMail {
-			uid: mintworks_core::ids::MailId::generate(),
+			uid: crate::ids::MailId::generate(),
 			org_id: 1,
 			invoice_id: 1,
 			kind: MailKind::Invoice,

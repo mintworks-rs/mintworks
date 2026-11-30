@@ -16,6 +16,7 @@ use async_trait::async_trait;
 #[cfg(feature = "postgres")]
 use mintworks_appdb_postgres::PgAppDb;
 use mintworks_appdb_sqlite::SqliteAppDb;
+use mintworks_auth::hooks::{AccountErase, AccountExport, ExportInput};
 use mintworks_auth::store::{AuthStore, LegalKind};
 use mintworks_billing::{BillingStore, PaymentProviders};
 use mintworks_core::{
@@ -37,6 +38,40 @@ use sha2::{Digest, Sha256};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::Ext;
+
+/// `$b` with the `AccountExport`/`AccountErase` hooks for `$h` (an `Arc` of a type with
+/// `export`/`erase(&AccountId)`), exporting under `$section`.
+macro_rules! account_data {
+	($b:expr, $section:literal, $h:expr) => {{
+		let (ex, er) = (Arc::clone(&$h), Arc::clone(&$h));
+		$b.hook::<AccountExport, _, _>(move |_, _, input: ExportInput| {
+			let h = Arc::clone(&ex);
+			async move { input.section($section, h.export(&input.account).await?) }
+		})
+		.hook::<AccountErase, _, _>(move |_, _, acc| {
+			let h = Arc::clone(&er);
+			async move { h.erase(&acc).await }
+		})
+	}};
+}
+
+/// `$b` with an `OrgDeleted` hook calling `$h.org_deleted`. Logged, not returned: an `Err` would
+/// skip the implementations after this one.
+#[cfg(feature = "ai")]
+macro_rules! org_deleted {
+	($b:expr, $label:literal, $h:expr) => {{
+		let h = Arc::clone(&$h);
+		$b.hook::<mintworks_auth::hooks::OrgDeleted, _, _>(move |_, _, org| {
+			let h = Arc::clone(&h);
+			async move {
+				if let Err(e) = h.org_deleted(&org).await {
+					tracing::error!(org = org.as_str(), concat!($label, " org_deleted: {}"), e);
+				}
+				Ok(())
+			}
+		})
+	}};
+}
 
 /// `mintworks`'s own declared keys. Unprefixed like a framework key, but declared here so no
 /// framework crate reads it.
@@ -260,7 +295,7 @@ fn compose<S: FrameworkStore + Clone>(
 		api = api.fallback_service(spa(&dist));
 	}
 
-	let mut builder = AppBuilder::new()
+	let mut builder = mintworks_auth::install(AppBuilder::new())
 		.config(config)
 		.store(Arc::new(store.clone()) as Arc<dyn CoreStore>)
 		.settings(SETTINGS)
@@ -335,12 +370,15 @@ fn feature_crates<S: FrameworkStore + Clone>(
 	b = b.on_init(move |_: App| async move { db.migrate(&declared).await });
 	// Blobs are framework-wide, not a feature. `register` installs the handler only; without the
 	// seed the sweep never runs and unclaimed uploads stay on disk forever.
-	let blob_store: Arc<dyn mintworks_core::store::CoreStore> = Arc::new(store.clone());
-	b = b
-		.settings(mintworks_core::blob::SETTINGS)
-		.account_data_hook(Arc::new(mintworks_core::blob::BlobHook { store: blob_store }))
+	let blobs = Arc::new(mintworks_core::blob::BlobHook { store: Arc::new(store.clone()) });
+	b = account_data!(b.settings(mintworks_core::blob::SETTINGS), "blobs", blobs)
 		.jobs(mintworks_core::blob::register)
 		.on_init(|app: App| async move { mintworks_core::blob::seed(&app.store).await });
+	// The spend ledger is framework-wide too: a non-`ai` app budgets its own paid API calls.
+	b = b
+		.settings(mintworks_spend::SETTINGS)
+		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_spend::SpendStore>)
+		.alerts(mintworks_spend::alerts);
 	// NAV reports invoices, so `nav` without `invoice` would resolve its `InvoiceStore` out of
 	// an empty extension map at job time rather than at boot.
 	if features.contains("invoice") || features.contains("nav") {
@@ -350,6 +388,7 @@ fn feature_crates<S: FrameworkStore + Clone>(
 		b = mintworks_invoice::install(b)
 			.settings(mintworks_invoice::SETTINGS)
 			.extension(invoices)
+			.extension(store.tx_scope())
 			.alerts(mintworks_invoice::service_api::alerts)
 			.jobs(move |runner, app| {
 				mintworks_invoice::mnb::register(runner, app.clone());
@@ -398,7 +437,7 @@ fn feature_crates<S: FrameworkStore + Clone>(
 				.with(Arc::clone(&fake) as Arc<dyn mintworks_billing::provider::PaymentProvider>);
 			b = b.extension(fake);
 		}
-		b = b
+		b = mintworks_billing::install(b)
 			.settings(mintworks_billing::SETTINGS)
 			.secrets(mintworks_payment_barion::SECRETS)
 			.extension(Arc::new(store.clone()) as Arc<dyn BillingStore>)
@@ -426,11 +465,8 @@ fn feature_crates<S: FrameworkStore + Clone>(
 		let docs: Arc<dyn mintworks_pdf::DocumentStore> = Arc::new(store.clone());
 		let (root, job_docs) = (dir.to_path_buf(), Arc::clone(&docs));
 		let data_dir = b.configured().map(|c| c.data_dir.clone()).unwrap_or_default();
-		b = b
-			.account_data_hook(Arc::new(mintworks_pdf::DocumentHook {
-				docs: Arc::clone(&docs),
-				data_dir,
-			}))
+		let hook = Arc::new(mintworks_pdf::DocumentHook { docs: Arc::clone(&docs), data_dir });
+		b = account_data!(mintworks_pdf::install(b), "documents", hook)
 			.extension(docs)
 			.jobs(move |runner, app| mintworks_pdf::register(runner, app, root, Some(job_docs)));
 	}
@@ -458,9 +494,7 @@ fn feature_crates<S: FrameworkStore + Clone>(
 			.settings(mintworks_llm::SETTINGS)
 			.secrets(mintworks_llm::SECRETS)
 			.extension(mintworks_llm::LlmState::default())
-			.extension(Arc::new(store.clone()) as Arc<dyn mintworks_llm::LlmStore>)
-			.extension(Arc::new(mintworks_llm::Prompts::load(dir)?))
-			.alerts(mintworks_llm::ledger::alerts);
+			.extension(Arc::new(mintworks_llm::Prompts::load(dir)?));
 	}
 	#[cfg(feature = "ai")]
 	if features.contains("memory") {
@@ -469,7 +503,8 @@ fn feature_crates<S: FrameworkStore + Clone>(
 			app_db.memory(),
 			Arc::new(store.clone()) as Arc<dyn AuthStore>,
 		));
-		b = b.extension(Arc::clone(&memory)).account_data_hook(memory);
+		b = account_data!(b.extension(Arc::clone(&memory)), "memory", memory);
+		b = org_deleted!(b, "memory", memory);
 	}
 	#[cfg(feature = "ai")]
 	if features.contains("agent") {
@@ -484,22 +519,24 @@ fn feature_crates<S: FrameworkStore + Clone>(
 			.map(|s| format!("{} (+{} refs)", s.name, s.references.len()))
 			.collect();
 		tracing::info!(count = list.len(), skills = names.join(", "), "skills loaded");
-		b = b
+		let agent = Arc::new(mintworks_agent::AgentHook {
+			threads: Arc::clone(&threads),
+			orgs: Arc::new(store.clone()) as Arc<dyn AuthStore>,
+		});
+		b = mintworks_agent::install(b)
 			.settings(mintworks_agent::SETTINGS)
 			.extension(mintworks_agent::RunPool::default())
 			.extension(Arc::new(skills))
 			.extension(Arc::new(store.clone()) as Arc<dyn mintworks_agent::AgentRunStore>)
-			.extension(Arc::clone(&threads))
-			.account_data_hook(Arc::new(mintworks_agent::AgentHook {
-				threads,
-				orgs: Arc::new(store.clone()) as Arc<dyn AuthStore>,
-			}))
+			.extension(Arc::clone(&threads));
+		b = account_data!(b, "agent", agent);
+		b = org_deleted!(b, "agent", agent)
 			// No silent resume: whatever a previous process left live ends `interrupted`.
 			.on_init(|app: App| async move { mintworks_agent::pool::sweep(&app).await.map(|_| ()) });
 	}
 	#[cfg(feature = "ai")]
 	if features.contains("search") {
-		// `search` implies `llm`, whose `LlmStore` the ledger rows go to. One shared `Fixtures`,
+		// The ledger rows go to the always-registered `SpendStore`. One shared `Fixtures`,
 		// so `test::search_fixture` feeds what a `fake` provider answers. A `SearchStore` is
 		// also what makes `Agent` offer `web_search` and `fetch`.
 		let fixtures = mintworks_search::Fixtures::default();
@@ -510,7 +547,7 @@ fn feature_crates<S: FrameworkStore + Clone>(
 			.with_provider(Arc::new(fixtures.clone()))
 			.with_fetcher(Arc::new(mintworks_fetch_jina::Jina))
 			.with_fetcher(Arc::new(fixtures.clone()));
-		b = b
+		b = mintworks_search::install(b)
 			.settings(mintworks_search::SETTINGS)
 			.secrets(mintworks_search::SECRETS)
 			// The crate names no engine; a suite selects its fakes with `app.test_default`.
@@ -960,15 +997,9 @@ fn spa(dist: &Path) -> ServeDir<ServeFile> {
 }
 
 #[cfg(feature = "ai")]
-pub trait AiStores:
-	mintworks_agent::AgentRunStore + mintworks_llm::LlmStore + mintworks_search::SearchStore
-{
-}
+pub trait AiStores: mintworks_agent::AgentRunStore + mintworks_search::SearchStore {}
 #[cfg(feature = "ai")]
-impl<T: mintworks_agent::AgentRunStore + mintworks_llm::LlmStore + mintworks_search::SearchStore>
-	AiStores for T
-{
-}
+impl<T: mintworks_agent::AgentRunStore + mintworks_search::SearchStore> AiStores for T {}
 #[cfg(not(feature = "ai"))]
 pub trait AiStores {}
 #[cfg(not(feature = "ai"))]
@@ -987,6 +1018,7 @@ pub trait FrameworkStore:
 	+ mintworks_entitle::EntitleStore
 	+ mintworks_plans::PlanStore
 	+ mintworks_pdf::DocumentStore
+	+ mintworks_spend::SpendStore
 	+ ObjectStore
 	+ AiStores
 	+ 'static
@@ -998,6 +1030,9 @@ pub trait FrameworkStore:
 	/// `$1` works on SQLite too, where it is a named parameter bound positionally; every
 	/// `mintworks test` run exercises it.
 	async fn execute(&self, sql: &'static str, bind: Option<&str>) -> ClResult<()>;
+
+	/// The transaction `mintworks-invoice`'s in-tx hook points run in.
+	fn tx_scope(&self) -> Arc<dyn mintworks_invoice::hooks::TxScope>;
 }
 
 /// The two adapters' transaction APIs are the same shape but distinct types.
@@ -1025,6 +1060,10 @@ macro_rules! framework_store {
 				}
 			}
 
+			fn tx_scope(&self) -> Arc<dyn mintworks_invoice::hooks::TxScope> {
+				Arc::new(StoreTxScope(self.clone()))
+			}
+
 			async fn execute(&self, sql: &'static str, bind: Option<&str>) -> ClResult<()> {
 				let q = sqlx::query(sql);
 				let q = match bind {
@@ -1037,8 +1076,33 @@ macro_rules! framework_store {
 					.map_err(|e| Error::internal(format!("{sql}: {e}")))
 			}
 		}
+
+		impl mintworks_invoice::hooks::TxScope for StoreTxScope<$store> {
+			fn scoped<'a>(
+				&'a self,
+				body: mintworks_invoice::hooks::TxBody<'a>,
+			) -> mintworks_invoice::hooks::TxBody<'a> {
+				Box::pin(async move {
+					let tx = self.0.write_tx().await?;
+					let body = mintworks_script::tx::in_hook_tx(body);
+					match <$store>::scope_writes(&tx, body).await {
+						Ok(()) => tx.commit().await,
+						Err(e) => {
+							if let Err(fault) = tx.rollback().await {
+								tracing::error!(error = %fault, "rolling back an invoice hook tx failed");
+							}
+							Err(e)
+						}
+					}
+				})
+			}
+		}
 	};
 }
+
+/// `mintworks_invoice::hooks::TxScope` over a store: the same `write_tx` + `scope_writes` as
+/// `run_scoped`, but `Send`, as an axum handler's issue/delete/storno needs.
+struct StoreTxScope<S>(S);
 
 framework_store!(SqliteStore);
 #[cfg(feature = "postgres")]

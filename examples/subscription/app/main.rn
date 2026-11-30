@@ -28,6 +28,8 @@ pub fn main(app) {
 	app.post("/api/demo/seat-assign-rollback", seat_assign_rollback);
 	app.post("/api/demo/seat-list", seat_list);
 	app.post("/api/demo/seat-of-account", seat_of_account);
+	// `spend::` is in every build, `ai` or not.
+	app.post("/api/demo/spend-capped", spend_capped);
 
 	// Scoped settings, one key per scope, read and written through `settings::`.
 	app.setting("app.banner", #{ scope: "global", type: "bool", "default": false });
@@ -105,7 +107,7 @@ pub fn main(app) {
 
 	// Refs: an app ref type admitting at activation (`params.admits`), and a later redeem.
 	app.object_type("activation", #{});
-	app.on_event("AccountActivated", on_activated);
+	app.on_event("auth.account_activated", on_activated);
 	app.post("/api/demo/activation", activation);
 	app.post("/api/demo/redeem", redeem);
 
@@ -235,6 +237,18 @@ pub async fn seat_list(ctx, req) {
 /// `#{account}`.
 pub async fn seat_of_account(ctx, req) {
 	Ok(#{ items: seat::of_account(ctx, req.body.account).await? })
+}
+
+/// `#{subject}`: caps the subject at 0, books one paid call, then answers `spend::check`'s
+/// refusal — 402 `E-SPEND-BUDGET`. Outside `tx::with`: `record` and `check` refuse inside one.
+pub async fn spend_capped(ctx, req) {
+	let subject = `${req.body.subject}`;
+	spend::set_budget(ctx, subject.clone(), 300).await?;
+	spend::check(ctx, Some(subject.clone())).await?;
+	spend::record(ctx, #{
+		provider: "deepl", step: "translate", subject: subject.clone(), units: 42, costMicroEur: 300,
+	}).await?;
+	Ok(#{ spent: spend::usage(ctx, subject).await?.spent })
 }
 
 /// `#{key, at}`: `settings::get` from the level `at` (`#{org?, account?}`) names.

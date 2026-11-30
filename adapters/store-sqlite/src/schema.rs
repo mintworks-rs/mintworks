@@ -19,7 +19,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`] — or, for a change the `create` pass has no DDL for, a one-time
 /// data migration there. No block below [`OLDEST_UPGRADABLE`] survives.
-pub const VERSION: i64 = 54;
+pub const VERSION: i64 = 57;
 
 /// The oldest version this build upgrades from. Every database in the wild is v12 or newer, so
 /// the blocks below it are deleted, not kept as history. Raise this and delete the blocks below
@@ -69,7 +69,7 @@ async fn create(conn: &mut SqliteConnection) -> ClResult<()> {
 	sqlx::raw_sql(NAV).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(BILLING).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(OBJECTS).execute(&mut *conn).await.db()?;
-	sqlx::raw_sql(LLM).execute(&mut *conn).await.db()?;
+	sqlx::raw_sql(SPEND).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(AGENT).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(SEARCH).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(DOCUMENTS).execute(&mut *conn).await.db()?;
@@ -254,7 +254,7 @@ CREATE UNIQUE INDEX idx_account_handle ON accounts(handle COLLATE NOCASE) WHERE 
 -- OWNER there, which is why `accounts` carries no `is_operator` column. Effective role inherits
 -- down from ancestors.
 CREATE TABLE orgs (
-	-- AUTOINCREMENT: FK-less agent_runs/llm_usage rows outlive an org; a reused id adopts them
+	-- AUTOINCREMENT: FK-less agent_runs/spend_ledger rows outlive an org; a reused id adopts them
 	id			INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
 	uid			TEXT NOT NULL UNIQUE,	-- 'org_<ULID>'
 	parent_id		INTEGER REFERENCES orgs(id),	-- NULL only for the root
@@ -349,6 +349,23 @@ CREATE TABLE webauthn_credentials (
 );
 
 CREATE INDEX idx_webauthn_account ON webauthn_credentials(account_id);
+
+-- Account-scoped external logins. `(provider, subject)` is unique so one external identity
+-- never resolves to two accounts.
+CREATE TABLE oauth_identities (
+	id		INTEGER NOT NULL PRIMARY KEY,
+	uid		TEXT NOT NULL UNIQUE,		-- 'oid_<ULID>'
+	account_id	INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+	provider	TEXT NOT NULL,			-- the app-registered provider name
+	subject		TEXT NOT NULL,			-- the provider's user id
+	email		TEXT,				-- as reported at link time
+	email_verified	INTEGER NOT NULL DEFAULT 0 CHECK (email_verified IN (0,1)),
+	created_at	INTEGER NOT NULL,
+	last_login_at	INTEGER,
+	UNIQUE (provider, subject)
+);
+
+CREATE INDEX idx_oauth_identities_account ON oauth_identities(account_id);
 
 CREATE TABLE legal_docs (
 	id		INTEGER NOT NULL PRIMARY KEY,
@@ -695,6 +712,7 @@ CREATE TABLE invoices (
 
 	vat_note		TEXT,				-- mandatory legal text, from Verdict::note_key
 	notes			TEXT,
+	keep_draft		INTEGER NOT NULL DEFAULT 0 CHECK (keep_draft IN (0,1)),	-- DRAFT-only: the TTL sweep skips it
 
 	-- The invoice-level discount, apportioned across the lines pro rata by net. Kept here
 	-- because the apportioned share lands in `invoice_lines.discount_amount` and is
@@ -1066,37 +1084,36 @@ CREATE TABLE object_index (
 CREATE INDEX idx_object_index_lookup ON object_index (path, value, object_id);
 ";
 
-/// `mintworks-llm`'s cost ledger — one append-only row per provider call, search or fetch — and the
-/// per-subject budgets it is checked against. Created in every build, `ai` or not: one version
-/// chain, and the tables simply stay empty.
-const LLM: &str = r"
-CREATE TABLE llm_usage (
+/// `mintworks-spend`'s ledger — one append-only row per paid call (LLM, search, fetch, any API) —
+/// and the per-subject budgets it is checked against. Created in every build, `ai` or not.
+const SPEND: &str = r"
+CREATE TABLE spend_ledger (
 	id		INTEGER NOT NULL PRIMARY KEY,
 	at		INTEGER NOT NULL,
-	run_uid		TEXT,
+	ref_uid		TEXT,				-- opaque caller reference, e.g. an agent run uid
 	account_id	INTEGER,			-- no FK: the ledger outlives the account
 	org_id		INTEGER,			-- no FK: same reason
 	subject		TEXT,				-- opaque budget key, e.g. 'project:prj_…'
 	step		TEXT NOT NULL,
-	kind		TEXT NOT NULL CHECK (kind IN ('llm','search','fetch','api')),
+	kind		TEXT NOT NULL CHECK (kind <> ''),	-- the caller's tag: 'llm', 'search', 'api', …
 	provider	TEXT NOT NULL,
-	model		TEXT NOT NULL,
-	tokens_in	INTEGER NOT NULL,
-	tokens_out	INTEGER NOT NULL,
+	model		TEXT,
+	units_in	INTEGER NOT NULL,
+	units_out	INTEGER NOT NULL,
 	cost_micro_eur	INTEGER NOT NULL,
 	retry		INTEGER NOT NULL CHECK (retry IN (0,1))
 );
 
-CREATE INDEX idx_llm_usage_at      ON llm_usage(at, cost_micro_eur);
-CREATE INDEX idx_llm_usage_subject ON llm_usage(subject, at) WHERE subject IS NOT NULL;
+CREATE INDEX idx_spend_ledger_at      ON spend_ledger(at, cost_micro_eur);
+CREATE INDEX idx_spend_ledger_subject ON spend_ledger(subject, at) WHERE subject IS NOT NULL;
 
-CREATE TABLE llm_budgets (
+CREATE TABLE spend_budgets (
 	subject			TEXT NOT NULL PRIMARY KEY,
 	budget_micro_eur	INTEGER NOT NULL CHECK (budget_micro_eur >= 0),
 	updated_at		INTEGER NOT NULL
 ) WITHOUT ROWID;
 
-CREATE TABLE llm_budget_windows (
+CREATE TABLE spend_budget_windows (
 	subject			TEXT NOT NULL,
 	window_secs		INTEGER NOT NULL CHECK (window_secs > 0),
 	cap_micro_eur		INTEGER NOT NULL CHECK (cap_micro_eur >= 0),
@@ -1106,13 +1123,13 @@ CREATE TABLE llm_budget_windows (
 ";
 
 /// `mintworks-agent`'s runs and the events each streamed; threads live in the app DB. Created in
-/// every build, `ai` or not, as for [`LLM`].
+/// every build, `ai` or not, as for [`SPEND`].
 const AGENT: &str = r"
 CREATE TABLE agent_runs (
 	id		INTEGER NOT NULL PRIMARY KEY,
 	uid		TEXT NOT NULL UNIQUE,
 	thread_uid	TEXT NOT NULL,			-- agent_threads.uid, in the app DB
-	org_id		INTEGER NOT NULL,		-- no FK: the run record outlives the org, as llm_usage does
+	org_id		INTEGER NOT NULL,		-- no FK: the run record outlives the org, as spend_ledger does
 	account_id	INTEGER,			-- no FK; NULL once the account is erased
 	role		TEXT NOT NULL,
 	spec		TEXT NOT NULL,			-- JSON
@@ -1141,7 +1158,7 @@ CREATE TABLE agent_run_events (
 ";
 
 /// `mintworks-search`'s fetched pages, shared across orgs, and its search-result cache. Created in
-/// every build, `ai` or not, as for [`LLM`].
+/// every build, `ai` or not, as for [`SPEND`].
 const SEARCH: &str = r"
 CREATE TABLE sources (
 	id		INTEGER NOT NULL PRIMARY KEY,

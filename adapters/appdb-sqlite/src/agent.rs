@@ -3,11 +3,9 @@
 //! SqliteAppDb`.
 
 use async_trait::async_trait;
+use mintworks_agent::ids::ThreadId;
 use mintworks_agent::store::{Message, NewMessage, Thread, ThreadStore};
-use mintworks_core::{
-	ClResult,
-	prelude::{ThreadId, Timestamp},
-};
+use mintworks_core::{ClResult, prelude::Timestamp};
 use sqlx::{Connection, SqliteConnection};
 
 use crate::{Conn, Fut, Module, SqliteAppDb, util::DbExt};

@@ -226,9 +226,9 @@ fn agent_v1(conn: &mut SqliteConnection, _from: i64) -> Fut<'_> {
 #[cfg(feature = "ai")]
 #[tokio::test]
 async fn v1_upgrades_to_titled_threads() {
+	use mintworks_agent::ids::ThreadId;
 	use mintworks_agent::store::ThreadStore;
 	use mintworks_appdb_sqlite::AGENT;
-	use mintworks_core::prelude::ThreadId;
 
 	let h = fresh("sqlite-v1-upgrade").await;
 	let db = h.db();

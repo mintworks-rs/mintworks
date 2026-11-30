@@ -124,6 +124,9 @@ pub const SCOPES: &[(&str, &str)] = &[
 	// POSTs 429'd registration for everyone behind that address.
 	("invite", "30/h/ip"),
 	("pow", "60/min/ip"),
+	// OAuth start and callback: sign-in and sign-up share the callback, so not `register`'s
+	// 3/h. No proof-of-work — the identity provider vouches for the person.
+	("oauth", "20/5min/ip"),
 	// Keyed on IP for the same reason as `login.totp`: the address lives in the request body,
 	// which a layer would have to buffer to read.
 	("password_reset", "3/h/ip"),

@@ -19,6 +19,7 @@ mintworks-entitle.workspace = true
 mintworks-plans.workspace = true
 mintworks-nav.workspace = true
 mintworks-script.workspace = true
+mintworks-spend.workspace = true
 mintworks-agent = { workspace = true, optional = true }
 mintworks-llm = { workspace = true, optional = true }
 mintworks-memory = { workspace = true, optional = true }

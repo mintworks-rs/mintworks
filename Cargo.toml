@@ -14,6 +14,7 @@ members = [
 	"crates/pdf",
 	"crates/plans",
 	"crates/search",
+	"crates/spend",
 	"crates/script",
 	"adapters/store-sqlite",
 	"adapters/store-postgres",
@@ -56,6 +57,7 @@ mintworks-nav = { version = "0.5.0", path = "crates/nav" }
 mintworks-pdf = { version = "0.5.0", path = "crates/pdf" }
 mintworks-plans = { version = "0.5.0", path = "crates/plans" }
 mintworks-search = { version = "0.5.0", path = "crates/search" }
+mintworks-spend = { version = "0.5.0", path = "crates/spend" }
 mintworks-script = { version = "0.5.0", path = "crates/script" }
 mintworks-store-sqlite = { version = "0.5.0", path = "adapters/store-sqlite" }
 mintworks-store-postgres = { version = "0.5.0", path = "adapters/store-postgres" }

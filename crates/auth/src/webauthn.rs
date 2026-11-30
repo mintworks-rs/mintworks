@@ -315,11 +315,7 @@ async fn seal(app: &App, state: State) -> ClResult<String> {
 	let mut jti = [0u8; 16];
 	mintworks_core::crypto::fill_random(&mut jti);
 	let blob = Blob { state, exp: Timestamp::now().0 + TTL_SECONDS, jti: hex::encode(jti) };
-	let raw = serde_json::to_vec(&blob).map_err(|e| Error::internal(e.to_string()))?;
-	let payload = B64.encode(raw);
-	let key = blob_key(app).await?;
-	let sig = mintworks_core::crypto::hmac_hex(&key, &payload)?;
-	Ok(format!("{payload}.{sig}"))
+	crate::sealed::seal(&blob_key(app).await?, &blob)
 }
 
 /// Verifies a blob and spends its `jti`. The `jti` is spent whether or not the assertion then
@@ -327,14 +323,8 @@ async fn seal(app: &App, state: State) -> ClResult<String> {
 /// *before* resolving the credential, or an assertion naming an unknown credential id is not
 /// refused at all and its blob stays replayable.
 pub(crate) async fn open(app: &App, blob: &str) -> ClResult<State> {
-	let (payload, sig) = blob.split_once('.').ok_or_else(challenge_error)?;
-	let key = blob_key(app).await?;
-	let expected = mintworks_core::crypto::hmac_hex(&key, payload)?;
-	if !mintworks_core::crypto::ct_eq(expected.as_bytes(), sig.as_bytes()) {
-		return Err(challenge_error());
-	}
-	let raw = B64.decode(payload).map_err(|_| challenge_error())?;
-	let blob: Blob = serde_json::from_slice(&raw).map_err(|_| challenge_error())?;
+	let blob: Blob =
+		crate::sealed::open(&blob_key(app).await?, blob).ok_or_else(challenge_error)?;
 	let now = Timestamp::now().0;
 	if blob.exp <= now {
 		return Err(challenge_error());

@@ -8,6 +8,7 @@
 //! the buyer snapshot, and enqueues the two follow-up jobs once the row is committed.
 
 use axum::http::StatusCode;
+use mintworks_core::Ctx;
 use mintworks_core::app::App;
 use mintworks_core::job;
 use mintworks_core::prelude::*;
@@ -365,15 +366,23 @@ async fn default_due(
 /// re-run: the stored lines already carry its output, and a hook is under no obligation to be
 /// idempotent, so applying it to its own result doubled an appended line onto a numbered,
 /// immutable, NAV-filed invoice. See [`crate::pricing::PricingHook`].
-pub async fn run(app: &App, store: &dyn InvoiceStore, invoice: Invoice) -> ClResult<Invoice> {
-	match invoice.status {
-		// `Pending` issues like a draft: the lock froze the totals the gateway is charging, and
-		// this is the transaction that allocates the number, exactly as it does from `Draft`.
-		InvoiceStatus::Draft | InvoiceStatus::Pending => {}
-		InvoiceStatus::Issued | InvoiceStatus::Paid => return Ok(invoice),
-		InvoiceStatus::Stornoed => {
-			return Err(coded("E-INV-IMMUTABLE", "the invoice has been cancelled"));
-		}
+///
+/// `invoice.before_issue` runs first, outside any transaction; the draft is then re-read, so a
+/// hook's patch is what gets planned and its version is the one `store.issue` checks.
+pub async fn run(
+	app: &App,
+	ctx: &Ctx,
+	store: &dyn InvoiceStore,
+	invoice: Invoice,
+) -> ClResult<Invoice> {
+	if !issuable(&invoice)? {
+		return Ok(invoice);
+	}
+	let input = crate::hooks::input(store, &invoice).await?;
+	mintworks_core::hooks::run::<crate::hooks::BeforeIssue>(app, ctx, &input).await?;
+	let invoice = store.invoice_by_id(invoice.id).await?.ok_or(Error::NotFound)?;
+	if !issuable(&invoice)? {
+		return Ok(invoice);
 	}
 
 	let mut plan = prepare(app, store, &invoice, None, Timestamp::now()).await?;
@@ -392,6 +401,17 @@ pub async fn run(app: &App, store: &dyn InvoiceStore, invoice: Invoice) -> ClRes
 
 	enqueue_render(app, &issued).await;
 	Ok(issued)
+}
+
+/// `Ok(false)` for an already-issued invoice, which `run` returns unchanged.
+fn issuable(invoice: &Invoice) -> ClResult<bool> {
+	match invoice.status {
+		// `Pending` issues like a draft: the lock froze the totals the gateway is charging, and
+		// this is the transaction that allocates the number, exactly as it does from `Draft`.
+		InvoiceStatus::Draft | InvoiceStatus::Pending => Ok(true),
+		InvoiceStatus::Issued | InvoiceStatus::Paid => Ok(false),
+		InvoiceStatus::Stornoed => Err(coded("E-INV-IMMUTABLE", "the invoice has been cancelled")),
+	}
 }
 
 /// What issuing a draft *now* would produce, read without allocating anything: the number is

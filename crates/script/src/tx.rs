@@ -51,6 +51,11 @@ tokio::task_local! {
 	/// Set while a block's commit is under way, so the invocation deadline in `vm.rs` waits for
 	/// it instead of cancelling it and reporting a timeout for a write that landed.
 	pub(crate) static COMMITTING: Arc<AtomicBool>;
+
+	/// Set by [`in_hook_tx`]: an owner's in-tx hook transaction (`invoice.on_delete`). Framework
+	/// writes join it; `db::` writes are allowed and commit on their own — taking the script DB
+	/// after the core writer inverts `FRAMEWORK`'s lock order, an accepted risk.
+	static HOOK: ();
 }
 
 /// Sets [`COMMITTING`] for this invocation; a no-op outside `Script::invoke`.
@@ -77,6 +82,12 @@ pub(crate) async fn scope_open<F: Future>(f: F) -> F::Output {
 	OPEN.scope((), mintworks_core::http::without_remote(f)).await
 }
 
+/// Runs `f` — an in-tx hook point's implementations plus the write they guard — as a block: no
+/// remote calls, core-DB writes allowed. For the composition root's transaction runner.
+pub async fn in_hook_tx<F: Future>(f: F) -> F::Output {
+	HOOK.scope((), scope_open(f)).await
+}
+
 /// A block holds a single-writer connection, so a remote round trip inside one stalls every
 /// write behind it.
 pub(crate) fn outside_tx(what: &str) -> R<()> {
@@ -89,7 +100,7 @@ pub(crate) fn outside_tx(what: &str) -> R<()> {
 /// Inside `db::tx` but not `tx::with`, a core-DB write commits on its own and would outlive a
 /// rollback of the block.
 pub(crate) fn outside_app_tx(what: &str) -> R<()> {
-	if in_block() && !in_framework_block() {
+	if in_block() && !in_framework_block() && HOOK.try_with(|()| ()).is_err() {
 		return Err(coded(
 			E_TX_REMOTE,
 			format!(
