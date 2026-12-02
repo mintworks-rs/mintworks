@@ -10,21 +10,23 @@
 #![forbid(unsafe_code)]
 
 // The crate's interface is [`Auth`], the route bundles and the store trait; the private
-// modules below are handlers over one `Auth` method each, so nothing outside names them.
-pub mod account;
+// modules below are handlers over one `Auth` method each, so nothing outside names them. The
+// `pub mod`s are named by adapters, the conformance suite, `mintworks-script` or sibling crates
+// by module path (`routes::store`, `store::*` rows, `gdpr::camel`, `consent::*`, `hooks`/`events`).
+mod account;
 pub(crate) mod activate;
 pub(crate) mod apikey;
-pub mod bootstrap;
+mod bootstrap;
 pub mod consent;
 pub mod events;
 pub mod gdpr;
 pub mod hooks;
 pub mod ids;
-pub mod invite_gate;
+mod invite_gate;
 pub mod job;
 pub(crate) mod login;
-pub mod oauth;
-pub mod org;
+mod oauth;
+mod org;
 pub mod pow;
 pub(crate) mod qr;
 pub mod register;
@@ -35,10 +37,11 @@ pub mod service_api;
 pub(crate) mod stepup;
 pub mod store;
 pub(crate) mod token;
-pub mod token_check;
+mod token_check;
 pub(crate) mod totp;
 pub(crate) mod webauthn;
 
+pub use account::AccountPatch;
 /// For harnesses that register without a mailbox (`mintworks test`'s `test::signup`).
 pub use activate::mint as activation_token;
 pub use apikey::{ApiKeyView, MintedKey};
@@ -46,7 +49,14 @@ pub use bootstrap::bootstrap_operator;
 pub use consent::{ConsentBody, PublishLegalDoc};
 pub use invite_gate::{AllowAll, InviteGate};
 pub use job::{LinkMail, render};
-pub use org::{MemberBody, OrgDetail, OrgPatch, OrgSummary, SwitchResponse};
+pub use oauth::{
+	Carried, ExternalIdentity, IdentityView, Mode as OauthMode, OauthProvider, OauthProviders,
+	ProviderKind, STATE_COOKIE as OAUTH_STATE_COOKIE, Verified,
+};
+pub use org::{
+	AccountRoles, InviteCodeOpts, MemberBody, MemberRoles, OrgDetail, OrgPatch, OrgSummary,
+	SwitchResponse,
+};
 pub use pow::{Challenge, Proof};
 // `LoginBody`/`Status` would collide with `token::LoginBody` and read as something else at the
 // crate root, so the two that clash are named for what they authenticate.
@@ -65,10 +75,21 @@ pub use webauthn::{
 use mintworks_core::refs::RefPurpose;
 use mintworks_core::settings::SettingDef;
 
-/// Declares [`events`] and [`hooks`], so a Rune subscriber validates with no Rust one, and
-/// registers the [`ids`] prefixes.
-pub fn install(builder: mintworks_core::AppBuilder) -> mintworks_core::AppBuilder {
+/// Registers [`SETTINGS`], [`SECRETS`], [`REF_PURPOSES`] and the auth jobs; declares [`events`]
+/// and [`hooks`], so a Rune subscriber validates with no Rust one, and the [`ids`] prefixes.
+/// The `Arc<dyn AuthStore>`/`Arc<dyn RefStore>` extensions and [`bootstrap_operator`] stay the
+/// application's.
+pub fn install(builder: mintworks_core::AppBuilder, _cfg: ()) -> mintworks_core::AppBuilder {
+	// Unscoped deliberately: fail-closed for an `Actor::Key`, which keeps a leaked API key out
+	// of the routes that mint other keys.
 	builder
+		.bundle("auth.public", |_| routes::public().into())
+		.bundle("auth.authenticated", |_| routes::authenticated().into())
+		.bundle("auth.operator", |_| routes::operator().into())
+		.settings(SETTINGS)
+		.secrets(SECRETS)
+		.ref_purposes(REF_PURPOSES)
+		.jobs(job::register)
 		.id_prefix(ids::OauthIdentityId::PREFIX, "mintworks-auth")
 		.event::<events::AccountActivated>()
 		.event::<events::MembershipAccepted>()
@@ -112,7 +133,7 @@ pub static SETTINGS: &[SettingDef] = &[
 		.range(1, 64),
 	// Who may register: anyone, only with an admitting ref, or only an org invitee. Login,
 	// activation and reset stay up in every mode. Replaces `auth.registration_open` (schema 26
-	// maps its row; `AUTH_REGISTRATION_OPEN` is read once more — see `Auth::registration_mode`).
+	// maps its row).
 	SettingDef::choice(
 		"auth.registration",
 		&["open", "invite", "closed"],

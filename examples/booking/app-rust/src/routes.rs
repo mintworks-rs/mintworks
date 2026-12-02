@@ -159,7 +159,7 @@ impl NavSubmissionView {
 /// the filing record itself. 204 means nothing has been filed — which, with no NAV credentials
 /// configured, is the state the demo stays in.
 async fn nav(State(app): State<App>, ctx: Ctx, Path(uid): Path<String>) -> ClResult<Response> {
-	let Some(submission) = mintworks_nav::Nav::new(app).filing(&ctx, &uid).await? else {
+	let Some(submission) = mintworks_nav::Nav::from_app(&app)?.filing(&ctx, &uid).await? else {
 		return Ok(StatusCode::NO_CONTENT.into_response());
 	};
 	Ok(Json(NavSubmissionView::of(submission.row)).into_response())
@@ -169,7 +169,7 @@ async fn nav(State(app): State<App>, ctx: Ctx, Path(uid): Path<String>) -> ClRes
 /// body the framework's own `GET /api/invoices/{uid}` serves, and `InvoiceView::of` is public
 /// precisely so a consumer mounting none of those bundles can serve the same shape.
 async fn view(app: &App, ctx: &Ctx, invoice: Invoice) -> ClResult<InvoiceView> {
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(app)?;
 	let full = invoices.hydrate(ctx, invoice, true).await?;
 	Ok(InvoiceView::of(full))
 }

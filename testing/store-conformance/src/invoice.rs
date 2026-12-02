@@ -10,7 +10,11 @@
 //! drives `Invoices` goes there, a test that drives `InvoiceStore` goes here.
 
 use mintworks_auth::store::AuthStore;
-use mintworks_core::{prelude::*, store::CoreStore};
+use mintworks_core::ids::BlobId;
+use mintworks_core::{
+	prelude::*,
+	store::{Blob, CoreStore},
+};
 use mintworks_invoice::ids::SellerId;
 use mintworks_invoice::{
 	draft::Priced,
@@ -331,29 +335,135 @@ where
 	assert!(again.number.is_none());
 }
 
-/// The PDF blob lives in the seller's org, so attaching it is authorized by the invoice's org.
-pub async fn invoice_document_in_org_is_the_invoice_org<H: Harness>()
+/// A rendered PDF's blob row in `org_id`, as `pdf::run` stores it; `invoice_documents.blob_id`
+/// references it.
+async fn pdf_blob<H: Harness>(h: &H, org_id: i64, sha: &str) -> BlobId
 where
-	H::Store: InvoiceStore + NavStore,
+	H::Store: CoreStore,
 {
-	let h = fresh!(H, "invoice-document-in-org");
+	let uid = BlobId::generate();
+	let row = Blob {
+		id: 0,
+		uid: uid.clone(),
+		org_id,
+		sha256: sha.to_owned(),
+		mime: "application/pdf".to_owned(),
+		size: 42,
+		name: None,
+		created_by: None,
+		created_at: Timestamp(0),
+		unref_at: None,
+	};
+	h.store().blob_insert(&row, i64::MAX).await.unwrap().unwrap();
+	uid
+}
+
+fn pdf_doc(invoice_id: i64, blob: &BlobId) -> mintworks_invoice::store::InvoiceDocument {
+	mintworks_invoice::store::InvoiceDocument {
+		invoice_id,
+		kind: "PDF".into(),
+		blob: blob.clone(),
+		sha256: String::new(),
+		bytes: 0,
+		template_version: "v1".into(),
+		rendered_at: Timestamp::now(),
+	}
+}
+
+/// The row reads its hash and size from the blob, and the first write wins: an issued
+/// invoice's PDF is never replaced.
+pub async fn invoice_document_is_written_once_over_its_blob<H: Harness>()
+where
+	H::Store: InvoiceStore + NavStore + CoreStore,
+{
+	let h = fresh!(H, "invoice-document-write-once");
 	setup(&h).await;
 	let store = h.store();
 
 	let inv = issued(store).await;
 	let version = store.invoice_by_id(inv.id).await.unwrap().unwrap().version;
-	let doc = mintworks_invoice::store::InvoiceDocument {
-		invoice_id: inv.id,
-		kind: "PDF".into(),
-		sha256: "cafef00d".into(),
-		bytes: 1,
-		template_version: "v1".into(),
-		rendered_at: Timestamp::now(),
+	let first = pdf_blob(&h, inv.org_id, "cafef00d").await;
+	assert!(store.put_invoice_document(&pdf_doc(inv.id, &first), version).await.unwrap());
+	let second = pdf_blob(&h, inv.org_id, "f00dcafe").await;
+	assert!(!store.put_invoice_document(&pdf_doc(inv.id, &second), version).await.unwrap());
+
+	let doc = store.invoice_document(inv.id).await.unwrap().unwrap();
+	assert_eq!((doc.blob, doc.sha256.as_str(), doc.bytes), (first, "cafef00d", 42));
+}
+
+/// A claimed invoice PDF survives the blob sweep; an unclaimed upload beside it does not.
+pub async fn blob_sweep_keeps_a_held_invoice_document<H: Harness>()
+where
+	H::Store: InvoiceStore + NavStore + CoreStore,
+{
+	let h = fresh!(H, "invoice-document-held");
+	setup(&h).await;
+	let store = h.store();
+
+	let inv = issued(store).await;
+	let version = store.invoice_by_id(inv.id).await.unwrap().unwrap().version;
+	let mut ids = Vec::new();
+	for sha in ["cafef00d", "deadbeef"] {
+		let row = Blob {
+			id: 0,
+			uid: BlobId::generate(),
+			org_id: inv.org_id,
+			sha256: sha.to_owned(),
+			mime: "application/pdf".to_owned(),
+			size: 42,
+			name: None,
+			created_by: None,
+			created_at: Timestamp(0),
+			unref_at: Some(Timestamp(0)),
+		};
+		ids.push((store.blob_insert(&row, i64::MAX).await.unwrap().unwrap(), row.uid));
+	}
+	let (held, uid) = ids[0].clone();
+	store
+		.blob_claim(held, &format!("invoice:{}", inv.id), None, Timestamp(1))
+		.await
+		.unwrap();
+	assert!(store.put_invoice_document(&pdf_doc(inv.id, &uid), version).await.unwrap());
+
+	let swept = store.blob_sweep(Timestamp(i64::MAX), 10).await.unwrap();
+	assert_eq!(swept, vec!["deadbeef".to_owned()]);
+	let doc = store.invoice_document(inv.id).await.unwrap().unwrap();
+	assert_eq!((doc.blob, doc.sha256.as_str()), (uid, "cafef00d"));
+}
+
+/// Releasing the invoice's hold leaves the document's FK: the sweep must skip that blob
+/// rather than fail its whole batch on the constraint.
+pub async fn blob_sweep_skips_a_released_invoice_document<H: Harness>()
+where
+	H::Store: InvoiceStore + NavStore + CoreStore,
+{
+	let h = fresh!(H, "invoice-document-released");
+	setup(&h).await;
+	let store = h.store();
+
+	let inv = issued(store).await;
+	let version = store.invoice_by_id(inv.id).await.unwrap().unwrap().version;
+	let row = Blob {
+		id: 0,
+		uid: BlobId::generate(),
+		org_id: inv.org_id,
+		sha256: "cafef00d".to_owned(),
+		mime: "application/pdf".to_owned(),
+		size: 42,
+		name: None,
+		created_by: None,
+		created_at: Timestamp(0),
+		unref_at: Some(Timestamp(0)),
 	};
-	assert!(store.put_invoice_document(&doc, version).await.unwrap());
-	assert!(store.invoice_document_in_org("cafef00d", inv.org_id).await.unwrap());
-	assert!(!store.invoice_document_in_org("cafef00d", inv.org_id + 1000).await.unwrap());
-	assert!(!store.invoice_document_in_org("other", inv.org_id).await.unwrap());
+	let held = store.blob_insert(&row, i64::MAX).await.unwrap().unwrap();
+	let holder = format!("invoice:{}", inv.id);
+	store.blob_claim(held, &holder, None, Timestamp(1)).await.unwrap();
+	assert!(store.put_invoice_document(&pdf_doc(inv.id, &row.uid), version).await.unwrap());
+	assert!(store.blob_release(held, &holder, None, Timestamp(2)).await.unwrap());
+
+	assert!(store.blob_sweep(Timestamp(i64::MAX), 10).await.unwrap().is_empty());
+	let doc = store.invoice_document(inv.id).await.unwrap().unwrap();
+	assert_eq!((doc.blob, doc.sha256.as_str()), (row.uid, "cafef00d"));
 }
 
 pub async fn issued_invoice_cannot_be_mutated<H: Harness>()
@@ -803,7 +913,7 @@ where
 /// fixed set — the same property `NavStore::unfiled_invoices` needs.
 pub async fn the_pdf_sweep_returns_the_least_recently_attempted_first<H: Harness>()
 where
-	H::Store: InvoiceStore + NavStore,
+	H::Store: InvoiceStore + NavStore + CoreStore,
 {
 	let h = fresh!(H, "invoice-pdf-sweep-order");
 	setup(&h).await;
@@ -821,18 +931,9 @@ where
 
 	// The one with a document is done and drops out.
 	let done = store.invoice_by_id(issued[0]).await.unwrap().unwrap();
+	let blob = pdf_blob(&h, done.org_id, "deadbeef").await;
 	store
-		.put_invoice_document(
-			&mintworks_invoice::store::InvoiceDocument {
-				invoice_id: issued[0],
-				kind: "PDF".into(),
-				sha256: "deadbeef".into(),
-				bytes: 1,
-				template_version: "v1".into(),
-				rendered_at: Timestamp::now(),
-			},
-			done.version,
-		)
+		.put_invoice_document(&pdf_doc(issued[0], &blob), done.version)
 		.await
 		.unwrap();
 

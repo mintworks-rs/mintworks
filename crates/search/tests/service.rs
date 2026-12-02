@@ -95,7 +95,7 @@ async fn fetch_reuses_a_fresh_source_across_orgs() {
 	let db = TmpDb::new("reuse");
 	let fixtures = Fixtures::default();
 	let app = app(&db, &fixtures).await;
-	let search = Search::new(app.clone());
+	let search = Search::from_app(&app).unwrap();
 	let url = "https://example.org/a";
 	fixtures.put_page(page(url));
 
@@ -129,7 +129,8 @@ async fn token_billed_fetch_costs_per_mtok() {
 	set(&app, &[("search.price_per_mtok.fake", "44034")]).await;
 	let url = "https://example.org/tokens";
 	fixtures.put_page(Page { tokens: Some(20_000), ..page(url) });
-	Search::new(app.clone())
+	Search::from_app(&app)
+		.unwrap()
 		.fetch(&Ctx::system("test").with_org(1), url, Some("s"), None)
 		.await
 		.unwrap();
@@ -142,7 +143,7 @@ async fn cache_hit_writes_no_ledger_row() {
 	let db = TmpDb::new("cache");
 	let fixtures = Fixtures::default();
 	let app = app(&db, &fixtures).await;
-	let search = Search::new(app.clone());
+	let search = Search::from_app(&app).unwrap();
 	let ctx = Ctx::system("test").with_org(1);
 	fixtures.push_search(vec![hit("https://example.org/a")]);
 
@@ -163,7 +164,7 @@ async fn review_site_is_never_fetched_but_its_snippet_is_citable() {
 	let db = TmpDb::new("review");
 	let fixtures = Fixtures::default();
 	let app = app(&db, &fixtures).await;
-	let search = Search::new(app.clone());
+	let search = Search::from_app(&app).unwrap();
 	let ctx = Ctx::system("test").with_org(1);
 	let g2 = "https://www.g2.com/products/x/reviews";
 	fixtures.put_page(page(g2));
@@ -186,7 +187,7 @@ async fn direct_fetch_only_for_listed_hosts_and_never_internal() {
 	let db = TmpDb::new("direct");
 	let fixtures = Fixtures::default();
 	let app = app(&db, &fixtures).await;
-	let search = Search::new(app.clone());
+	let search = Search::from_app(&app).unwrap();
 	let ctx = Ctx::system("test").with_org(1);
 	set(&app, &[("search.direct_domains", "127.0.0.1"), ("search.price.direct", "100")]).await;
 
@@ -211,7 +212,13 @@ async fn source_needs_an_org() {
 	let db = TmpDb::new("no-org");
 	let fixtures = Fixtures::default();
 	let app = app(&db, &fixtures).await;
-	assert!(Search::new(app).source(&Ctx::system("test"), "src_nope").await.is_err());
+	assert!(
+		Search::from_app(&app)
+			.unwrap()
+			.source(&Ctx::system("test"), "src_nope")
+			.await
+			.is_err()
+	);
 }
 
 #[tokio::test]
@@ -220,7 +227,7 @@ async fn fetch_refuses_internal_targets_even_with_a_reader_base_url() {
 	let fixtures = Fixtures::default();
 	let app = app(&db, &fixtures).await;
 	set(&app, &[("search.base_url.fake", "http://10.0.0.5:8080")]).await;
-	let search = Search::new(app.clone());
+	let search = Search::from_app(&app).unwrap();
 	let ctx = Ctx::system("test").with_org(1);
 	for url in ["http://127.0.0.1/", "http://169.254.169.254/"] {
 		fixtures.put_page(page(url));
@@ -236,7 +243,8 @@ async fn redirect_to_a_review_site_is_refused() {
 	let app = app(&db, &fixtures).await;
 	let url = "https://example.org/r";
 	fixtures.put_page_at(url, page("https://www.capterra.com/p/x/reviews"));
-	let Err(e) = Search::new(app)
+	let Err(e) = Search::from_app(&app)
+		.unwrap()
 		.fetch(&Ctx::system("test").with_org(1), url, Some("s"), None)
 		.await
 	else {
@@ -250,7 +258,7 @@ async fn redirected_fetch_is_a_cache_hit_the_second_time() {
 	let db = TmpDb::new("redirect-cache");
 	let fixtures = Fixtures::default();
 	let app = app(&db, &fixtures).await;
-	let search = Search::new(app.clone());
+	let search = Search::from_app(&app).unwrap();
 	let ctx = Ctx::system("test").with_org(1);
 	let url = "https://example.org/old";
 	fixtures.put_page_at(url, page("https://example.org/new"));
@@ -267,7 +275,8 @@ async fn unknown_provider_is_a_config_error() {
 	let app = app(&db, &fixtures).await;
 	set(&app, &[("search.provider", "nope")]).await;
 	let ctx = Ctx::system("test").with_org(1);
-	let Err(e) = Search::new(app).search(&ctx, "q", None, None, None, None).await else {
+	let Err(e) = Search::from_app(&app).unwrap().search(&ctx, "q", None, None, None, None).await
+	else {
 		panic!("an unregistered provider answered")
 	};
 	assert_eq!(e.parts().1, mintworks_search::E_CONFIG);

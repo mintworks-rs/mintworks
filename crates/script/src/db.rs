@@ -1,29 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `db::query` / `db::exec` / `db::tx` — raw SQL against the **script's own database**.
+//! `db::query` / `db::exec` — raw SQL against the **script's own database**.
 //!
-//! The escape hatch from [`crate::objects`], for the join, the aggregate and the compound index
-//! a JSON body plus indexed paths cannot do. It is **profile-gated the way `fs` and `http` are**:
+//! The script's own tables, for the join, the aggregate and the compound index. It is **profile-gated the way `fs` and `http` are**:
 //! [`crate::ScriptApp::context`] installs this module only when the application registered a
 //! [`crate::AppDb`], so a future org-level profile leaves `db::` an unresolved item at compile
 //! time rather than a permission check at runtime.
 //!
-//! A statement runs against a **separate database file** holding nothing but the tables
-//! `app.table` declared: no framework table is reachable from here. That is also why `db::tx`
-//! exists and is independent of `tx::with` — two databases, two transactions, neither rolling
-//! the other back. The lock order is **script first**: `tx::with` may run inside `db::tx`, and a
-//! `db::exec`/`db::tx` inside `tx::with` is refused — the reverse order deadlocks the two writers.
+//! A statement runs against a **separate database** holding nothing but the tables `app.table`
+//! declared: no framework table is reachable from here. Inside `tx::run` (`crate::tx`) a statement
+//! joins that block's app-DB transaction, which commits before the core-DB one.
 
-use std::time::Duration;
+use std::sync::Arc;
 
-use mintworks_core::App;
-use rune::{ContextError, Module, Value, runtime::Function, runtime::Ref};
+use mintworks_core::{App, error::ClResult};
+use rune::{ContextError, Module, Value, runtime::Ref};
 use serde_json::Value as Json;
 
 use crate::{
 	ScriptRuntime,
 	ctx::ScriptCtx,
 	error::{self, R},
-	tx,
 	value::{ScriptError, from_json, to_json},
 };
 
@@ -31,24 +27,23 @@ fn db_err(msg: impl Into<String>) -> ScriptError {
 	ScriptError(error::db(msg))
 }
 
-/// `db::query` stays allowed: it takes no write lock — a reader, or the open `db::tx` block's
-/// writer under `query_only`.
-fn refuse_in_framework_block() -> R<()> {
-	if tx::in_framework_block() {
-		return Err(db_err("db:: writes are refused inside tx::with: open db::tx outside it"));
-	}
-	Ok(())
-}
-
-/// The adapter the application registered, or the error naming what is missing.
-fn app_db(app: &App) -> R<std::sync::Arc<dyn crate::AppDb>> {
+/// The app DB the application registered — what `db::` runs against, for a native module's own
+/// Rust code.
+///
+/// # Errors
+/// `E-SCRIPT-RUNTIME` before `ScriptApp::install`; `E-SCRIPT-DB` when no `AppDb` is registered.
+pub fn app_db(app: &App) -> ClResult<Arc<dyn crate::AppDb>> {
 	let rt = app
 		.extensions
 		.get::<ScriptRuntime>()
-		.ok_or_else(|| ScriptError(error::runtime("no ScriptRuntime extension is registered")))?;
+		.ok_or_else(|| error::runtime("no ScriptRuntime extension is registered"))?;
 	rt.db
 		.clone()
-		.ok_or_else(|| db_err("db:: needs an AppDb and the application registered none"))
+		.ok_or_else(|| error::db("db:: needs an AppDb and the application registered none"))
+}
+
+fn script_app_db(app: &App) -> R<Arc<dyn crate::AppDb>> {
+	app_db(app).map_err(ScriptError)
 }
 
 /// `db::query(ctx, sql, args)` — an array of objects, one per row, keyed by column name.
@@ -58,7 +53,7 @@ fn app_db(app: &App) -> R<std::sync::Arc<dyn crate::AppDb>> {
 #[rune::function]
 pub async fn query(c: Ref<ScriptCtx>, sql: Ref<str>, args: Value) -> R<Value> {
 	let app = c.app()?.clone();
-	let db = app_db(&app)?;
+	let db = script_app_db(&app)?;
 	let (stmt, args) = (sql.to_owned(), binds(&args)?);
 	// Nothing borrowed from the VM may be alive across an await: `rune::Ref` is not `Send`.
 	drop(sql);
@@ -72,55 +67,12 @@ pub async fn query(c: Ref<ScriptCtx>, sql: Ref<str>, args: Value) -> R<Value> {
 /// `db::exec(ctx, sql, args)` — rows affected.
 #[rune::function]
 pub async fn exec(c: Ref<ScriptCtx>, sql: Ref<str>, args: Value) -> R<i64> {
-	refuse_in_framework_block()?;
-	let db = app_db(c.app()?)?;
+	let db = script_app_db(c.app()?)?;
 	let (stmt, args) = (sql.to_owned(), binds(&args)?);
 	drop(sql);
 	drop(c);
 	let n = db.exec(&stmt, &args).await.map_err(ScriptError)?;
 	Ok(i64::try_from(n).unwrap_or(i64::MAX))
-}
-
-/// `db::tx(ctx, closure)` — one transaction on the **script** database.
-///
-/// Independent of `tx::with`: each block covers its own database, so a framework rollback does
-/// not undo what this one wrote, and this one rolling back does not undo a framework write.
-/// Script transaction outside: `tx::with` (or a service call that writes) may run in here, while
-/// `db::tx` inside `tx::with` is refused — the reverse order is ABBA on two writers.
-#[rune::function]
-pub async fn tx(c: Ref<ScriptCtx>, body: Function) -> R<Value> {
-	refuse_in_framework_block()?;
-	let app = c.app()?.clone();
-	let inner = (*c).clone();
-	drop(c);
-	let db = app_db(&app)?;
-
-	// The same knob as `tx::with` and for the same reason: the block holds the script database's
-	// only writer connection, so every other write to it waits out this number.
-	let ms = app.settings.int("script.tx_timeout_ms").await.map_err(ScriptError)?;
-	let deadline = Duration::from_millis(u64::try_from(ms).unwrap_or(tx::DEFAULT_TX_TIMEOUT_MS));
-
-	// The deadline goes on the body, never around `transaction`: a timeout outside it would
-	// cancel the commit. Elapsed, the body resolves to an error and the adapter rolls back.
-	let called = body.async_send_call::<_, tx::Bridged>((inner,));
-	let fut: crate::TxBody<'_> = Box::pin(async move {
-		let out = match tokio::time::timeout(deadline, tx::scope_open(called)).await {
-			Err(_) => {
-				Err(tx::coded(tx::E_TX_TIMEOUT, "the db::tx block outran script.tx_timeout_ms").0)
-			}
-			Ok(vm) => match vm.into_result() {
-				Err(e) => Err(error::runtime(e.to_string())),
-				Ok(tx::Bridged(v)) => v,
-			},
-		};
-		tx::committing(out.is_ok());
-		out
-	});
-
-	let json = db.transaction(fut).await;
-	tx::committing(false);
-	let json = json.map_err(ScriptError)?;
-	from_json(&json).map_err(ScriptError)
 }
 
 /// `db::org(ctx)` — the internal org key, for the scoping column.
@@ -418,7 +370,6 @@ pub fn module() -> Result<Module, ContextError> {
 	m.function_meta(query)?;
 	m.function_meta(exec)?;
 	m.function_meta(org)?;
-	m.function_meta(tx)?;
 	Ok(m)
 }
 

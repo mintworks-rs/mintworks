@@ -35,7 +35,6 @@ use mintworks_auth::{pow, register};
 use mintworks_core::app::RouterScopeExt;
 use mintworks_core::auth_mw::ClientIp;
 use mintworks_core::ctx::{Actor, Ctx};
-use mintworks_core::objects::ObjectStore;
 use mintworks_core::store::CoreStore;
 use mintworks_core::{App, AppBuilder, config::Config, prelude::*};
 use mintworks_store_sqlite::SqliteStore;
@@ -166,7 +165,7 @@ async fn enrol_totp(store: &SqliteStore, account_id: i64) {
 ///
 /// Returns the raw secret for [`totp_code`].
 async fn enrol_real_totp(app: &App, account: &mintworks_auth::store::Account) -> Vec<u8> {
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(app).unwrap();
 	let enrolment = auth.enrol_totp(&ctx_for(account)).await.unwrap();
 	let secret = base32_decode(&enrolment.secret);
 	auth.confirm_totp(&ctx_for(account), &totp_code(&secret, 0)).await.unwrap();
@@ -244,7 +243,8 @@ fn solve_json(challenge: &pow::Challenge) -> serde_json::Value {
 /// reset, then read the link out of the queued mail.
 async fn reset_token(app: &App, store: &SqliteStore, email: &str) -> String {
 	let challenge = pow::issue(app, "password-reset").await.unwrap();
-	Auth::new(app.clone())
+	Auth::from_app(app)
+		.unwrap()
 		.request_password_reset(&ip_ctx(), email, Some(&solve(&challenge)))
 		.await
 		.unwrap();
@@ -290,6 +290,7 @@ fn ctx_for(account: &mintworks_auth::store::Account) -> Ctx {
 		ses: Some(Timestamp::now().0),
 		request_id: String::new(),
 		on_behalf_of: None,
+		escalated: false,
 		impersonated: false,
 	}
 }
@@ -321,7 +322,8 @@ fn credentials(email: &str, password: &str) -> Credentials {
 
 /// A real access token for a one-factor account, minted through the handle.
 async fn access_token(app: &App, email: &str) -> String {
-	match Auth::new(app.clone())
+	match Auth::from_app(app)
+		.unwrap()
 		.login(&Ctx::system("test"), &credentials(email, PASSWORD))
 		.await
 		.unwrap()
@@ -355,7 +357,7 @@ async fn neither_reset_nor_change_accepts_a_one_character_password() {
 	let db = TmpDb::new("password-policy");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "short@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let token = reset_token(&app, &store, "short@e.st").await;
 	let err = auth
@@ -424,7 +426,7 @@ async fn enrolling_a_second_factor_needs_a_fresh_credential() {
 	let db = TmpDb::new("totp-stepup");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "enrol@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// `auth.stepup_window` defaults to 300s, and `stale_ctx` is 1000s old.
 	for outcome in [
@@ -447,7 +449,7 @@ async fn an_export_and_a_totp_removal_each_leave_an_audit_row() {
 	let db = TmpDb::new("audit-rows");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "audit@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// The `Ctx` `auth_mw` would have inserted: the audit row's `account_id` comes off the
 	// actor, so a `Ctx::system` here would prove nothing about the real path.
@@ -498,7 +500,7 @@ async fn account_data_hooks_see_export_and_erase() {
 	let hook = Arc::new(RecordingHook::default());
 	let (app, store) = setup_with(&db, hook.builder()).await;
 	let account = account(&store, "hook@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let (_, doc) = auth.export_account(&ctx_for(&account)).await.unwrap();
 	assert_eq!(doc["recorder"], serde_json::json!({ "notes": 2 }));
@@ -536,7 +538,7 @@ async fn erasure_deletes_the_accounts_agent_run_events() {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let (_, doc) = auth.export_account(&ctx_for(&account)).await.unwrap();
 	let runs = doc["agentRuns"].as_array().unwrap();
@@ -570,7 +572,7 @@ async fn a_reset_request_with_a_bad_proof_of_work_spends_no_budget() {
 	let db = TmpDb::new("reset-pow-order");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "budget@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let garbage: pow::Proof = serde_json::from_value(serde_json::json!({
 		"salt": "nope",
@@ -621,7 +623,8 @@ async fn step_up_keeps_the_org_the_caller_is_working_in() {
 		orgs.push(org);
 	}
 	let b = &orgs[1];
-	let out = Auth::new(app.clone())
+	let out = Auth::from_app(&app)
+		.unwrap()
 		.step_up(&ctx_for(&account).with_org(b.id), Some(PASSWORD.to_owned()), None, None)
 		.await
 		.unwrap();
@@ -652,7 +655,7 @@ async fn a_suspended_account_answers_the_same_whatever_the_password_was() {
 		.execute(store.write_pool())
 		.await
 		.unwrap();
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let attempt = |password: &str| {
 		let (auth, creds) = (auth.clone(), credentials(&account.email, password));
@@ -687,7 +690,8 @@ async fn the_proof_of_work_gate_does_not_say_whether_the_address_exists() {
 	let attempt = |email: String, ip: std::net::IpAddr| {
 		let app = app.clone();
 		async move {
-			let out = Auth::new(app.clone())
+			let out = Auth::from_app(&app)
+				.unwrap()
 				.login(&Ctx::system("test").with_ip(ip), &credentials(&email, "not-the-password"))
 				.await;
 			// What `auth_mw::run_public` charges on the 401 this produces. These tests call
@@ -746,7 +750,7 @@ async fn an_unsolved_login_does_not_drain_the_victims_address_budget() {
 			.await;
 	}
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let creds =
 		|pow| Credentials { email: account.email.clone(), password: PASSWORD.to_owned(), pow };
 
@@ -778,7 +782,7 @@ async fn a_drained_address_budget_asks_for_work_instead_of_locking_the_account()
 	let (app, store) = setup(&db).await;
 	app.settings.set("pow.difficulty.login", "1", None).await.unwrap();
 	let account = account(&store, "held-at-zero@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// What an attacker on some other address leaves behind: `login.email` is 10/5min, keyed on
 	// the submitted address alone, so draining it takes no credential and no account.
@@ -828,7 +832,7 @@ async fn a_drained_budget_does_not_block_the_step_beyond_it() {
 	let victim = account(&store, "reset-held@e.st").await;
 	let secret = enrol_real_totp(&app, &held).await;
 	let victim_secret = enrol_real_totp(&app, &victim).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let owner =
 		Ctx::system("test").with_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10)));
 
@@ -919,7 +923,7 @@ async fn an_exhausted_address_budget_demands_work_rather_than_locking_the_owner_
 		"the counter must be at the threshold for this to test anything"
 	);
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let creds =
 		|pow| Credentials { email: account.email.clone(), password: PASSWORD.to_owned(), pow };
 
@@ -969,7 +973,7 @@ async fn an_account_without_a_password_answers_like_an_unknown_address() {
 		)
 		.await
 		.unwrap();
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let attempt = |email: &str| {
 		let (auth, creds) = (auth.clone(), credentials(email, PASSWORD));
@@ -1017,7 +1021,7 @@ async fn the_second_factor_is_single_use_even_though_the_ticket_is_reusable() {
 		.unwrap();
 	store.confirm_totp(account.id, Timestamp::now(), &hashes).await.unwrap();
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let ticket = match auth.login(&ip_ctx(), &credentials(&account.email, PASSWORD)).await.unwrap()
 	{
 		LoginOutcome::TotpRequired { totp_token } => {
@@ -1061,7 +1065,7 @@ async fn a_totp_code_cannot_be_spent_twice() {
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "replay@e.st").await;
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let enrolment = auth.enrol_totp(&ctx_for(&account)).await.unwrap();
 	let secret = base32_decode(&enrolment.secret);
 	// Confirmed on step 0, so step 1 is the first code a login can spend.
@@ -1104,7 +1108,7 @@ async fn step_up_demands_the_second_factor_login_would_have_demanded() {
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "twofactor@e.st").await;
 	let secret = enrol_real_totp(&app, &account).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// Login on the password alone hands out a ticket, never a session.
 	let outcome = auth
@@ -1152,7 +1156,7 @@ async fn an_unknown_address_and_a_wrong_password_both_reach_the_writer() {
 	let db = TmpDb::new("login-oracle");
 	let (app, store) = setup(&db).await;
 	let _known = account(&store, "known@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let attempt = |email: &str| {
 		let (auth, creds) = (auth.clone(), credentials(email, "not-the-password"));
@@ -1179,7 +1183,8 @@ async fn change_password_refuses_an_impersonating_session() {
 	let before = credential(&store, account.id).await;
 
 	// The right password: the refusal must come before the check, not instead of a failed one.
-	let err = Auth::new(app)
+	let err = Auth::from_app(&app)
+		.unwrap()
 		.change_password(
 			&Ctx { impersonated: true, ..ctx_for(&account) },
 			PASSWORD.to_owned(),
@@ -1203,7 +1208,7 @@ async fn change_password_demands_the_second_factor_that_step_up_does() {
 	let account = account(&store, "changetotp@e.st").await;
 	let secret = enrol_real_totp(&app, &account).await;
 	let before = credential(&store, account.id).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// The same code a wrong password gets: never an oracle for whether there is a factor.
 	let err = auth
@@ -1256,7 +1261,7 @@ async fn a_refused_reset_does_not_move_the_password() {
 	let account = account(&store, "resetwrite@e.st").await;
 	let secret = enrol_real_totp(&app, &account).await;
 	let before = credential(&store, account.id).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let token = reset_token(&app, &store, "resetwrite@e.st").await;
 	let outcome = auth
@@ -1295,7 +1300,7 @@ async fn a_reset_on_a_totp_account_returns_no_ticket() {
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "ticketswap@e.st").await;
 	let secret = enrol_real_totp(&app, &account).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let token = reset_token(&app, &store, "ticketswap@e.st").await;
 	match auth
@@ -1350,7 +1355,7 @@ async fn reset_request_and_resend_activation_write_on_both_branches() {
 	// `solve`'s bounded search is not even certain to find a nonce.
 	app.settings.set("pow.difficulty.resend-activation", "1", None).await.unwrap();
 	let account = account(&store, "known@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let request = |email: &str| {
 		let (app, auth, email) = (app.clone(), auth.clone(), email.to_owned());
@@ -1414,7 +1419,8 @@ async fn a_reset_request_on_a_pending_account_mails_the_activation_link() {
 	assert_eq!(account.status, AccountStatus::Pending);
 
 	let challenge = pow::issue(&app, "password-reset").await.unwrap();
-	Auth::new(app.clone())
+	Auth::from_app(&app)
+		.unwrap()
 		.request_password_reset(&ip_ctx(), "pending@e.st", Some(&solve(&challenge)))
 		.await
 		.unwrap();
@@ -1440,7 +1446,7 @@ async fn a_reset_token_can_only_be_redeemed_once() {
 	let db = TmpDb::new("reset-single-use");
 	let (app, store) = setup(&db).await;
 	let _account = account(&store, "once@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let token = reset_token(&app, &store, "once@e.st").await;
 	let ctx = Ctx::system("test");
@@ -1469,7 +1475,7 @@ async fn proof_of_work_follows_failures_and_not_successes() {
 	let db = TmpDb::new("pow-failures");
 	let (app, store) = setup(&db).await;
 	let _account = account(&store, "many@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	// A caller off a socket, which is the only kind a proof is demanded of.
 	let ctx = ip_ctx();
 
@@ -1515,7 +1521,7 @@ async fn a_second_confirmation_is_refused_and_leaves_the_recovery_codes_alone() 
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "totp@e.st").await;
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let enrolment = auth.enrol_totp(&ctx_for(&account)).await.unwrap();
 	let secret = base32_decode(&enrolment.secret);
 	let first = auth.confirm_totp(&ctx_for(&account), &totp_code(&secret, 0)).await.unwrap();
@@ -1721,7 +1727,12 @@ async fn the_export_still_carries_every_section_after_the_single_snapshot_refact
 		.await
 		.unwrap();
 
-	let export = Auth::new(app.clone()).export_account(&ctx_for(&account)).await.unwrap().1;
+	let export = Auth::from_app(&app)
+		.unwrap()
+		.export_account(&ctx_for(&account))
+		.await
+		.unwrap()
+		.1;
 	let sections = export.as_object().unwrap();
 	for key in [
 		"accounts",
@@ -1731,7 +1742,6 @@ async fn the_export_still_carries_every_section_after_the_single_snapshot_refact
 		"settings",
 		"consents",
 		"billingParties",
-		"objects",
 		"invoices",
 		"invoiceLines",
 		"invoiceVatGroups",
@@ -1746,7 +1756,7 @@ async fn the_export_still_carries_every_section_after_the_single_snapshot_refact
 	] {
 		assert!(sections[key].is_array(), "{key} is missing or not an array: {export}");
 	}
-	assert_eq!(sections.len(), 19, "a section appeared or vanished: {export}");
+	assert_eq!(sections.len(), 18, "a section appeared or vanished: {export}");
 	// The four that actually have rows for this fixture, so this is not passing on empties.
 	assert_eq!(export["accounts"].as_array().unwrap().len(), 1);
 	assert_eq!(export["orgs"].as_array().unwrap().len(), 1, "the personal org");
@@ -2233,7 +2243,11 @@ async fn neither_the_invite_nor_the_pending_row_says_the_address_was_registered(
 		.as_str()
 		.unwrap()
 		.to_owned();
-	Auth::new(app.clone()).accept_invite(&ctx_for(&existing), &code).await.unwrap();
+	Auth::from_app(&app)
+		.unwrap()
+		.accept_invite(&ctx_for(&existing), &code)
+		.await
+		.unwrap();
 	let (_, body) = call(&router, "GET", "/api/org/members", &token, None).await;
 	let accepted = body["items"]
 		.as_array()
@@ -2283,7 +2297,7 @@ async fn removing_a_member_emits_membership_removed() {
 	}
 
 	let ctx = Ctx { org_id: Some(org.id), ..ctx_for(&admin) };
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	auth.remove_member(&ctx, by_uid.uid.as_str()).await.unwrap();
 	auth.remove_member_by_email(&ctx, &by_email.email).await.unwrap();
 	let mut got = Vec::new();
@@ -2323,7 +2337,7 @@ async fn inviting_a_registered_or_unknown_address_does_the_same_work() {
 	store.accept_membership(org.id, admin.id, Timestamp::now()).await.unwrap();
 
 	let ctx = Ctx { org_id: Some(org.id), ..ctx_for(&admin) };
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let count = |sql: &'static str| {
 		let store = store.clone();
 		async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(store.read_pool()).await.unwrap() }
@@ -2415,7 +2429,8 @@ async fn a_pending_invitation_can_be_cancelled() {
 	.await;
 	assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
-	let err = Auth::new(app.clone())
+	let err = Auth::from_app(&app)
+		.unwrap()
 		.accept_invite(&ctx_for(&mistyped), invite["code"].as_str().unwrap())
 		.await
 		.unwrap_err();
@@ -2497,7 +2512,7 @@ async fn accepting_an_invitation_by_code_joins_and_switching_carries_the_claims_
 	let invitee = account(&store, "invitee@e.st").await;
 	let owner = account(&store, "owner@e.st").await;
 	let stranger = account(&store, "stranger@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let org = store
 		.create_org(
@@ -2557,7 +2572,7 @@ async fn refresh_keeps_the_org_the_token_was_minted_for() {
 	let db = TmpDb::new("refresh-keeps-org");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "refresher@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let a = store
 		.create_org(
@@ -2627,7 +2642,7 @@ async fn a_solo_owner_can_delete_the_organisation_and_then_erase() {
 	let db = TmpDb::new("owner-erasure-delete");
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "solo@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let org = auth.create_org(&ctx_for(&owner), "Solo Kft.", None).await.unwrap();
 
 	assert_eq!(
@@ -2656,7 +2671,7 @@ async fn delete_org_refuses_documents_and_tells_the_hooks() {
 			});
 	let (app, store) = setup_with(&db, builder).await;
 	let owner = account(&store, "docs@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let org = auth.create_org(&ctx_for(&owner), "Docs Kft.", None).await.unwrap();
 	sqlx::query(
 		"INSERT INTO documents (uid, org_id, template, job_key, created_at)
@@ -2698,9 +2713,10 @@ async fn delete_org_refuses_an_org_holding_a_blob() {
 	let db = TmpDb::new("delete-org-blob");
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "blob@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let org = auth.create_org(&ctx_for(&owner), "Blob Kft.", None).await.unwrap();
-	mintworks_core::blob::Blobs::new(&app)
+	mintworks_core::blob::Blobs::from_app(&app)
+		.unwrap()
 		.put(&Ctx::system("test"), org.id, "x".into(), "text/plain", None)
 		.await
 		.unwrap();
@@ -2715,7 +2731,7 @@ async fn an_owner_transfers_the_organisation_and_then_erases() {
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "handover@e.st").await;
 	let successor = account(&store, "successor2@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let org = auth.create_org(&ctx_for(&owner), "Kft.", None).await.unwrap();
 
 	// A member who has not accepted must not be promoted: that hands the organisation to
@@ -2752,7 +2768,7 @@ async fn a_created_org_is_not_parented_under_a_personal_one() {
 	let db = TmpDb::new("create-org-parent");
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "creator@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let personal = store
 		.orgs_for_account(owner.id)
 		.await
@@ -2791,7 +2807,7 @@ async fn a_member_cannot_create_a_child_under_the_active_org() {
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "bosss@e.st").await;
 	let member = account(&store, "staffer@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let org = auth.create_org(&ctx_for(&owner), "Parent Kft.", None).await.unwrap();
 	store.put_membership(org.id, member.id, Role::Member).await.unwrap();
 	store.accept_membership(org.id, member.id, Timestamp::now()).await.unwrap();
@@ -2821,7 +2837,7 @@ async fn an_organisation_holding_records_is_not_deletable() {
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "hasinvoices@e.st").await;
 	let member = account(&store, "colleague@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let with_invoice = auth.create_org(&ctx_for(&owner), "Books Kft.", None).await.unwrap();
 	sqlx::raw_sql(
@@ -2877,7 +2893,7 @@ async fn the_root_org_cannot_be_deleted() {
 	let db = TmpDb::new("root-delete");
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "rootowner@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let root = store.root_org_id().await.unwrap();
 	store.put_membership(root, owner.id, Role::Owner).await.unwrap();
 	store.accept_membership(root, owner.id, Timestamp::now()).await.unwrap();
@@ -2897,7 +2913,7 @@ async fn an_org_holding_a_payment_is_not_deletable() {
 	let db = TmpDb::new("owner-erasure-payment");
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "haspayment@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let org = auth.create_org(&ctx_for(&owner), "Fizet Kft.", None).await.unwrap();
 	sqlx::query(
 		"INSERT INTO payments (uid, org_id, kind, amount, currency, created_at, updated_at)
@@ -2923,7 +2939,7 @@ async fn an_inherited_owner_administers_a_child_but_does_not_own_it() {
 	let (app, store) = setup(&db).await;
 	let parent_owner = account(&store, "parentowner@e.st").await;
 	let child_owner = account(&store, "childowner@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let parent = auth.create_org(&ctx_for(&parent_owner), "Parent Kft.", None).await.unwrap();
 	let child = store
 		.create_org(
@@ -2937,7 +2953,7 @@ async fn an_inherited_owner_administers_a_child_but_does_not_own_it() {
 		.unwrap();
 	let ctx = Ctx { org_id: Some(child.id), ..ctx_for(&parent_owner) };
 
-	let patch = mintworks_auth::org::OrgPatch {
+	let patch = mintworks_auth::OrgPatch {
 		name: Some("Child renamed".into()),
 		billing_currency: Patch::Undefined,
 		slug: Patch::Undefined,
@@ -2965,7 +2981,7 @@ async fn me_reports_the_effective_role() {
 	let (app, store) = setup(&db).await;
 	let heir = account(&store, "heir@e.st").await;
 	let pawn = account(&store, "pawn@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let parent = auth.create_org(&ctx_for(&heir), "Parent Kft.", None).await.unwrap();
 	let child = store
 		.create_org(mintworks_auth::store::OrgKind::Shared, parent.id, "Child Kft.", pawn.id, None)
@@ -2996,7 +3012,7 @@ async fn neither_route_is_reachable_by_a_non_owner() {
 	let owner = account(&store, "theowner@e.st").await;
 	let admin = account(&store, "theadmin@e.st").await;
 	let stranger = account(&store, "stranger@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let org = auth.create_org(&ctx_for(&owner), "Kft.", None).await.unwrap();
 	store.put_membership(org.id, admin.id, Role::Admin).await.unwrap();
 	store.accept_membership(org.id, admin.id, Timestamp::now()).await.unwrap();
@@ -3071,7 +3087,7 @@ async fn erasure_leaves_the_address_in_no_text_column() {
 	.await
 	.unwrap();
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let erase = async || auth.erase_account(&ctx_for(&victim), &victim.email).await;
 	// While the account owns the organisation, the erasure is refused outright. Allowing
 	// it orphaned the org permanently — `remove_member` refuses to remove an `OWNER` and
@@ -3083,7 +3099,7 @@ async fn erasure_leaves_the_address_in_no_text_column() {
 	assert_eq!(untouched.email, victim.email, "a refused erasure changed the accounts row");
 	assert_eq!(untouched.status, AccountStatus::Active);
 
-	let patch = mintworks_auth::account::AccountPatch {
+	let patch = mintworks_auth::AccountPatch {
 		handle: Patch::Value("victim".into()),
 		..Default::default()
 	};
@@ -3168,7 +3184,6 @@ async fn the_export_is_stepped_up_and_stops_at_the_personal_org() {
 		.find(|t| t.uid != org.uid)
 		.expect("the personal org");
 
-	let mut personal_id = 0;
 	// One billing party under each org. The organisation's belongs to the organisation.
 	for (org_uid, name) in [(&personal.uid, "Personal"), (&org.uid, "Someone Else Kft.")] {
 		let id: i64 = sqlx::query_scalar("SELECT id FROM orgs WHERE uid = ?")
@@ -3176,9 +3191,6 @@ async fn the_export_is_stepped_up_and_stops_at_the_personal_org() {
 			.fetch_one(store.read_pool())
 			.await
 			.unwrap();
-		if org_uid == &personal.uid {
-			personal_id = id;
-		}
 		sqlx::query(
 			"INSERT INTO billing_parties
 			 (uid, org_id, kind, name, country, is_default, created_at, updated_at)
@@ -3192,22 +3204,7 @@ async fn the_export_is_stepped_up_and_stops_at_the_personal_org() {
 		.unwrap();
 	}
 
-	// An object body under each org. Erasure blanks the personal one, which is what makes it
-	// personal data — so Art. 15 has to hand back the same rows and no others.
-	for (org_id, note) in [(personal_id, "Personal"), (org.id, "Someone Else Kft.")] {
-		store
-			.object_put(
-				org_id,
-				"invoice.ext",
-				&format!("inv_{note}"),
-				&serde_json::json!({ "note": note }),
-				&[],
-			)
-			.await
-			.unwrap();
-	}
-
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// A token past the step-up window is refused outright.
 	let err = auth
@@ -3226,19 +3223,6 @@ async fn the_export_is_stepped_up_and_stops_at_the_personal_org() {
 	assert_eq!(names, vec!["Personal"], "the organisation's rows are not this subject's data");
 	// Which organisations the person belongs to still is.
 	assert_eq!(doc["orgs"].as_array().unwrap().len(), 2);
-
-	// `body` is a TEXT column and exports verbatim, the way `audit_logs.detail` does.
-	let bodies: Vec<&str> = doc["objects"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.map(|o| o["body"].as_str().unwrap())
-		.collect();
-	assert_eq!(
-		bodies,
-		vec![r#"{"note":"Personal"}"#],
-		"an object under an org the account merely owns"
-	);
 }
 
 /// The contract names an `Auth` handle and there was none — every handler in `mintworks-auth` *was*
@@ -3251,7 +3235,7 @@ async fn the_auth_handle_registers_and_creates_an_org_with_no_http_request() {
 	let (app, store) = setup(&db).await;
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// `Ctx::system` has no IP, so no proof of work is demanded and no IP-keyed bucket is
 	// spent — the framework's own code is not the caller admission control exists for.
@@ -3331,7 +3315,7 @@ async fn a_pending_invitation_discloses_nothing_about_the_address() {
 	let victim = account(&store, "victim@e.st").await;
 	let (org_id, admin_ctx) = org(&store, &admin, "Céges Kft.").await;
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	for email in [victim.email.as_str(), "never-heard-of@e.st"] {
 		auth.add_member(&admin_ctx, email, mintworks_auth::store::Role::Member)
 			.await
@@ -3361,7 +3345,7 @@ async fn a_rejected_currency_creates_no_org() {
 	let db = TmpDb::new("org-currency");
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "owner@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let before = store.orgs_for_account(owner.id).await.unwrap().len();
 	let err = auth
@@ -3399,7 +3383,7 @@ async fn recording_a_consent_does_not_say_whether_the_org_exists() {
 		.await
 		.unwrap();
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let grant = |uid: String| ConsentGrant {
 		kind: LegalKind::EInvoice,
 		version: "1".to_owned(),
@@ -3427,7 +3411,7 @@ async fn record_consent_refuses_an_impersonating_session() {
 	let (app, store) = setup(&db).await;
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	let account = account(&store, "consentimp@e.st").await;
-	let auth = Auth::new(app);
+	let auth = Auth::from_app(&app).unwrap();
 	let grant = ConsentGrant {
 		kind: LegalKind::Tos,
 		version: "1".to_owned(),
@@ -3450,7 +3434,7 @@ async fn withdraw_consent_refuses_an_impersonating_session() {
 	let (app, store) = setup(&db).await;
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	let account = account(&store, "withdrawimp@e.st").await;
-	let auth = Auth::new(app);
+	let auth = Auth::from_app(&app).unwrap();
 	let grant = ConsentGrant {
 		kind: LegalKind::Tos,
 		version: "1".to_owned(),
@@ -3475,7 +3459,7 @@ async fn impersonated_self_service_is_refused() {
 	let db = TmpDb::new("imp-self-service");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "impself@e.st").await;
-	let auth = Auth::new(app);
+	let auth = Auth::from_app(&app).unwrap();
 	let ctx = Ctx { impersonated: true, ..ctx_for(&account) };
 	let org = "org_01HZZZZZZZZZZZZZZZZZZZZZZZ";
 	let key = "key_01HZZZZZZZZZZZZZZZZZZZZZZZ";
@@ -3503,7 +3487,7 @@ async fn refresh_keeps_the_impersonation_claim() {
 	let db = TmpDb::new("imp-refresh");
 	let (app, store) = setup(&db).await;
 	let user = account(&store, "imprefresh@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let LoginOutcome::Signed(tokens) = auth
 		.login(&Ctx::public("test"), &credentials(&user.email, PASSWORD))
 		.await
@@ -3542,7 +3526,7 @@ async fn an_org_scoped_consent_is_listed_and_withdrawn_in_its_own_scope() {
 	let (a, ctx_a) = org(&store, &owner, "A Kft.").await;
 	let (b, ctx_b) = org(&store, &owner, "B Kft.").await;
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let grant = |org: &str| ConsentGrant {
 		kind: LegalKind::EInvoice,
 		version: "1".to_owned(),
@@ -3681,7 +3665,7 @@ async fn the_export_carries_the_login_history_and_no_internals() {
 	let db = TmpDb::new("export-shape");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "subject@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	auth.login(&ip_ctx(), &credentials(&account.email, PASSWORD)).await.unwrap();
 
@@ -3700,7 +3684,12 @@ async fn the_export_carries_the_login_history_and_no_internals() {
 	.unwrap();
 	assert_eq!(named, 2, "LOGIN and PASSWORD_RESET must both carry account_id");
 
-	let export = Auth::new(app.clone()).export_account(&ctx_for(&account)).await.unwrap().1;
+	let export = Auth::from_app(&app)
+		.unwrap()
+		.export_account(&ctx_for(&account))
+		.await
+		.unwrap()
+		.1;
 	let actions: Vec<&str> = export["auditLog"]
 		.as_array()
 		.unwrap()
@@ -3750,7 +3739,7 @@ async fn the_export_names_no_other_account() {
 	let (app, store) = setup(&db).await;
 	let admin = account(&store, "exporter@e.st").await;
 	let invitee = account(&store, "invited@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let org = auth.create_org(&ctx_for(&admin), "Org Kft.", None).await.unwrap();
 	let ctx = Ctx { org_id: Some(org.id), ..ctx_for(&admin) };
@@ -3809,7 +3798,8 @@ async fn a_personal_org_refuses_a_second_member() {
 		.expect("an account is created with its personal org");
 	let personal = store.org_by_uid(&personal.uid).await.unwrap().unwrap();
 
-	let err = Auth::new(app.clone())
+	let err = Auth::from_app(&app)
+		.unwrap()
 		.add_member(
 			&ctx_for(&owner).with_org(personal.id),
 			"intruder@e.st",
@@ -3858,7 +3848,7 @@ async fn activation_is_in_the_subjects_own_audit_history() {
 
 	// The link comes out of the mail the handle queues, rather than `activate::mint` behind
 	// its back: the account is `PENDING`, which is the resend path's hit branch.
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let challenge = pow::issue(&app, "resend-activation").await.unwrap();
 	auth.resend_activation(&ip_ctx(), "fresh@e.st", Some(&solve(&challenge)))
 		.await
@@ -3901,7 +3891,7 @@ async fn a_document_published_in_one_locale_still_gates_every_account() {
 		)
 		.await
 		.unwrap();
-	let me = Auth::new(app.clone()).me(&ctx_for(&english)).await.unwrap();
+	let me = Auth::from_app(&app).unwrap().me(&ctx_for(&english)).await.unwrap();
 	assert!(
 		!me.consents_required.is_empty(),
 		"a kind published in *any* locale must gate; this account owes nothing and has \
@@ -3919,7 +3909,8 @@ async fn registering_in_an_unpublished_locale_falls_back_rather_than_failing() {
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
 
-	Auth::new(app.clone())
+	Auth::from_app(&app)
+		.unwrap()
 		.register(
 			&Ctx::system("test"),
 			&Registration {
@@ -3981,7 +3972,7 @@ async fn step_up_is_reachable_from_behind_the_consent_wall() {
 	let db = TmpDb::new("stepup-consent");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "owes-tos@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	// Published *after* the account was created, so it owes a consent it has not given.
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
@@ -4037,7 +4028,7 @@ async fn owner_can_erase_while_a_new_tos_is_outstanding() {
 	let db = TmpDb::new("owner-erasure-consent");
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "owner-owes@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let org = auth.create_org(&ctx_for(&owner), "Org Kft.", None).await.unwrap();
 
 	// Published after the account was created, so it owes a consent it has not given.
@@ -4079,7 +4070,7 @@ async fn a_refused_invitation_does_not_spend_the_registration_budget() {
 	let outsider = account(&store, "outsider@e.st").await;
 	let (org_id, _) = org(&store, &owner, "Céges Kft.").await;
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let intruder = Ctx { org_id: Some(org_id), ip: Some(PEER.ip()), ..ctx_for(&outsider) };
 	for _ in 0..4 {
 		// `E-CORE-NOTFOUND`, not 403: an org the caller is not a member of does not exist
@@ -4141,7 +4132,7 @@ async fn an_invited_address_registers_with_the_code_and_activation_joins_the_org
 	let (app, store) = setup(&db).await;
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let admin = account(&store, "admin@e.st").await;
 	let (org_id, admin_ctx) = org(&store, &admin, "Céges Kft.").await;
@@ -4184,7 +4175,7 @@ async fn a_failed_invited_join_leaves_the_activation_retryable() {
 	let (app, store) = setup(&db).await;
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let admin = account(&store, "admin@e.st").await;
 	let (org_id, admin_ctx) = org(&store, &admin, "Céges Kft.").await;
@@ -4230,7 +4221,7 @@ async fn bootstrap_operator_invite_makes_the_first_operator_once() {
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
 	app.settings.set("auth.registration", "invite", None).await.unwrap();
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let root = app.store.root_org_id().await.unwrap();
 	let refs = mintworks_core::refs::Refs::from_app(&app).unwrap();
 	let invites = || async { refs.of_org(root, Some("org_invite")).await.unwrap() };
@@ -4272,7 +4263,7 @@ async fn invite_mode_refuses_an_unknown_ref_at_register() {
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
 	app.settings.set("auth.registration", "invite", None).await.unwrap();
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let err = auth
 		.register(&Ctx::system("test"), &signup_with("hopeful@e.st", Some("NOSUCHCODE12")))
@@ -4291,7 +4282,7 @@ async fn closed_mode_refuses_a_bogus_ref_and_creates_no_account() {
 	app.settings.set("auth.registration", "closed", None).await.unwrap();
 	let root = store.root_org_id().await.unwrap();
 	admitting_affiliate(&store, root, "not-an-invite", None).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	for code in ["NOSUCHCODE12", "not-an-invite"] {
 		let err = auth
@@ -4308,7 +4299,7 @@ async fn closed_mode_refuses_a_bogus_ref_and_creates_no_account() {
 async fn the_owner_accepting_an_invite_to_their_org_is_refused() {
 	let db = TmpDb::new("owner-accepts-invite");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let owner = account(&store, "owner@e.st").await;
 	let (org_id, owner_ctx) = org(&store, &owner, "Céges Kft.").await;
 	auth.add_member(&owner_ctx, "owner@e.st", Role::Member).await.unwrap();
@@ -4324,7 +4315,7 @@ async fn the_owner_accepting_an_invite_to_their_org_is_refused() {
 async fn a_revoked_invite_cannot_be_accepted_again() {
 	let db = TmpDb::new("revoked-invite-reuse");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let admin = account(&store, "admin@e.st").await;
 	let invitee = account(&store, "invited@e.st").await;
 	let org = auth.create_org(&ctx_for(&admin), "Org Kft.", None).await.unwrap();
@@ -4348,7 +4339,7 @@ async fn a_revoked_invite_cannot_be_accepted_again() {
 async fn an_invite_with_a_lower_role_does_not_demote_an_admin() {
 	let db = TmpDb::new("invite-no-demote");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let owner = account(&store, "owner@e.st").await;
 	let admin = account(&store, "admin@e.st").await;
 	let org = auth.create_org(&ctx_for(&owner), "Org Kft.", None).await.unwrap();
@@ -4385,7 +4376,7 @@ async fn personal(store: &SqliteStore, account: &mintworks_auth::store::Account)
 async fn invite_only_refuses_signup_refs_from_a_personal_org() {
 	let db = TmpDb::new("invite-personal-refused");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let user = account(&store, "user@e.st").await;
 	let ctx = personal(&store, &user).await;
 	let req = mintworks_core::refs::CreateRef::default();
@@ -4402,7 +4393,7 @@ async fn invite_only_refuses_signup_refs_from_a_personal_org() {
 async fn invite_personal_allows_referral_only_signup() {
 	let db = TmpDb::new("invite-personal-allowed");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	app.settings.set("auth.registration", "invite", None).await.unwrap();
 	app.settings.set("auth.invite_personal", "true", None).await.unwrap();
 	let user = account(&store, "user@e.st").await;
@@ -4442,7 +4433,7 @@ async fn invite_mode_ignores_admits_on_a_user_minted_affiliate_ref() {
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
 	app.settings.set("auth.registration", "invite", None).await.unwrap();
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let admin = account(&store, "admin@e.st").await;
 	let (org_id, _) = org(&store, &admin, "Céges Kft.").await;
 	admitting_affiliate(&store, org_id, "user-minted", None).await;
@@ -4475,7 +4466,7 @@ async fn an_addressed_ref_admits_another_email() {
 	app.settings.set("auth.registration", "invite", None).await.unwrap();
 	let root = store.root_org_id().await.unwrap();
 	admitting_affiliate(&store, root, "addressed", Some("other@e.st")).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	auth.register(&Ctx::system("test"), &signup_with("real@e.st", Some("addressed")))
 		.await
@@ -4498,7 +4489,7 @@ async fn re_registering_a_pending_address_keeps_the_first_ref() {
 	let root = store.root_org_id().await.unwrap();
 	admitting_affiliate(&store, root, "first-ref", None).await;
 	admitting_affiliate(&store, root, "second-ref", None).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	auth.register(&Ctx::system("test"), &signup_with("twice@e.st", Some("first-ref")))
 		.await
@@ -4524,7 +4515,7 @@ async fn re_registering_never_attaches_a_ref_to_a_bare_pending_account() {
 	publish_legal(&store, LegalKind::Privacy, "1").await;
 	let root = store.root_org_id().await.unwrap();
 	admitting_affiliate(&store, root, "stranger-ref", None).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	auth.register(&Ctx::system("test"), &signup_with("bare@e.st", None))
 		.await
@@ -4554,7 +4545,8 @@ async fn the_generic_refs_service_refuses_the_auth_types() {
 		assert_eq!(err.parts(), (StatusCode::UNPROCESSABLE_ENTITY, "E-CORE-REF-TYPE"));
 	}
 	// The auth route mints one.
-	let r = Auth::new(app.clone())
+	let r = Auth::from_app(&app)
+		.unwrap()
 		.create_signup_ref(&admin_ctx, &mintworks_core::refs::CreateRef::default())
 		.await
 		.unwrap();
@@ -4569,7 +4561,7 @@ async fn a_signup_ref_defaults_to_one_use() {
 	let (app, store) = setup(&db).await;
 	let admin = account(&store, "admin@e.st").await;
 	let (_org_id, admin_ctx) = org(&store, &admin, "Céges Kft.").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let refs = mintworks_core::refs::Refs::from_app(&app).unwrap();
 	let of = |ref_type: &str, uses_left| mintworks_core::refs::CreateRef {
 		ref_type: ref_type.to_owned(),
@@ -4595,7 +4587,7 @@ async fn open_registration_does_not_spend_a_coupon() {
 	app.settings.set("auth.registration", "open", None).await.unwrap();
 	let admin = account(&store, "admin@e.st").await;
 	let (_org_id, admin_ctx) = org(&store, &admin, "Céges Kft.").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let refs = mintworks_core::refs::Refs::from_app(&app).unwrap();
 	let req = mintworks_core::refs::CreateRef {
 		ref_type: "coupon".to_owned(),
@@ -4657,7 +4649,7 @@ async fn activation_without_a_password_is_refused() {
 	let (app, store) = setup(&db).await;
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	auth.register(
 		&Ctx::system("test"),
@@ -4697,7 +4689,7 @@ async fn add_member_validates_the_address_the_way_register_does() {
 	let (app, store) = setup(&db).await;
 	let admin = account(&store, "admin@e.st").await;
 	let (_org_id, admin_ctx) = org(&store, &admin, "Céges Kft.").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// One address, not the whole table: `register::tests::validate_rejects_what_it_should` owns
 	// the cases, and what is under test here is that this route reaches the same function.
@@ -4781,7 +4773,7 @@ async fn consent_evidence_is_about_the_text_that_was_presented() {
 		.await
 		.unwrap();
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	// No `?locale=`, but the caller is a signed-in `hu` account.
 	let served = auth.legal_document(&ctx_for(&account), LegalKind::Tos, None).await.unwrap();
 	assert_eq!(served.locale, "hu", "a hu account was served the English text");
@@ -4839,7 +4831,7 @@ async fn an_unpublished_gating_kind_closes_the_gate_rather_than_opening_it() {
 	let db = TmpDb::new("unpublished-gating-kind");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "ungated@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// TOS is published; PRIVACY is published nowhere.
 	publish_legal(&store, LegalKind::Tos, "1").await;
@@ -4897,7 +4889,8 @@ async fn the_legal_route_serves_a_signed_in_caller_their_own_locale() {
 	assert_eq!(body["locale"], "hu", "a signed-in hu account was served the English text");
 
 	// And the evidence `record_consent` stores is about that same text.
-	let stored = Auth::new(app.clone())
+	let stored = Auth::from_app(&app)
+		.unwrap()
 		.record_consent(
 			&ctx_for(&account),
 			&ConsentGrant {
@@ -4938,7 +4931,7 @@ async fn step_up_and_switch_org_rotate_both_cookies() {
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "cookie@e.st").await;
 	gate_satisfied(&store, &account).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let org = auth.create_org(&ctx_for(&account), "Org", None).await.unwrap();
 
 	let router = mintworks_auth::routes::authenticated()
@@ -4990,7 +4983,8 @@ async fn a_refresh_after_switch_org_or_step_up_keeps_them() {
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "rotate@e.st").await;
 	gate_satisfied(&store, &account).await;
-	let org = Auth::new(app.clone())
+	let org = Auth::from_app(&app)
+		.unwrap()
 		.create_org(&ctx_for(&account), "Org", None)
 		.await
 		.unwrap();
@@ -5095,7 +5089,8 @@ async fn switch_org_keeps_ses() {
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "switch-ses@e.st").await;
 	gate_satisfied(&store, &account).await;
-	let org = Auth::new(app.clone())
+	let org = Auth::from_app(&app)
+		.unwrap()
 		.create_org(&ctx_for(&account), "Org", None)
 		.await
 		.unwrap();
@@ -5158,7 +5153,8 @@ async fn erasure_clears_the_address_out_of_failed_email_jobs() {
 	.unwrap()
 	.unwrap();
 
-	Auth::new(app.clone())
+	Auth::from_app(&app)
+		.unwrap()
 		.erase_account(&ctx_for(&account), &account.email)
 		.await
 		.unwrap();
@@ -5211,7 +5207,8 @@ async fn erasure_survives_an_already_completed_email_job() {
 		.unwrap()
 		.unwrap();
 
-	Auth::new(app.clone())
+	Auth::from_app(&app)
+		.unwrap()
 		.erase_account(&ctx_for(&account), &account.email)
 		.await
 		.unwrap();
@@ -5275,7 +5272,7 @@ async fn publishing_the_legal_documents_is_what_makes_registration_possible() {
 
 	let db = TmpDb::new("publish-legal");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let registration = |kind_version: &str| Registration {
 		email: "first@e.st".to_owned(),
@@ -5383,7 +5380,7 @@ async fn publishing_the_legal_documents_is_what_makes_registration_possible() {
 async fn switching_to_someone_elses_org_does_not_confirm_it_exists() {
 	let db = TmpDb::new("switch-notfound");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let mine = account(&store, "mine@e.st").await;
 	let theirs = account(&store, "theirs@e.st").await;
@@ -5411,7 +5408,7 @@ async fn switching_to_someone_elses_org_does_not_confirm_it_exists() {
 async fn switching_into_an_org_held_only_through_an_ancestor_is_allowed() {
 	let db = TmpDb::new("switch-ancestor");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let boss = account(&store, "boss@e.st").await;
 	let staff = account(&store, "staff@e.st").await;
@@ -5448,7 +5445,7 @@ async fn switching_into_an_org_held_only_through_an_ancestor_is_allowed() {
 async fn refresh_keeps_an_org_held_only_through_an_ancestor() {
 	let db = TmpDb::new("refresh-ancestor-org");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let boss = account(&store, "anc-boss@e.st").await;
 	let staff = account(&store, "anc-staff@e.st").await;
@@ -5557,7 +5554,7 @@ async fn the_export_resolves_a_stornos_original_invoice() {
 		.unwrap();
 	}
 
-	let doc = Auth::new(app.clone()).export_account(&ctx_for(&owner)).await.unwrap().1;
+	let doc = Auth::from_app(&app).unwrap().export_account(&ctx_for(&owner)).await.unwrap().1;
 	let invoices = doc["invoices"].as_array().unwrap();
 	let of = |uid: &str| {
 		invoices
@@ -5584,7 +5581,7 @@ async fn the_export_resolves_a_stornos_original_invoice() {
 async fn an_unpublished_legal_document_answers_the_registered_not_found_code() {
 	let db = TmpDb::new("legal-notfound");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app);
+	let auth = Auth::from_app(&app).unwrap();
 	let ctx = Ctx::system("test");
 
 	let err = auth.legal_document(&ctx, LegalKind::Tos, None).await.unwrap_err();
@@ -5608,7 +5605,7 @@ async fn an_org_name_is_bounded() {
 	let db = TmpDb::new("org-name-bound");
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "owner@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// Characters, not bytes: a 200-character Hungarian name is legal and is multi-byte.
 	let legal = "á".repeat(200);
@@ -5619,7 +5616,7 @@ async fn an_org_name_is_bounded() {
 	assert!(auth.create_org(&ctx_for(&owner), &too_long, None).await.is_err());
 
 	let admin_ctx = Ctx { org_id: Some(org.id), ..ctx_for(&owner) };
-	let patch = mintworks_auth::org::OrgPatch {
+	let patch = mintworks_auth::OrgPatch {
 		name: Some(too_long),
 		billing_currency: Patch::Undefined,
 		slug: Patch::Undefined,
@@ -5667,7 +5664,7 @@ async fn closing_registration_refuses_signups_and_leaves_login_up() {
 	let existing = account(&store, "already@e.st").await;
 	app.settings.set("auth.registration", "closed", None).await.unwrap();
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let ctx = Ctx::system("test");
 	// No proof of work and no consents: the mode is checked before any of that, so a closed
 	// deployment spends nothing on a signup it will refuse.
@@ -5830,7 +5827,7 @@ async fn a_second_factor_guess_draws_from_the_accounts_own_budget() {
 		let (app, store) = setup(&db).await;
 		let account = account(&store, "totpbudget@e.st").await;
 		let secret = enrol_real_totp(&app, &account).await;
-		let auth = Auth::new(app.clone());
+		let auth = Auth::from_app(&app).unwrap();
 		let ctx = ip_ctx();
 
 		// Far outside `SKEW_STEPS`, so it is deterministically wrong rather than 1-in-a-million.
@@ -6111,7 +6108,7 @@ async fn a_recovery_code_completes_a_reset_but_not_a_password_change() {
 	let db = TmpDb::new("recovery-reset");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "recovery@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	// Enrol for real, keeping the codes `confirm_totp` prints once and never again.
 	let enrolment = auth.enrol_totp(&ctx_for(&account)).await.unwrap();
@@ -6163,7 +6160,7 @@ async fn a_recovery_code_completes_a_reset_but_not_a_password_change() {
 async fn suspending_an_account_kills_its_live_tokens_at_once() {
 	let db = TmpDb::new("revoke-suspend");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let user = account(&store, "suspendme@e.st").await;
 	let router = mintworks_auth::routes::authenticated()
 		.layer(axum::Extension(app.clone()))
@@ -6218,7 +6215,7 @@ async fn suspending_an_account_kills_its_live_tokens_at_once() {
 async fn revoking_tokens_leaves_the_password_working() {
 	let db = TmpDb::new("revoke-tokens");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let user = account(&store, "revokeme@e.st").await;
 	let router = mintworks_auth::routes::authenticated()
 		.layer(axum::Extension(app.clone()))
@@ -6259,7 +6256,7 @@ async fn revoking_tokens_leaves_the_password_working() {
 async fn the_status_lever_refuses_every_transition_nothing_recovers() {
 	let db = TmpDb::new("status-lever");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let op = Ctx::system("admin");
 
 	// Anything but `Active` here means "never activated": `unactivate` clears `activated_at`,
@@ -6314,7 +6311,7 @@ async fn the_status_lever_refuses_every_transition_nothing_recovers() {
 async fn publishing_a_document_is_visible_to_the_consent_gate_immediately() {
 	let db = TmpDb::new("publish-invalidates-gate");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let user = account(&store, "gated@e.st").await;
 
 	for kind in [LegalKind::Tos, LegalKind::Privacy] {
@@ -6364,7 +6361,7 @@ async fn an_orgs_billing_currency_is_set_in_the_call_that_creates_it() {
 	let db = TmpDb::new("org-currency-atomic");
 	let (app, store) = setup(&db).await;
 	let owner = account(&store, "currency-owner@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let eur = CurrencyCode::parse("EUR").unwrap();
 	// HUF alone is enabled; an operator enables the rest.
 	sqlx::query(
@@ -6391,7 +6388,7 @@ async fn an_orgs_billing_currency_is_set_in_the_call_that_creates_it() {
 async fn a_consent_against_another_locales_wording_does_not_satisfy_the_gate() {
 	let db = TmpDb::new("consent-sha");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let user = account(&store, "locale@e.st").await;
 	assert_eq!(user.locale, "hu");
 
@@ -6449,7 +6446,7 @@ async fn a_refresh_token_cannot_renew_a_session_past_its_absolute_cap() {
 	let db = TmpDb::new("refresh-session-cap");
 	let (app, store) = setup(&db).await;
 	let user = account(&store, "forever@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let LoginOutcome::Signed(tokens) = auth
 		.login(&Ctx::public("test"), &credentials(&user.email, PASSWORD))
@@ -6505,7 +6502,7 @@ async fn a_gating_consent_cannot_be_scoped_to_an_org() {
 		.await
 		.unwrap();
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let grant = |kind, org: Option<String>| ConsentGrant {
 		kind,
 		version: "1".to_owned(),
@@ -6596,7 +6593,8 @@ async fn the_export_renders_money_and_quantity_as_strings() {
 	.await
 	.unwrap();
 
-	let (_subject, doc) = Auth::new(app).export_account(&ctx_for(&subject)).await.unwrap();
+	let (_subject, doc) =
+		Auth::from_app(&app).unwrap().export_account(&ctx_for(&subject)).await.unwrap();
 
 	assert_eq!(
 		doc["invoices"][0]["gross"],
@@ -6652,7 +6650,8 @@ async fn the_export_names_an_organisation_the_subject_only_belongs_to() {
 		.unwrap();
 	store.accept_membership(org.id, member.id, Timestamp::now()).await.unwrap();
 
-	let (_subject, doc) = Auth::new(app).export_account(&ctx_for(&member)).await.unwrap();
+	let (_subject, doc) =
+		Auth::from_app(&app).unwrap().export_account(&ctx_for(&member)).await.unwrap();
 
 	let named = doc["orgs"]
 		.as_array()
@@ -6674,7 +6673,7 @@ async fn the_export_names_an_organisation_the_subject_only_belongs_to() {
 async fn register_answers_alike_when_the_mail_queue_is_broken() {
 	let db = TmpDb::new("register-broken-queue");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	for kind in [LegalKind::Tos, LegalKind::Privacy] {
 		publish_legal(&store, kind.clone(), "1").await;
 	}
@@ -6713,7 +6712,7 @@ async fn register_answers_alike_when_the_mail_queue_is_broken() {
 async fn the_silent_routes_answer_alike_when_the_mail_queue_is_broken() {
 	let db = TmpDb::new("silent-routes-broken-queue");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let live = account(&store, "live@e.st").await;
 	let invitee = account(&store, "invitee@e.st").await;
 	store.set_account_status(invitee.id, AccountStatus::Pending).await.unwrap();
@@ -6750,7 +6749,7 @@ async fn add_member_does_not_leak_an_address_that_appeared_mid_flight() {
 	store.accept_membership(org.id, owner.id, Timestamp::now()).await.unwrap();
 	let ctx = Ctx { org_id: Some(org.id), ..ctx_for(&owner) };
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let role = mintworks_auth::store::Role::Member;
 	let (first, second) = tokio::join!(
 		auth.add_member(&ctx, "newcomer@e.st", role),
@@ -6768,7 +6767,7 @@ async fn a_refresh_token_is_not_an_access_token() {
 	let db = TmpDb::new("refresh-not-access");
 	let (app, store) = setup(&db).await;
 	let account = account(&store, "typ@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let LoginOutcome::Signed(tokens) = auth
 		.login(&Ctx::public("test"), &credentials(&account.email, PASSWORD))
 		.await
@@ -6955,7 +6954,7 @@ async fn a_member_cannot_see_or_revoke_another_members_api_key() {
 	let a_uid = rows.iter().find(|k| k.account_id == a.id).unwrap().uid.clone();
 	let b_uid = rows.iter().find(|k| k.account_id == b.id).unwrap().uid.clone();
 
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a_ctx = ctx_for(&a).with_org(shared.id);
 	let b_ctx = ctx_for(&b).with_org(shared.id);
 
@@ -7349,12 +7348,12 @@ async fn create_api_key_validates_every_input_and_the_cap() {
 		.expect("an account is created with a personal org");
 	let org_id = store.org_by_uid(&personal.uid).await.unwrap().unwrap().id;
 	let ctx = Ctx { org_id: Some(org_id), ..ctx_for(&owner) };
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 
 	let reject = |scopes: &[&str], expires_at: Option<Timestamp>| {
 		let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
 		let ctx = ctx.clone();
-		let auth = Auth::new(app.clone());
+		let auth = Auth::from_app(&app).unwrap();
 		async move { auth.create_api_key(&ctx, "CI", &scopes, expires_at).await }
 	};
 
@@ -7418,7 +7417,8 @@ async fn revoking_a_key_is_consent_exempt_but_minting_is_not() {
 		.expect("an account is created with a personal org");
 	let org_id = store.org_by_uid(&personal.uid).await.unwrap().unwrap().id;
 	let ctx = Ctx { org_id: Some(org_id), ..ctx_for(&account) };
-	let minted = Auth::new(app.clone())
+	let minted = Auth::from_app(&app)
+		.unwrap()
 		.create_api_key(&ctx, "CI", &["invoice:read".to_owned()], None)
 		.await
 		.unwrap();
@@ -7514,7 +7514,7 @@ async fn an_expired_key_leaves_the_org_listing() {
 		.await
 		.unwrap();
 
-	let listed = Auth::new(app.clone()).list_api_keys(&ctx).await.unwrap();
+	let listed = Auth::from_app(&app).unwrap().list_api_keys(&ctx).await.unwrap();
 	assert_eq!(listed.len(), 1, "an expired key stayed in the listing: {listed:?}");
 	assert_eq!(listed[0].prefix, "11111111");
 }
@@ -7543,7 +7543,8 @@ async fn begin_passkey_registration_refuses_at_the_cap() {
 		.unwrap();
 	app.settings.set("auth.webauthn_max", "1", None).await.unwrap();
 
-	let err = Auth::new(app.clone())
+	let err = Auth::from_app(&app)
+		.unwrap()
 		.begin_passkey_registration(&ctx_for(&account))
 		.await
 		.unwrap_err();
@@ -7664,7 +7665,7 @@ async fn an_app_ref_type_admits_only_in_open_mode() {
 		publish_legal(&store, LegalKind::Tos, "1").await;
 		publish_legal(&store, LegalKind::Privacy, "1").await;
 		app.settings.set("auth.registration", mode, None).await.unwrap();
-		let auth = Auth::new(app.clone());
+		let auth = Auth::from_app(&app).unwrap();
 		let admin = account(&store, "teacher@e.st").await;
 		let (org_id, _) = org(&store, &admin, "Iskola").await;
 		for (code, admits) in [("teach-yes", true), ("teach-no", false)] {
@@ -7726,7 +7727,7 @@ async fn app_roles_setup(db: &TmpDb) -> (App, SqliteStore) {
 			.scope(Scope::Account)
 			.user_writable(),
 	];
-	let roles = mintworks_auth::org::MemberRoles(
+	let roles = mintworks_auth::MemberRoles(
 		[("teacher".to_owned(), Role::Admin), ("student".to_owned(), Role::Member)].into(),
 	);
 	setup_with(db, AppBuilder::new().settings(KEYS).extension(roles)).await
@@ -7822,7 +7823,7 @@ async fn an_account_writes_only_the_settings_declared_user_writable() {
 	let db = TmpDb::new("account-setting");
 	let (app, store) = app_roles_setup(&db).await;
 	let a = account(&store, "a@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let me = ctx_for(&a);
 	let dark = serde_json::json!("dark");
 
@@ -7846,7 +7847,7 @@ async fn account_settings_are_exported_and_erased() {
 	let db = TmpDb::new("account-setting-gdpr");
 	let (app, store) = app_roles_setup(&db).await;
 	let a = account(&store, "a@e.st").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let me = ctx_for(&a);
 	auth.set_account_setting(&me, "app.rw", Some(&serde_json::json!("dark")))
 		.await
@@ -7868,7 +7869,7 @@ async fn account_settings_are_exported_and_erased() {
 
 /// `app_roles_setup` plus one declared account role, `teacher`.
 async fn account_roles_setup(db: &TmpDb) -> (App, SqliteStore) {
-	let roles = mintworks_auth::org::AccountRoles(["teacher".to_owned()].into());
+	let roles = mintworks_auth::AccountRoles(["teacher".to_owned()].into());
 	setup_with(db, AppBuilder::new().extension(roles)).await
 }
 
@@ -7898,7 +7899,7 @@ async fn role_audits(store: &SqliteStore) -> Vec<(String, String)> {
 async fn an_account_role_is_granted_only_by_an_operator_or_system_and_audits_only_a_change() {
 	let db = TmpDb::new("account-role-grant");
 	let (app, store) = account_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "a@e.st").await;
 	let boss = account(&store, "boss@e.st").await;
 	let op = make_operator(&store, &boss).await;
@@ -7969,7 +7970,7 @@ async fn a_role_invite_grants_the_account_role_at_activation() {
 	let (app, store) = account_roles_setup(&db).await;
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let boss = account(&store, "boss@e.st").await;
 	let op = make_operator(&store, &boss).await;
 	let a = account(&store, "a@e.st").await;
@@ -8064,7 +8065,7 @@ async fn a_demoted_operators_role_invite_grants_nothing() {
 	let (app, store) = account_roles_setup(&db).await;
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let boss = account(&store, "boss@e.st").await;
 	let op = make_operator(&store, &boss).await;
 	app.settings.set("auth.registration", "closed", None).await.unwrap();
@@ -8160,7 +8161,7 @@ async fn app_roles_show_in_login_and_me_and_go_on_revoke() {
 	}
 	let db = TmpDb::new("account-role-wire");
 	let (app, store) = account_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "a@e.st").await;
 	let sys = Ctx::system("test");
 	assert!(login(&auth).await.is_empty());
@@ -8178,7 +8179,7 @@ async fn app_roles_show_in_login_and_me_and_go_on_revoke() {
 async fn account_roles_are_exported_and_erased() {
 	let db = TmpDb::new("account-role-gdpr");
 	let (app, store) = account_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "a@e.st").await;
 	let me = ctx_for(&a);
 	auth.set_account_role(&Ctx::system("test"), &a.uid, "teacher", true)
@@ -8201,10 +8202,10 @@ async fn account_roles_are_exported_and_erased() {
 
 #[tokio::test]
 async fn a_plain_admin_code_clears_a_students_label() {
-	use mintworks_auth::org::InviteCodeOpts;
+	use mintworks_auth::InviteCodeOpts;
 	let db = TmpDb::new("promote-clears-label");
 	let (app, store) = app_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "a@e.st").await;
 	let b = account(&store, "b@e.st").await;
 	let (school_id, _) = org(&store, &a, "School").await;
@@ -8225,10 +8226,10 @@ async fn a_plain_admin_code_clears_a_students_label() {
 
 #[tokio::test]
 async fn class_codes_and_app_roles_label_and_filter_members() {
-	use mintworks_auth::org::InviteCodeOpts;
+	use mintworks_auth::InviteCodeOpts;
 	let db = TmpDb::new("app-roles");
 	let (app, store) = app_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "a@e.st").await;
 	let b = account(&store, "b@e.st").await;
 	let c = account(&store, "c@e.st").await;
@@ -8308,7 +8309,7 @@ async fn class_codes_and_app_roles_label_and_filter_members() {
 async fn demote_clears_app_role() {
 	let db = TmpDb::new("demote-app-role");
 	let (app, store) = app_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "a@e.st").await;
 	let b = account(&store, "b@e.st").await;
 	let (school_id, owner) = org(&store, &a, "School").await;
@@ -8330,10 +8331,10 @@ async fn demote_clears_app_role() {
 
 #[tokio::test]
 async fn an_invite_code_refuses_a_role_and_app_role_of_different_ranks() {
-	use mintworks_auth::org::InviteCodeOpts;
+	use mintworks_auth::InviteCodeOpts;
 	let db = TmpDb::new("code-rank-mismatch");
 	let (app, store) = app_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "a@e.st").await;
 	let (school_id, me) = org(&store, &a, "School").await;
 	let school = org_uid(&store, school_id).await;
@@ -8350,10 +8351,10 @@ async fn an_invite_code_refuses_a_role_and_app_role_of_different_ranks() {
 
 #[tokio::test]
 async fn admin_invite_code_needs_bounds() {
-	use mintworks_auth::org::InviteCodeOpts;
+	use mintworks_auth::InviteCodeOpts;
 	let db = TmpDb::new("admin-code-bounds");
 	let (app, store) = app_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "a@e.st").await;
 	let (school_id, _) = org(&store, &a, "School").await;
 	let school = org_uid(&store, school_id).await;
@@ -8381,10 +8382,10 @@ async fn admin_invite_code_needs_bounds() {
 
 #[tokio::test]
 async fn an_admin_invite_code_cannot_outlive_the_invite_ttl() {
-	use mintworks_auth::org::InviteCodeOpts;
+	use mintworks_auth::InviteCodeOpts;
 	let db = TmpDb::new("admin-code-ttl");
 	let (app, store) = app_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "a@e.st").await;
 	let (school_id, me) = org(&store, &a, "School").await;
 	let school = org_uid(&store, school_id).await;
@@ -8413,7 +8414,7 @@ async fn a_key_reaches_only_the_org_it_is_bound_to() {
 	use mintworks_core::settings::read_scoped;
 	let db = TmpDb::new("key-org-bound");
 	let (app, store) = app_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let owner = account(&store, "o@e.st").await;
 	let (a, _) = org(&store, &owner, "A").await;
 	let (b, _) = org(&store, &owner, "B").await;
@@ -8422,7 +8423,7 @@ async fn a_key_reaches_only_the_org_it_is_bound_to() {
 		org_id: Some(a),
 		..ctx_for(&owner)
 	};
-	let blobs = Blobs::new(&app);
+	let blobs = Blobs::from_app(&app).unwrap();
 
 	let b_uid = org_uid(&store, b).await;
 	let err = auth.members_in(&key, Some(&b_uid)).await.unwrap_err();
@@ -8456,7 +8457,7 @@ async fn assert_outside_b(
 	m: &mintworks_auth::store::Account,
 	code: &str,
 ) {
-	use mintworks_auth::org::InviteCodeOpts;
+	use mintworks_auth::InviteCodeOpts;
 	let opts = InviteCodeOpts::default();
 	let codes = [
 		auth.create_invite_code(caller, b, &opts).await.map(|_| ()).unwrap_err(),
@@ -8481,7 +8482,7 @@ async fn assert_outside_b(
 async fn org_admin_auth_calls_hide_a_foreign_org_and_refuse_a_member() {
 	let db = TmpDb::new("org-admin-cross-org");
 	let (app, store) = app_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let owner = account(&store, "o@e.st").await;
 	let (b, _) = org(&store, &owner, "B").await;
 	let b_uid = org_uid(&store, b).await;
@@ -8504,7 +8505,7 @@ async fn org_admin_auth_calls_hide_a_foreign_org_and_refuse_a_member() {
 async fn org_peers_lists_one_app_role_to_members_only() {
 	let db = TmpDb::new("org-peers");
 	let (app, store) = app_roles_setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let owner = account(&store, "o@e.st").await;
 	let (school_id, _) = org(&store, &owner, "School").await;
 	let school = org_uid(&store, school_id).await;
@@ -8592,7 +8593,7 @@ async fn a_member_cannot_claim_another_accounts_hold() {
 	let (b, admin) = org(&store, &owner, "B").await;
 	store.put_membership(b, m.id, Role::Member).await.unwrap();
 	store.accept_membership(b, m.id, Timestamp::now()).await.unwrap();
-	let blobs = Blobs::new(&app);
+	let blobs = Blobs::from_app(&app).unwrap();
 	let uid = blobs.put(&admin, b, "x".into(), "text/plain", None).await.unwrap();
 	let member = ctx_for(&m);
 
@@ -8606,10 +8607,10 @@ async fn a_member_cannot_claim_another_accounts_hold() {
 
 #[tokio::test]
 async fn handles_are_unique_self_service_and_operator_moderated() {
-	use mintworks_auth::account::AccountPatch;
+	use mintworks_auth::AccountPatch;
 	let db = TmpDb::new("handles");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "a@e.st").await;
 	let b = account(&store, "b@e.st").await;
 	let set = |h: &str| AccountPatch { handle: Patch::Value(h.to_owned()), ..Default::default() };
@@ -8644,10 +8645,10 @@ async fn handles_are_unique_self_service_and_operator_moderated() {
 
 #[tokio::test]
 async fn an_account_sets_its_own_name_and_locale() {
-	use mintworks_auth::account::AccountPatch;
+	use mintworks_auth::AccountPatch;
 	let db = TmpDb::new("account-profile");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "profile@e.st").await;
 
 	let both = AccountPatch {
@@ -8682,7 +8683,7 @@ async fn an_account_sets_its_own_name_and_locale() {
 async fn org_by_slug_finds_only_an_active_shared_org() {
 	let db = TmpDb::new("org-by-slug");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app);
+	let auth = Auth::from_app(&app).unwrap();
 	let owner = account(&store, "slug@e.st").await;
 	let root = store.root_org_id().await.unwrap();
 	let shared = store.create_org(OrgKind::Shared, root, "Club", owner.id, None).await.unwrap();
@@ -8792,7 +8793,7 @@ async fn an_activation_token_check_spends_nothing() {
 	let (app, store) = setup(&db).await;
 	publish_legal(&store, LegalKind::Tos, "1").await;
 	publish_legal(&store, LegalKind::Privacy, "1").await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let sys = Ctx::system("test");
 
 	auth.register(&sys, &signup_with("new@e.st", None)).await.unwrap();
@@ -8851,7 +8852,8 @@ async fn a_reset_token_check_reports_the_second_factor() {
 		check(token.clone()).await,
 		(StatusCode::OK, serde_json::json!({ "totpRequired": false }))
 	);
-	Auth::new(app.clone())
+	Auth::from_app(&app)
+		.unwrap()
 		.reset_password(&ip_ctx(), &token, None, None, "a-new-password-1".to_owned())
 		.await
 		.unwrap();
@@ -8870,7 +8872,7 @@ async fn a_reset_token_check_reports_the_second_factor() {
 async fn an_account_cannot_own_more_orgs_than_the_limit() {
 	let db = TmpDb::new("org-limit");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let owner = account(&store, "owner@e.st").await;
 	let other = account(&store, "other@e.st").await;
 	app.settings.set("auth.max_orgs_per_account", "1", None).await.unwrap();
@@ -8887,7 +8889,7 @@ async fn an_account_cannot_own_more_orgs_than_the_limit() {
 async fn account_lookup_is_operator_only_and_exact() {
 	let db = TmpDb::new("account-lookup");
 	let (app, store) = setup(&db).await;
-	let auth = Auth::new(app.clone());
+	let auth = Auth::from_app(&app).unwrap();
 	let a = account(&store, "upper@x.hu").await;
 	let sys = Ctx::system("test");
 

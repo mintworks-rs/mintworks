@@ -2,12 +2,12 @@
 //! `llm::` — `mintworks-llm` for script.
 //!
 //! Compiled into every `ai` build; without `app.feature("llm")` the `LlmState` extension is
-//! absent and a call fails `E-LLM-CONFIG`, the same gate `invoices::` has without `invoice`.
+//! absent and a call fails `E-LLM-CONFIG`, the same gate `invoice::` has without `invoice`.
 
 use std::sync::Arc;
 
 use mintworks_core::error::{Error, StatusCode};
-use mintworks_llm::{CallSpec, ChatRequest, Llm, Message, Prompts, Tool, service::E_CONFIG};
+use mintworks_llm::{CallSpec, ChatRequest, E_CONFIG, Llm, Message, Prompts, Tool};
 use rune::{ContextError, Module, Value, runtime::Ref};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -130,7 +130,7 @@ async fn complete(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
 		run: args.run,
 		prefer: args.prefer,
 	};
-	let done = Llm::new(app).complete(&ctx, &spec).await.map_err(ScriptError)?;
+	let done = Llm::from_app(&app)?.complete(&ctx, &spec).await.map_err(ScriptError)?;
 
 	let tool_calls: Vec<Json> = done
 		.tool_calls

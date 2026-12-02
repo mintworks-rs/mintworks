@@ -235,7 +235,7 @@ async fn setup(db: &TmpDb) -> (App, Invoices, SqliteStore) {
 		.await
 		.unwrap();
 
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	(app, invoices, store)
 }
 
@@ -467,7 +467,7 @@ async fn the_cursor_is_a_uid_and_pages() {
 
 /// `amount_in` returned `(Money, CurrencyCode)` and both callers kept only `.0`, so a refund
 /// posted as `{"amount":"10.00","currency":"EUR"}` against a HUF payment gave back 10.00 **HUF**
-/// and answered 200. `E-PAY-CURRENCY` is in the registry for exactly this.
+/// and answered 200. `E-BILLING-CURRENCY` is in the registry for exactly this.
 #[tokio::test]
 async fn a_declared_currency_that_does_not_match_is_refused() {
 	let db = TmpDb::new("wire-currency");
@@ -504,7 +504,7 @@ async fn a_declared_currency_that_does_not_match_is_refused() {
 	)
 	.await;
 	assert_eq!(status, StatusCode::BAD_REQUEST);
-	assert_eq!(err_code(&body), "E-PAY-CURRENCY");
+	assert_eq!(err_code(&body), "E-BILLING-CURRENCY");
 
 	let (status, body) = call(
 		&r,
@@ -515,7 +515,7 @@ async fn a_declared_currency_that_does_not_match_is_refused() {
 	)
 	.await;
 	assert_eq!(status, StatusCode::BAD_REQUEST);
-	assert_eq!(err_code(&body), "E-PAY-CURRENCY");
+	assert_eq!(err_code(&body), "E-BILLING-CURRENCY");
 
 	// The invoice was never touched by either.
 	assert_eq!(store.invoice_by_id(inv.id).await.unwrap().unwrap().paid_amount, Money::ZERO);
@@ -582,7 +582,7 @@ async fn a_return_url_outside_the_base_url_is_refused() {
 		)
 		.await;
 		assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
-		assert_eq!(err_code(&body), "E-PAY-RETURN-URL", "{bad}");
+		assert_eq!(err_code(&body), "E-BILLING-RETURN-URL", "{bad}");
 	}
 
 	// And the guard is not over-tightened: a path, a query and a fragment are all under it.

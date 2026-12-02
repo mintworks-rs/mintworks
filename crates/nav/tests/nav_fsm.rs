@@ -54,7 +54,7 @@ const ORG: i64 = 1;
 const SELLER: i64 = 1;
 
 /// A seller minted on the SHARED org [`ORG`] rather than on root.
-const TENANT: i64 = 2;
+const ORG_SELLER: i64 = 2;
 
 /// The root org, after `setup` renumbers it. The seller belongs to the *root* because the
 /// ctx-less NAV paths resolve it through `auth::deployment_seller`, which walks up from there.
@@ -198,9 +198,9 @@ fn seller_version() -> SellerVersionPatch {
 	}
 }
 
-/// Seeds [`TENANT`] with no NAV connection and account 1 its org's Admin; returns the version it
-/// published.
-async fn tenant(store: &SqliteStore) -> i64 {
+/// Seeds [`ORG_SELLER`] with no NAV connection and account 1 its org's Admin; returns the
+/// version it published.
+async fn org_seller(store: &SqliteStore) -> i64 {
 	sqlx::query(
 		"INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
 		 VALUES (?, 1, 'ADMIN', 0, 0)",
@@ -209,14 +209,19 @@ async fn tenant(store: &SqliteStore) -> i64 {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
-	let seller =
-		Seller { id: TENANT, org_id: ORG, nav_login: None, series_code: "T".into(), ..seller() };
+	let seller = Seller {
+		id: ORG_SELLER,
+		org_id: ORG,
+		nav_login: None,
+		series_code: "T".into(),
+		..seller()
+	};
 	seed_seller(store, &seller, &seller_version()).await;
-	store.current_seller_version(TENANT).await.unwrap().unwrap().seller_ver
+	store.current_seller_version(ORG_SELLER).await.unwrap().unwrap().seller_ver
 }
 
 /// Account 1 acting in [`ORG`] with a freshly presented credential.
-fn tenant_admin() -> Ctx {
+fn org_admin() -> Ctx {
 	let mut ctx = Ctx::system("test").with_org(ORG);
 	ctx.actor = mintworks_core::ctx::Actor::User { account_id: 1 };
 	ctx.auth_at = Some(Timestamp::now().0);
@@ -325,16 +330,32 @@ fn issue_input(invoice_id: i64, net: i64, issued_at: i64) -> IssueInvoice {
 	}
 }
 
-/// A stand-in `invoice_documents.sha256`, stored lowercase as `pdf::run` writes it.
+/// A stand-in rendered PDF's `blobs.sha256`, stored lowercase as `pdf::run` writes it.
 const PDF_SHA256: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
 /// The `invoice_documents` row `job::report` requires of an electronic filing.
 async fn put_pdf(store: &SqliteStore, invoice: &Invoice) {
+	use mintworks_core::store::{Blob, CoreStore};
+	let blob = mintworks_core::ids::BlobId::generate();
+	let row = Blob {
+		id: 0,
+		uid: blob.clone(),
+		org_id: invoice.org_id,
+		sha256: PDF_SHA256.into(),
+		mime: "application/pdf".into(),
+		size: 1024,
+		name: None,
+		created_by: None,
+		created_at: Timestamp(0),
+		unref_at: None,
+	};
+	store.blob_insert(&row, i64::MAX).await.unwrap().unwrap();
 	let doc = InvoiceDocument {
 		invoice_id: invoice.id,
 		kind: "PDF".into(),
-		sha256: PDF_SHA256.into(),
-		bytes: 1024,
+		blob,
+		sha256: String::new(),
+		bytes: 0,
 		template_version: "test".into(),
 		rendered_at: Timestamp::now(),
 	};
@@ -942,7 +963,7 @@ async fn a_cancel_beating_assembly_makes_the_claim_stand_down() {
 	let (app, store) = setup(&db).await;
 	app.settings.set("nav.batch_max", "10", None).await.unwrap();
 	let (cancelled, other) = (issue(&store).await, issue(&store).await);
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 
 	nav.cancel_filing(&operator(), cancelled.uid.as_str()).await.unwrap();
 
@@ -964,7 +985,7 @@ async fn a_cancel_racing_the_first_post_has_one_loser() {
 	let db = TmpDb::new("cancel-post");
 	let (app, store) = setup(&db).await;
 	let (posted, cancelled, kept) = (issue(&store).await, issue(&store).await, issue(&store).await);
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 
 	post(&store, &[&posted]).await;
 	let err = nav.cancel_filing(&operator(), posted.uid.as_str()).await.unwrap_err();
@@ -1137,7 +1158,7 @@ async fn a_held_filing_keeps_the_alert_on_until_a_person_acts() {
 	assert_eq!(enqueued(&store, KIND_NAV_RECONCILE).await, 0);
 	assert_eq!(alert_count(&app, "A-NAV-REJECTED").await, 1);
 
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	nav.confirm_not_filed(&operator(), invoice.uid.as_str(), "checked")
 		.await
 		.unwrap();
@@ -1254,7 +1275,7 @@ async fn a_reopened_filing_with_history_is_filed_again() {
 		.await
 		.expect_err("a spent id is an error");
 
-	let (nav, op, uid) = (Nav::new(app.clone()), operator(), invoice.uid.as_str());
+	let (nav, op, uid) = (Nav::from_app(&app).unwrap(), operator(), invoice.uid.as_str());
 	let seller = store.seller_by_id(SELLER).await.unwrap().unwrap();
 	nav.release_seller_hold(&op, seller.uid.as_str()).await.unwrap();
 	nav.cancel_filing(&op, uid).await.unwrap();
@@ -1308,7 +1329,8 @@ async fn an_invoice_over_the_byte_budget_stops_before_the_token() {
 	assert_eq!(parked.state, BatchState::Claimed);
 	assert_eq!(parked.error_code.as_deref(), Some(E_NAV_OVERSIZE));
 	assert!(requests(&server, "tokenExchange").await.is_empty());
-	Nav::new(app.clone())
+	Nav::from_app(&app)
+		.unwrap()
 		.cancel_filing(&operator(), invoice.uid.as_str())
 		.await
 		.unwrap();
@@ -1476,11 +1498,11 @@ async fn number_not_unique_holds_one_row_while_its_batch_closes() {
 }
 
 #[tokio::test]
-async fn the_supervisor_finds_a_tenants_orphan() {
-	let db = TmpDb::new("orphan-tenant");
+async fn the_supervisor_finds_a_orgs_orphan() {
+	let db = TmpDb::new("orphan-org");
 	let (app, store) = setup(&db).await;
-	let ver = tenant(&store).await;
-	let invoice = issue_lined(&store, TENANT, ver, "Tanacsadas".into()).await;
+	let ver = org_seller(&store).await;
+	let invoice = issue_lined(&store, ORG_SELLER, ver, "Tanacsadas".into()).await;
 
 	sweep(&app, &store).await;
 
@@ -1699,7 +1721,7 @@ async fn every_cell_of_the_operator_matrix() {
 	let db = TmpDb::new("matrix");
 	let (app, store) = setup(&db).await;
 	let server = nav_server(&app).await;
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 
 	for (start, cells) in MATRIX {
 		for (action, cell) in ACTIONS.iter().zip(cells) {
@@ -1742,7 +1764,7 @@ async fn a_draft_can_be_neither_cancelled_nor_submitted() {
 	let db = TmpDb::new("draft");
 	let (app, store) = setup(&db).await;
 	let draft = store.create_draft(&new_invoice(InvoiceKind::Normal, None)).await.unwrap();
-	let (nav, uid) = (Nav::new(app.clone()), draft.uid.as_str());
+	let (nav, uid) = (Nav::from_app(&app).unwrap(), draft.uid.as_str());
 
 	let err = nav.cancel_filing(&operator(), uid).await.unwrap_err();
 	assert_eq!(err.parts().1, "E-NAV-NOT-ISSUED");
@@ -1764,7 +1786,7 @@ async fn attach_binds_a_matching_transaction() {
 	mock(&server, "queryTransactionStatus", 200, echoed).await;
 	let old = held(&store, &[&invoice]).await;
 
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	nav.attach_transaction(&operator(), invoice.uid.as_str(), "TX-1").await.unwrap();
 
 	let found = filing(&store, &invoice).await;
@@ -1787,7 +1809,7 @@ async fn attach_keeps_the_old_request_in_the_archives() {
 	mock(&server, "queryTransactionStatus", 200, echoed).await;
 	held(&store, &[&invoice]).await;
 
-	let (nav, uid) = (Nav::new(app.clone()), invoice.uid.as_str());
+	let (nav, uid) = (Nav::from_app(&app).unwrap(), invoice.uid.as_str());
 	nav.attach_transaction(&operator(), uid, "TX-1").await.unwrap();
 
 	let archives = nav.filing_archives(&operator(), uid).await.unwrap();
@@ -1805,7 +1827,7 @@ async fn attach_refuses_a_transaction_without_this_number() {
 	let invoice = issue(&store).await;
 	held(&store, &[&invoice]).await;
 
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	let err = nav
 		.attach_transaction(&operator(), invoice.uid.as_str(), "TX-1")
 		.await
@@ -1825,7 +1847,7 @@ async fn a_partial_attach_leaves_the_rest_held() {
 	mock(&server, "queryTransactionStatus", 200, echoed).await;
 	let old = held(&store, &[&found, &missing]).await;
 
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	nav.attach_transaction(&operator(), found.uid.as_str(), "TX-1").await.unwrap();
 
 	assert_eq!(state_of(&store, found.id).await, FilingState::Sent);
@@ -1846,7 +1868,7 @@ async fn attach_refuses_a_transaction_a_batch_already_carries() {
 	sent(&store, &[&carried], "TX-1").await;
 	held(&store, &[&invoice]).await;
 
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	let err = nav
 		.attach_transaction(&operator(), invoice.uid.as_str(), "TX-1")
 		.await
@@ -1868,7 +1890,7 @@ async fn attach_after_r3_keeps_the_rejected_row() {
 	mock(&server, "queryTransactionStatus", 200, echoed).await;
 	number_taken(&store, &[&invoice], "TX-RESEND", now()).await;
 
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	nav.attach_transaction(&operator(), invoice.uid.as_str(), "TX-FIRST")
 		.await
 		.unwrap();
@@ -2094,11 +2116,11 @@ async fn list_filings_reads_the_raw_query_behind_the_operator_check() {
 	let invoice = issue(&store).await;
 	let batch = doubted(&store, &[&invoice]).await;
 	let row = row_ids(&store, batch.id).await[0];
-	let nav = Nav::new(app);
+	let nav = Nav::from_app(&app).unwrap();
 
 	let err = nav.list_filings(&operator(), Some("held"), None, None).await.unwrap_err();
 	assert_eq!(err.parts().1, "E-CORE-VALIDATION");
-	let err = nav.list_filings(&tenant_admin(), Some("held"), None, None).await.unwrap_err();
+	let err = nav.list_filings(&org_admin(), Some("held"), None, None).await.unwrap_err();
 	assert_ne!(err.parts().1, "E-CORE-VALIDATION", "the auth error comes first");
 
 	let full = nav.list_filings(&operator(), Some("IN_DOUBT"), None, None).await.unwrap();
@@ -2142,7 +2164,7 @@ async fn confirm_refiles_three_rows_into_one_batch() {
 	let refs: Vec<&Invoice> = invoices.iter().collect();
 	let old = held(&store, &refs).await;
 
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	nav.confirm_not_filed(&operator(), invoices[1].uid.as_str(), "checked")
 		.await
 		.unwrap();
@@ -2180,7 +2202,7 @@ async fn releasing_a_hold_wakes_the_sellers_jobs() {
 	store.spend_batch(spent.id, "FORBIDDEN", "no", now()).await.unwrap().unwrap();
 	let seller = store.seller_by_id(SELLER).await.unwrap().unwrap();
 
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	nav.release_seller_hold(&operator(), seller.uid.as_str()).await.unwrap();
 
 	assert!(store.seller_hold(SELLER).await.unwrap().is_none());
@@ -2219,19 +2241,19 @@ async fn a_transient_fault_raises_no_alert_until_the_grace_passes() {
 }
 
 /// A batch spans orgs, so its uid, transaction and fault are shared with other orgs' invoices.
-/// `batch.error_code` stays on the Rust value for `state()`; the wire is what a tenant reads.
+/// `batch.error_code` stays on the Rust value for `state()`; the wire is what an org reads.
 #[tokio::test]
-async fn a_tenant_reads_no_batch_uid_transaction_id_or_batch_fault() {
-	let db = TmpDb::new("tenant-view");
+async fn an_org_reads_no_batch_uid_transaction_id_or_batch_fault() {
+	let db = TmpDb::new("org-view");
 	let (app, store) = setup(&db).await;
-	let ver = tenant(&store).await;
-	let invoice = issue_lined(&store, TENANT, ver, "Tanacsadas".into()).await;
+	let ver = org_seller(&store).await;
+	let invoice = issue_lined(&store, ORG_SELLER, ver, "Tanacsadas".into()).await;
 	let batch = sent(&store, &[&invoice], "TX-SECRET").await;
 	let (code, msg) = (E_NAV_POLL_STALE, "about the whole batch");
 	assert!(store.record_batch_fault(batch.id, code, msg, now()).await.unwrap());
-	let (nav, uid) = (Nav::new(app.clone()), invoice.uid.as_str());
+	let (nav, uid) = (Nav::from_app(&app).unwrap(), invoice.uid.as_str());
 
-	let seen = nav.filing(&tenant_admin(), uid).await.unwrap().unwrap();
+	let seen = nav.filing(&org_admin(), uid).await.unwrap().unwrap();
 
 	assert_eq!(seen.state(), FilingState::Sent, "blanked, not dropped");
 	let blanked = seen.batch.as_ref().unwrap();
@@ -2245,7 +2267,7 @@ async fn a_tenant_reads_no_batch_uid_transaction_id_or_batch_fault() {
 	assert!(wire["errorMsg"].is_null());
 	let text = wire.to_string();
 	for secret in [batch.uid.as_str(), "TX-SECRET", code, msg] {
-		assert!(!text.contains(secret), "{secret} reached a tenant");
+		assert!(!text.contains(secret), "{secret} reached an org");
 	}
 
 	let full = nav.filing(&operator(), uid).await.unwrap().unwrap();
@@ -2259,11 +2281,11 @@ async fn a_tenant_reads_no_batch_uid_transaction_id_or_batch_fault() {
 	stranger.actor = mintworks_core::ctx::Actor::User { account_id: 1 };
 	let err = nav.filing(&stranger, uid).await.unwrap_err();
 	assert_eq!(err.parts().1, "E-CORE-NOTFOUND", "`filing` stays org-scoped");
-	let err = nav.operator_filing(&tenant_admin(), uid).await.unwrap_err();
-	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN", "a tenant admin is no operator");
+	let err = nav.operator_filing(&org_admin(), uid).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN", "an org admin is no operator");
 }
 
-// ---- a tenant on a HELD row ------------------------------------------------------------------
+// ---- an org on a HELD row ------------------------------------------------------------------
 
 /// One invoice aborted on a taken number, compared long after NAV's hour of grace.
 async fn compared(app: &App, store: &SqliteStore, server: &MockServer) -> (Invoice, NavBatch) {
@@ -2289,7 +2311,11 @@ async fn a_recheck_forgets_the_comparison_and_revives_the_finished_job() {
 	set_job_status(&store, &key, "DONE").await;
 	assert_eq!(filing(&store, &invoice).await.row.adopt_result, Some(AdoptResult::Different));
 
-	let seen = Nav::new(app.clone()).retry(&operator(), invoice.uid.as_str()).await.unwrap();
+	let seen = Nav::from_app(&app)
+		.unwrap()
+		.retry(&operator(), invoice.uid.as_str())
+		.await
+		.unwrap();
 
 	let row = seen.unwrap().row;
 	assert_eq!(row.state, RowState::Held);
@@ -2308,7 +2334,7 @@ async fn a_recheck_is_refused_while_one_is_pending() {
 	let (app, store) = setup(&db).await;
 	let server = nav_server(&app).await;
 	let (invoice, _) = compared(&app, &store, &server).await;
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	nav.retry(&operator(), invoice.uid.as_str()).await.unwrap();
 
 	let err = nav.retry(&operator(), invoice.uid.as_str()).await.unwrap_err();
@@ -2325,7 +2351,8 @@ async fn confirming_binds_the_transaction_and_the_poll_brings_the_verdict() {
 	mock(&server, "queryTransactionStatus", 200, status_results(&[(3, "DONE", "")])).await;
 	let (invoice, _) = compared(&app, &store, &server).await;
 
-	Nav::new(app.clone())
+	Nav::from_app(&app)
+		.unwrap()
 		.confirm_ours(&operator(), invoice.uid.as_str())
 		.await
 		.unwrap();
@@ -2348,7 +2375,7 @@ async fn confirming_needs_a_finished_comparison_and_a_transaction_from_nav() {
 	let db = TmpDb::new("confirm-refused");
 	let (app, store) = setup(&db).await;
 	let server = nav_server(&app).await;
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	let invoice = issue(&store).await;
 	let uid = invoice.uid.as_str();
 	let lost = number_taken(&store, &[&invoice], "TX-1", ago(2 * HOUR)).await;
@@ -2378,7 +2405,7 @@ async fn acknowledging_silences_the_alert_and_leaves_the_filing_held() {
 	let db = TmpDb::new("acknowledge");
 	let (app, store) = setup(&db).await;
 	let server = nav_server(&app).await;
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	let (invoice, _) = compared(&app, &store, &server).await;
 	let uid = invoice.uid.as_str();
 	assert_eq!(alert_count(&app, "A-NAV-REJECTED").await, 1);
@@ -2414,13 +2441,13 @@ async fn acknowledging_silences_the_alert_and_leaves_the_filing_held() {
 async fn the_held_actions_refuse_a_non_admin_and_an_unknown_status() {
 	let db = TmpDb::new("held-refused");
 	let (app, store) = setup(&db).await;
-	let ver = tenant(&store).await;
-	let nav = Nav::new(app.clone());
+	let ver = org_seller(&store).await;
+	let nav = Nav::from_app(&app).unwrap();
 
-	let invoice = issue_lined(&store, TENANT, ver, "Tanacsadas".into()).await;
+	let invoice = issue_lined(&store, ORG_SELLER, ver, "Tanacsadas".into()).await;
 	let uid = invoice.uid.as_str();
 	number_taken(&store, &[&invoice], "TX-1", now()).await;
-	let mut stranger = tenant_admin();
+	let mut stranger = org_admin();
 	stranger.actor = mintworks_core::ctx::Actor::User { account_id: 2 };
 	for err in [
 		nav.retry(&stranger, uid).await.map(|_| ()).unwrap_err(),
@@ -2430,8 +2457,8 @@ async fn the_held_actions_refuse_a_non_admin_and_an_unknown_status() {
 		assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
 	}
 
-	let unknown = issue_lined(&store, TENANT, ver, "Tanacsadas".into()).await;
-	let (ctx, uid) = (tenant_admin(), unknown.uid.as_str());
+	let unknown = issue_lined(&store, ORG_SELLER, ver, "Tanacsadas".into()).await;
+	let (ctx, uid) = (org_admin(), unknown.uid.as_str());
 	held(&store, &[&unknown]).await;
 	let err = nav.retry(&ctx, uid).await.unwrap_err();
 	assert_eq!(err.parts().1, "E-NAV-NOT-RETRYABLE");
@@ -2443,19 +2470,19 @@ async fn the_held_actions_refuse_a_non_admin_and_an_unknown_status() {
 
 /// A batch held by reconciliation has no row error, so its fault is all an operator can act on.
 #[tokio::test]
-async fn a_held_batchs_fault_reaches_the_operator_and_not_the_tenant() {
+async fn a_held_batchs_fault_reaches_the_operator_and_not_the_org() {
 	let db = TmpDb::new("held-fault");
 	let (app, store) = setup(&db).await;
-	let ver = tenant(&store).await;
-	let invoice = issue_lined(&store, TENANT, ver, "Tanacsadas".into()).await;
+	let ver = org_seller(&store).await;
+	let invoice = issue_lined(&store, ORG_SELLER, ver, "Tanacsadas".into()).await;
 	held(&store, &[&invoice]).await;
-	let (nav, uid) = (Nav::new(app.clone()), invoice.uid.as_str());
+	let (nav, uid) = (Nav::from_app(&app).unwrap(), invoice.uid.as_str());
 
 	let wire = filing_json(&nav.filing(&operator(), uid).await.unwrap().unwrap());
 	assert_eq!(wire["errorCode"], E_NAV_RECONCILE_UNPROVEN);
 	assert_eq!(wire["errorMsg"], "unproved");
 
-	let wire = filing_json(&nav.filing(&tenant_admin(), uid).await.unwrap().unwrap());
+	let wire = filing_json(&nav.filing(&org_admin(), uid).await.unwrap().unwrap());
 	assert!(wire["errorCode"].is_null());
 	assert!(wire["errorMsg"].is_null());
 }

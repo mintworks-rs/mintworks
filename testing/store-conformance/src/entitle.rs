@@ -97,7 +97,7 @@ where
 	let other_key = Debit { key: "seats".to_owned(), ..debit(org, 4, "same", false) };
 	for d in [debit(org, 5, "same", false), other_key] {
 		let e = store.usage_debit(&d).await.unwrap_err();
-		assert!(matches!(e, Error::Coded { code: "E-ENT-IDEM", .. }), "{e:?}");
+		assert!(matches!(e, Error::Coded { code: "E-ENTITLE-IDEM", .. }), "{e:?}");
 	}
 	assert_eq!(used(store, org).await, [("g".into(), 4)]);
 }

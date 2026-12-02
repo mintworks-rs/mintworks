@@ -19,7 +19,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`] — or, for a change the `create` pass has no DDL for, a one-time
 /// data migration there. No block below [`OLDEST_UPGRADABLE`] survives.
-pub const VERSION: i64 = 57;
+pub const VERSION: i64 = 60;
 
 /// The oldest version this build upgrades from. Every database in the wild is v12 or newer, so
 /// the blocks below it are deleted, not kept as history. Raise this and delete the blocks below
@@ -68,12 +68,11 @@ async fn create(conn: &mut SqliteConnection) -> ClResult<()> {
 	sqlx::raw_sql(SELLER_VERSIONS).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(NAV).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(BILLING).execute(&mut *conn).await.db()?;
-	sqlx::raw_sql(OBJECTS).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(SPEND).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(AGENT).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(SEARCH).execute(&mut *conn).await.db()?;
-	sqlx::raw_sql(DOCUMENTS).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(BLOBS).execute(&mut *conn).await.db()?;
+	sqlx::raw_sql(DOCUMENTS).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(ENTITLE).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(PLANS).execute(&mut *conn).await.db()?;
 	Ok(())
@@ -873,20 +872,19 @@ CREATE TABLE invoice_vat_groups (
 -- Freezing them after issue is the caller's gate too: `replace_groups` is private to
 -- `src/invoice.rs` and every caller holds `status = 'DRAFT'` in the same transaction.
 
--- The rendered PDF as immutable evidence, content-addressed. There is deliberately no `path`
--- column: the file lives at {DATA_DIR}/documents/{sha[0..2]}/{sha[2..4]}/{sha}.pdf, so the
--- path cannot disagree with the row and the stored hash is itself the integrity check.
+-- The rendered PDF as immutable evidence: metadata over a blob in the seller's org, held as
+-- `invoice:{invoice_id}`. `blob_id` has no ON DELETE: deleting the statutory copy's blob
+-- (an erase, a stray delete) fails rather than silently dropping this row.
 CREATE TABLE invoice_documents (
 	invoice_id		INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
 	kind			TEXT NOT NULL DEFAULT 'PDF' CHECK (kind IN ('PDF')),
-	sha256			TEXT NOT NULL,		-- hex SHA-256 of the file; also its location
-	bytes			INTEGER NOT NULL,
+	blob_id			INTEGER NOT NULL REFERENCES blobs(id),
 	template_version	TEXT NOT NULL,		-- the Typst template that produced it
 	rendered_at		INTEGER NOT NULL,
 	PRIMARY KEY (invoice_id, kind)
 ) WITHOUT ROWID;
 
-CREATE INDEX idx_invoice_document_sha ON invoice_documents(sha256);
+CREATE INDEX idx_invoice_documents_blob ON invoice_documents(blob_id);
 
 -- One row per attempt to mail an issued invoice or storno to its buyer
 -- (`mintworks_invoice::mail`). Its own `INVOICE_MAIL` job is queued in the same transaction.
@@ -1051,39 +1049,6 @@ CREATE TABLE payment_allocations (
 CREATE INDEX idx_payment_allocation_invoice ON payment_allocations(invoice_id);
 ";
 
-/// The generic object store: one JSON body per `(org_id, type, uid)`, and the index rows a
-/// declared path extracts from it. `type` is the framework's spelling of the object type
-/// (`invoice.ext`, or a script's own); `uid` is the entity's public uid for an extension object
-/// (`inv_…`) or the script's key.
-///
-/// The `(type, uid)` pair is polymorphic and carries no FK — what it points at is another
-/// module's entity — so only the org is a real parent here. `UNIQUE (org_id, type, uid)` is
-/// integrity, not performance: it is what makes a write an upsert rather than a duplicate.
-pub(crate) const OBJECTS: &str = r"
-CREATE TABLE objects (
-	id		INTEGER NOT NULL PRIMARY KEY,
-	org_id		INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-	type		TEXT NOT NULL,
-	uid		TEXT NOT NULL,
-	body		TEXT NOT NULL DEFAULT '{}',	-- JSON; parsed on read, never queried as a document
-	created_at	INTEGER NOT NULL,
-	updated_at	INTEGER NOT NULL,
-	UNIQUE (org_id, type, uid)
-);
-
-CREATE INDEX idx_object_page ON objects(org_id, type, id DESC);
-
--- `value` is NULL when the body has no such path, which is also the row a query never matches.
-CREATE TABLE object_index (
-	object_id	INTEGER NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
-	path		TEXT NOT NULL,		-- a declared JSON path, e.g. '$.projectUid'
-	value		TEXT,
-	PRIMARY KEY (object_id, path)
-) WITHOUT ROWID;
-
-CREATE INDEX idx_object_index_lookup ON object_index (path, value, object_id);
-";
-
 /// `mintworks-spend`'s ledger — one append-only row per paid call (LLM, search, fetch, any API) —
 /// and the per-subject budgets it is checked against. Created in every build, `ai` or not.
 const SPEND: &str = r"
@@ -1183,8 +1148,8 @@ CREATE TABLE search_cache (
 ) WITHOUT ROWID;
 ";
 
-/// `mintworks-pdf`'s app documents. Erasable with their org, unlike `invoice_documents` (NAV
-/// evidence) — both share the `documents/` file tree, so a file may go only when neither names it.
+/// `mintworks-pdf`'s app documents, erasable with their org; the PDF is a blob held under
+/// `document:<uid>`, and deleting the blob deletes the document.
 const DOCUMENTS: &str = r"
 CREATE TABLE documents (
 	id		INTEGER NOT NULL PRIMARY KEY,
@@ -1192,12 +1157,11 @@ CREATE TABLE documents (
 	org_id		INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
 	template	TEXT NOT NULL,
 	job_key		TEXT NOT NULL,			-- the RENDER_DOC dedup_key
-	sha256		TEXT,				-- NULL until rendered; also its location
-	bytes		INTEGER,
+	blob_id		INTEGER REFERENCES blobs(id) ON DELETE CASCADE,	-- NULL until rendered
 	created_at	INTEGER NOT NULL
 );
 
-CREATE INDEX idx_documents_sha ON documents(sha256);
+CREATE INDEX idx_documents_blob ON documents(blob_id);
 ";
 
 /// `mintworks-core`'s content-addressed uploads and their holders. The file under `blobs/` goes
@@ -1226,6 +1190,9 @@ CREATE TABLE blob_refs (
 	claimed_by	INTEGER REFERENCES accounts(id) ON DELETE SET NULL,	-- gates a non-admin release
 	PRIMARY KEY (blob_id, ref)
 );
+
+-- `blob_release_holder_except` finds a holder's refs across blobs.
+CREATE INDEX idx_blob_refs_ref ON blob_refs(ref);
 ";
 
 /// `mintworks-entitle`'s grants, the usage ledger drawn from them and seat assignments.

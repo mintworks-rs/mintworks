@@ -203,14 +203,9 @@ async fn refund_rest(plans: &Plans, ctx: &Ctx, link: &PlanInvoice, now: Timestam
 		}
 		let amount = Money(owed.min(room));
 		let reason = Some(format!("prorated cancel of {}", link.invoice_uid));
-		mintworks_billing::refund(
-			&plans.app,
-			ctx,
-			&p.uid,
-			Some((amount, p.currency.clone())),
-			reason,
-		)
-		.await?;
+		mintworks_billing::Billing::from_app(&plans.app)?
+			.refund(ctx, &p.uid, Some((amount, p.currency.clone())), reason)
+			.await?;
 		owed -= amount.0;
 	}
 	Ok(())

@@ -170,7 +170,7 @@ pub const ROWS: &[Row] = &[
 	row("CU-06", "admin_a1", "POST /api/invoices/{uid}/storno", new(IssuedInvoice, A1), FORBIDDEN, "the level rung precedes step-up, so step-up never reveals the route (D-2)"),
 	row("CU-07", "member_a1", "GET /api/invoices/{uid}", new(DraftInvoice, A1), ALLOW, "reads are filtered by `org_id`, the workspace the invoice lives in (§invoices)"),
 	row("CU-08", "admin_a", "POST /api/invoices/{uid}/issue", new(DraftInvoice, A1), NOTFOUND, "lookup is by the workspace `org_id` (A1), not the issuer, so acting on A does not find it (§invoices)"),
-	row("CU-09", "owner_b", "GET /api/invoices/{uid}", new(DraftInvoice, A1), NOTFOUND, "cross-tenant (D-2 object)"),
+	row("CU-09", "owner_b", "GET /api/invoices/{uid}", new(DraftInvoice, A1), NOTFOUND, "cross-org (D-2 object)"),
 	row("CU-10", "admin_a1", "GET /api/seller", None, ALLOW, "the seller is resolved by the ancestor walk (§seller)"),
 	row("CU-11", "admin_a1", "PUT /api/seller", None, FORBIDDEN, "seller-admin on A (§1.8)"),
 	row("CU-12", "admin_a1", "GET /api/nav/credentials", None, FORBIDDEN, "seller-admin on A (§1.8)"),
@@ -248,7 +248,7 @@ pub const ROWS: &[Row] = &[
 	row("CU-77", "key_a_none", "GET /api/invoices", None, SCOPE, "no scopes"),
 	row("CU-78", "key_revoked", "GET /api/invoices", None, KEY_REVOKED, "revoked (§errCodes)"),
 	row("CU-79", "key_revoked", "GET /api/auth/me", None, KEY_REVOKED, "liveness precedes scope (D-2 order)"),
-	row("CU-80", "key_a_all", "GET /api/invoices/{uid}", canon(DraftInvoice, OB), NOTFOUND, "cross-tenant"),
+	row("CU-80", "key_a_all", "GET /api/invoices/{uid}", canon(DraftInvoice, OB), NOTFOUND, "cross-org"),
 	row("CU-81", "key_operator", "GET /api/admin/subscriptions", None, SCOPE, "an unscoped operator route"),
 	row("CU-82", "key_operator", "POST /api/admin/payments", None, SCOPE, "the scope check precedes step-up on an unscoped bundle"),
 	row("CU-83", "key_a_all", "POST /api/api-keys", None, SCOPE, "a key cannot mint a key (unscoped)"),
@@ -397,6 +397,32 @@ pub const ROWS: &[Row] = &[
 	row("CU-216", "impersonation", OAUTH_UNLINK, ident("member_a"), IMPOSSIBLE, "step-up"),
 	row("CU-217", "fresh(removed_a)", OAUTH_UNLINK, ident(OWN), ALLOW, "account-level"),
 	row("CU-218", "fresh(suspended_org_member)", OAUTH_UNLINK, ident(OWN), ALLOW, "account-level"),
+	// Rune route policy (`fixture::SCRIPT`): an allowed and a denied subject per method.
+	row("CU-219", "anon", "GET /api/app/policy/none", None, ALLOW, ".public()"),
+	row("CU-220", "owner_a", "GET /api/app/policy/none", None, ALLOW, ".public() ignores a session"),
+	row("CU-221", "anon", "GET /api/app/policy/optional", None, ALLOW, "optional, no session"),
+	row("CU-222", "owner_a", "GET /api/app/policy/optional", None, ALLOW, "optional, with a session"),
+	row("CU-223", "no_consent", "GET /api/app/policy/optional", None, ALLOW, "optional is not consent-gated"),
+	row("CU-224", "anon", "GET /api/app/policy/required", None, TOKEN, "required"),
+	row("CU-225", "member_a", "GET /api/app/policy/required", None, ALLOW, "required"),
+	row("CU-226", "no_consent", "GET /api/app/policy/required", None, CONSENT, "required is consent-gated"),
+	row("CU-227", "key_a_all", "GET /api/app/policy/required", None, SCOPE, "no .scope fails keys closed"),
+	row("CU-228", "admin_a", "GET /api/app/policy/org-admin", None, ALLOW, ".role(org:admin)"),
+	row("CU-229", "member_a", "GET /api/app/policy/org-admin", None, FORBIDDEN, "below the rank"),
+	row("CU-230", "member_role_holder", "GET /api/app/policy/member-role", None, ALLOW, ".member_role"),
+	row("CU-231", "member_a", "GET /api/app/policy/member-role", None, FORBIDDEN, "no member role"),
+	row("CU-232", "account_role_holder", "GET /api/app/policy/member-role", None, FORBIDDEN, "an account role is not a member role"),
+	row("CU-233", "account_role_holder", "GET /api/app/policy/account-role", None, ALLOW, ".account_role"),
+	row("CU-234", "member_a", "GET /api/app/policy/account-role", None, FORBIDDEN, "no account role"),
+	row("CU-235", "member_role_holder", "GET /api/app/policy/account-role", None, FORBIDDEN, "a member role is not an account role"),
+	row("CU-236", "operator", "GET /api/app/policy/operator", None, ALLOW, ".operator()"),
+	row("CU-237", "owner_a", "GET /api/app/policy/operator", None, FORBIDDEN, "not on root"),
+	row("CU-238", "owner_a", "POST /api/app/policy/step-up", None, ALLOW, ".step_up(), fresh"),
+	row("CU-239", "owner_a_stale", "POST /api/app/policy/step-up", None, STEPUP, "stale"),
+	row("CU-240", "impersonation", "POST /api/app/policy/step-up", None, IMPOSSIBLE, "step-up"),
+	row("CU-241", "key_a1_all", "POST /api/invoices", None, NOTFOUND, "a key minted on A1 reaches no ancestor, so not the seller it inherits from A (§api-keys)"),
+	row("CU-242", "key_a1_all", "POST /api/invoices/{uid}/issue", new(DraftInvoice, A1), NOTFOUND, "same rule as CU-241"),
+	row("CU-243", "owner_b", "POST /api/payments/manual", new(IssuedInvoice, A), NOTFOUND, "the body's invoiceUid is another org's: lookup is org-scoped (§payments)"),
 ];
 
 /// What a row's object resolved to.
@@ -548,11 +574,29 @@ async fn target(fx: &'static Fixture, o: O, caller: &Subject) -> Target {
 				let file = blob_path(&fx.app.config.data_dir, &sha256).unwrap();
 				std::fs::create_dir_all(file.parent().unwrap()).unwrap();
 				std::fs::write(&file, b"%PDF-1.7").unwrap();
+				let blob = mintworks_core::ids::BlobId::generate();
+				let row = mintworks_core::store::Blob {
+					id: 0,
+					uid: blob.clone(),
+					org_id: invoice.org_id,
+					sha256: sha256.clone(),
+					mime: "application/pdf".into(),
+					size: 8,
+					name: None,
+					created_by: None,
+					created_at: Timestamp(0),
+					unref_at: None,
+				};
+				mintworks_core::store::CoreStore::blob_insert(&*fx.store, &row, i64::MAX)
+					.await
+					.unwrap()
+					.unwrap();
 				let doc = InvoiceDocument {
 					invoice_id: invoice.id,
 					kind: "PDF".into(),
-					sha256: sha256.clone(),
-					bytes: 8,
+					blob,
+					sha256: String::new(),
+					bytes: 0,
 					template_version: "matrix".into(),
 					rendered_at: Timestamp::now(),
 				};
@@ -680,6 +724,12 @@ pub async fn curated() {
 		report.check(row.route, row.subject, obj, &exp, &resp, seen);
 	}
 	report.finish();
+	// `.auth("optional")` hands the handler the session when one is present.
+	for (who, actor) in [("anon", "public"), ("owner_a", "user")] {
+		let bearer = fx.subject(who).bearer.as_deref();
+		let r = call(&fx.router, req(Method::GET, "/api/app/policy/optional", bearer, None)).await;
+		assert_eq!(r.body.unwrap_or_default()["actor"], actor, "{who} on an optional route");
+	}
 }
 
 // vim: ts=4

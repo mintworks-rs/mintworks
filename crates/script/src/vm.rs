@@ -215,7 +215,7 @@ async fn expire(deadline: Duration, committing: &AtomicBool) {
 
 /// The error a script raised, out of the value it returned. `err::*` and every fallible host
 /// call answer a [`ScriptError`], which is every way a script can fail — both here and inside a
-/// `tx::with` block, whose `Bridged::from_value` calls this too.
+/// `tx::run` block, whose `Bridged::from_value` calls this too.
 pub(crate) fn raised(raised: Value) -> Error {
 	match rune::from_value::<ScriptError>(raised) {
 		Ok(ScriptError(err)) => err,
@@ -295,7 +295,7 @@ mod tests {
 		let mut context = Context::with_default_modules().unwrap();
 		let profile =
 			crate::IoProfile { fs: true, fs_root: Some(built.clone()), ..Default::default() };
-		for module in profile.modules(&crate::io::TestEnv::default()).unwrap() {
+		for module in profile.modules(&crate::io::TestSecrets::default()).unwrap() {
 			context.install(module).unwrap();
 		}
 		let src = r#"pub async fn main() { fs::write("note.txt", "hi").await?; Ok(()) }"#;

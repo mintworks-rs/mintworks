@@ -178,23 +178,22 @@ pub struct Completion {
 	pub json: Option<serde_json::Value>,
 }
 
-/// The service handle; cheap to build per call site, like `Invoices::new(app)`.
+/// The service handle; cheap to build per call site, like `Invoices::from_app(&app)`.
 #[derive(Clone)]
 pub struct Llm {
 	app: App,
-	state: Option<LlmState>,
+	state: LlmState,
 }
 
 impl Llm {
-	pub fn new(app: App) -> Self {
-		let state = app.extensions.get::<LlmState>().cloned();
-		Self { app, state }
-	}
-
-	fn state(&self) -> ClResult<&LlmState> {
-		self.state
-			.as_ref()
-			.ok_or_else(|| config("llm is not enabled (app.feature(\"llm\"))"))
+	/// `E-LLM-CONFIG` when the app registered no `LlmState` (no `app.feature("llm")`).
+	pub fn from_app(app: &App) -> ClResult<Self> {
+		let state = app
+			.extensions
+			.get::<LlmState>()
+			.cloned()
+			.ok_or_else(|| config("llm is not enabled (app.feature(\"llm\"))"))?;
+		Ok(Self { app: app.clone(), state })
 	}
 
 	/// Start a streamed completion. Fallback happens only before the first event: a 429, 5xx,
@@ -215,7 +214,7 @@ impl Llm {
 		request: &ChatRequest,
 		retry: bool,
 	) -> ClResult<LlmStream> {
-		let state = self.state()?;
+		let state = &self.state;
 		mintworks_spend::store(&self.app)?;
 		let settings = &self.app.settings;
 		let profile = settings.text(&format!("llm.profile.{}", spec.role)).await?;

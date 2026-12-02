@@ -8,7 +8,7 @@ mod native;
 
 use std::path::Path;
 
-use mintworks_core::config::Config;
+use mintworks::Config;
 
 #[tokio::test]
 async fn app_suite_passes_through_host() {
@@ -37,10 +37,10 @@ async fn a_host_command_runs_against_the_built_app() {
 		base_url: String::new(),
 		jobs_workers: None,
 	};
-	// `app.test_default` applies to `mintworks test` only; a command boots the plain app.
+	// `app.test_setting` applies to `mintworks test` only; a command boots the plain app. A second
+	// `configure` adds to `host()`'s hooks, so its `Greeting` state survives.
 	let host = native::host().configure(|b| {
-		b.extension(native::Greeting("szia".to_owned()))
-			.setting_default("email.from", "noreply@native-module.test")
+		b.setting_default("email.from", "noreply@native-module.test")
 			.setting_default("email.smtp.host", "localhost")
 	});
 

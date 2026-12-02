@@ -9,7 +9,6 @@ use mintworks_auth::store::{
 	NewTotpCredential, NewWebauthnCredential, OrgKind, OrgStatus, Role,
 };
 use mintworks_core::ids::RefId;
-use mintworks_core::objects::ObjectStore;
 use mintworks_core::prelude::*;
 use mintworks_core::refs::{NewRef, RefStatus, RefStore};
 use mintworks_core::store::CoreStore;
@@ -48,7 +47,6 @@ async fn party_name<H: Harness>(h: &H, uid: &str) -> String {
 pub(crate) const ERASURE: ErasurePlan = ErasurePlan {
 	accounts: &[("name", None), ("pwd_hash", None)],
 	orgs: &[("name", Some("[erased]"))],
-	objects: &[("body", Some("{}"))],
 	agent_runs: &[("spec", Some("{}")), ("error", None), ("account_id", None)],
 	billing_parties: &[
 		("name", Some("[erased]")),
@@ -740,7 +738,7 @@ where
 }
 
 /// A party address is unverified, so one another org lists or another account owns may be a
-/// stranger's, and mail other tenants queued to it stays. The account's own email blanks anyway.
+/// stranger's, and mail other orgs queued to it stays. The account's own email blanks anyway.
 pub async fn erasure_keeps_mail_to_an_address_another_org_holds<H: Harness>()
 where
 	H::Store: AuthStore + CoreStore,
@@ -843,27 +841,6 @@ where
 		.map(|r| r[0].clone())
 		.collect();
 	assert_eq!(left[4..], [json!(""), json!(payloads[1])]);
-}
-
-/// The allowlist value is **bound**, not interpolated: as a quoted SQL literal it would store
-/// the four characters `'{}'`, text no `json_extract` can read.
-pub async fn erasure_blanks_object_body_to_valid_json<H: Harness>()
-where
-	H::Store: AuthStore + CoreStore + ObjectStore,
-{
-	let h = fresh!(H, "erasure-object-body");
-	let store = h.store();
-	let (account, org) = store.create_account(&new_account("blob@e.st"), &[]).await.unwrap();
-
-	store
-		.object_put(org.id, "invoice.ext", "inv_1", &json!({ "note": "Kiss Anna" }), &[])
-		.await
-		.unwrap();
-
-	store.anonymize_account(account.id, Timestamp::now(), &ERASURE).await.unwrap();
-
-	let blanked = store.object_get(org.id, "invoice.ext", "inv_1").await.unwrap().unwrap();
-	assert_eq!(blanked.body, json!({}));
 }
 
 /// `record_login_failure` is a bare counter — the lockout ladder that built
@@ -1439,7 +1416,7 @@ where
 /// `payments` row, or a child org, made the delete raise an FK error the service read as a 500.
 pub async fn a_non_cascading_reference_keeps_an_org_undeletable<H: Harness>()
 where
-	H::Store: AuthStore + CoreStore + ObjectStore + RefStore,
+	H::Store: AuthStore + CoreStore + RefStore,
 {
 	let h = fresh!(H, "retention-refs");
 	let store = h.store();
@@ -1493,20 +1470,6 @@ where
 	.await;
 	assert!(!store.delete_org(with_payment.id).await.unwrap());
 
-	// `objects` is guarded *because* it cascades: without the check the bodies would go with the
-	// org, silently and with nothing recording what went.
-	let with_object = store
-		.create_org(OrgKind::Shared, root, "Obj Kft.", owner.id, None)
-		.await
-		.unwrap();
-	store
-		.object_put(with_object.id, "booking", "bk_1", &json!({"a": 1}), &[])
-		.await
-		.unwrap();
-	assert!(!store.delete_org(with_object.id).await.unwrap());
-	assert!(store.org_by_id(with_object.id).await.unwrap().is_some());
-	assert!(store.object_get(with_object.id, "booking", "bk_1").await.unwrap().is_some());
-
 	let with_sub = store
 		.create_org(OrgKind::Shared, root, "Sub Kft.", owner.id, None)
 		.await
@@ -1543,7 +1506,7 @@ where
 /// `refs.org_id` does not cascade, yet an org whose invites minted `org_invite` refs stays deletable.
 pub async fn an_org_that_sent_an_invite_is_deletable<H: Harness>()
 where
-	H::Store: AuthStore + CoreStore + ObjectStore + RefStore,
+	H::Store: AuthStore + CoreStore + RefStore,
 {
 	let h = fresh!(H, "invite-deletable");
 	let store = h.store();
@@ -2004,12 +1967,13 @@ where
 	assert!(store.handles(&[]).await.unwrap().is_empty());
 }
 
-/// The root org and a suspended one are not tenants `sys::orgs` hands out; a personal org is.
-pub async fn active_tenant_org_uids_skips_root_and_suspended<H: Harness>()
+/// The root org and a suspended one are not among the orgs `sys::orgs` hands out; a personal
+/// org is.
+pub async fn active_org_uids_skips_root_and_suspended<H: Harness>()
 where
 	H::Store: AuthStore + CoreStore,
 {
-	let h = fresh!(H, "tenant-org-uids");
+	let h = fresh!(H, "active-org-uids");
 	let store = h.store();
 	let root = store.root_org_id().await.unwrap();
 	let (owner, personal) = store.create_account(&new_account("t@e.st"), &[]).await.unwrap();
@@ -2020,7 +1984,7 @@ where
 		.await
 		.unwrap();
 
-	assert_eq!(store.active_tenant_org_uids().await.unwrap(), [personal.uid, active.uid]);
+	assert_eq!(store.active_org_uids().await.unwrap(), [personal.uid, active.uid]);
 }
 
 // vim: ts=4

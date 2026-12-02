@@ -751,7 +751,7 @@ impl AuthStore for PgStore {
 			.one(org_row)
 	}
 
-	async fn active_tenant_org_uids(&self) -> ClResult<Vec<OrgId>> {
+	async fn active_org_uids(&self) -> ClResult<Vec<OrgId>> {
 		sqlx::query("SELECT uid FROM orgs WHERE status = 'ACTIVE' AND kind <> 'ROOT' ORDER BY id")
 			.fetch_all(&mut *self.reader().await?)
 			.await
@@ -870,7 +870,7 @@ impl AuthStore for PgStore {
 		}
 
 		// Every non-cascading `REFERENCES orgs(id)` (retention, evidence, numbering), plus
-		// `objects`/`documents`/`blobs`, which cascade silently (orphaning the files). `has_table` per table: a deployment
+		// `documents`/`blobs`, which cascade silently (orphaning the files). `has_table` per table: a deployment
 		// without `mintworks-invoice` or `mintworks-billing` lacks theirs.
 		for (table, column) in [
 			("subscriptions", "org_id"),
@@ -880,7 +880,6 @@ impl AuthStore for PgStore {
 			("sellers", "org_id"),
 			("services", "org_id"),
 			("payments", "org_id"),
-			("objects", "org_id"),
 			("documents", "org_id"),
 			("blobs", "org_id"),
 			("orgs", "parent_id"),
@@ -1959,35 +1958,6 @@ impl AuthStore for PgStore {
 				}
 				q.bind(account_id).execute(&mut *tx.lock().await?).await.db()?;
 			}
-		}
-
-		// The personal org is the only handle on its `objects`; the row stays and the body is
-		// blanked, and `object_index`, derived from `body`, goes in the same transaction.
-		if !plan.objects.is_empty() {
-			let personal = |n: usize| {
-				format!(
-					"org_id IN (SELECT id FROM orgs \
-					 WHERE owner_account_id = ${n} AND kind = 'PERSONAL')"
-				)
-			};
-			let (set, n) = set_clause(plan.objects, 1);
-			let sql = format!("UPDATE objects SET {set} WHERE {}", personal(n));
-			let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
-			for value in erased_values(plan.objects) {
-				q = q.bind(value);
-			}
-			q.bind(account_id).execute(&mut *tx.lock().await?).await.db()?;
-
-			let sql = format!(
-				"DELETE FROM object_index \
-				  WHERE object_id IN (SELECT id FROM objects WHERE {})",
-				personal(1)
-			);
-			sqlx::query(sqlx::AssertSqlSafe(sql))
-				.bind(account_id)
-				.execute(&mut *tx.lock().await?)
-				.await
-				.db()?;
 		}
 
 		// Not restricted to FAILED: a PENDING row for an erased account must not be delivered

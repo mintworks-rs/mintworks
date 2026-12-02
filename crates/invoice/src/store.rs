@@ -1699,14 +1699,15 @@ impl NewInvoiceLine {
 	}
 }
 
-/// An `invoice_documents` row. There is no path column: the file lives at
-/// `{DATA_DIR}/documents/{sha256[0..2]}/{sha256[2..4]}/{sha256}.pdf`, so the location is
-/// derived from the hash and the stored hash is itself the integrity check.
+/// An `invoice_documents` row: metadata over the PDF in `Blobs` (the seller's org, held as
+/// `invoice:{invoice_id}`). `sha256`/`bytes` are read from the joined blob row;
+/// [`InvoiceStore::put_invoice_document`] writes `blob`, `template_version` and `rendered_at`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InvoiceDocument {
 	#[serde(skip)]
 	pub invoice_id: i64,
 	pub kind: String,
+	pub blob: mintworks_core::ids::BlobId,
 	pub sha256: String,
 	pub bytes: i64,
 	pub template_version: String,
@@ -2305,9 +2306,9 @@ pub trait InvoiceStore: Send + Sync + 'static {
 
 	// -- documents
 
-	/// Content-addressed, so re-rendering an identical PDF is a no-op rather than a second
-	/// file. **First write wins** on `(invoice_id, 'PDF')`: a second call is a no-op, not an
-	/// overwrite.
+	/// Points the row at `doc.blob`, which the caller has already claimed. **First write wins**
+	/// on `(invoice_id, 'PDF')`: a second call is a no-op, not an overwrite, so an issued
+	/// invoice's PDF is never replaced.
 	///
 	/// `false` when nothing was written — either the row was already there, or the invoice
 	/// moved under the render: `update_notes` bumps `version`, and a PDF served `immutable`
@@ -2367,10 +2368,6 @@ pub trait InvoiceStore: Send + Sync + 'static {
 	/// Each row carries its `invoice_id`, so the caller indexes, and an invoice with no PDF is
 	/// simply absent. `ids` is unbounded: the store chunks the `IN (…)` list itself.
 	async fn invoice_documents_for(&self, ids: &[i64]) -> ClResult<Vec<InvoiceDocument>>;
-
-	/// True when an `invoice_documents` row with this sha belongs to an invoice of `org_id`: the
-	/// PDF blob itself lives in the seller's org, so the blob's own org cannot answer this.
-	async fn invoice_document_in_org(&self, sha256: &str, org_id: i64) -> ClResult<bool>;
 
 	// -- currency
 

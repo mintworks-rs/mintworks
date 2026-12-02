@@ -58,7 +58,7 @@ pub async fn step_up(
 		(None, None) => None,
 		_ => return Err(Error::validation("blob and assertion are sent together")),
 	};
-	let out = Auth::new(app).step_up(&ctx, password, code.as_deref(), proof).await?;
+	let out = Auth::from_app(&app)?.step_up(&ctx, password, code.as_deref(), proof).await?;
 	token::respond_rotated(&out, &out.access_token, &out.refresh_token)
 }
 

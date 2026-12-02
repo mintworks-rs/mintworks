@@ -28,9 +28,10 @@ same number twice. Recreating either burns the numbers it already filed. The scr
 tables live in the app database, `./data/booking-script/app.db` (`APP_DB_PATH` overrides it); an
 older `script.db` there is renamed to `app.db` on boot.
 
-`.env` is gitignored. The copy here documents every key. The app's own keys are `APP_`-prefixed
-(`APP_SELLER_NAME`, `APP_BASE_URL`, …): a script's `env::get` sees no other name,
-so `app-rust/`'s unprefixed `SELLER_*` do not carry over. The seller's NAV login is the
+`.env` is gitignored. The copy here documents every key. The seller is the app's own
+`app.seller.*` settings, so its variables are `APP_SELLER_NAME` and so on — `app-rust/`'s
+unprefixed `SELLER_*` do not carry over. The checkout's return URL is the framework's
+`BASE_URL`, read with `settings::get(ctx, "base_url", #{})`. The seller's NAV login is the
 framework's `NAV_LOGIN` setting, beside `NAV_TECH_PASSWORD`/`NAV_SIGN_KEY`/`NAV_EXCHANGE_KEY`.
 
 `legal/` is a symlink to `../app-rust/legal`. `mintworks` publishes
@@ -72,11 +73,11 @@ Every one of these is deliberate.
 | an unknown payment provider | 400 before anything is drafted | the draft stands, no `redirectUrl` |
 | line and list order | `occurred_on, id` | creation order (lines), newest-first (the list) |
 | a stale list cursor | 404 `E-CORE-NOTFOUND` | 400 `E-CORE-VALIDATION` |
-| bookings | a `bookings` table, a `BookingStore` trait, a migration module | one `app.object_type` declaration |
+| bookings | a `bookings` table, a `BookingStore` trait, a migration module | one `app.table` declaration |
 
 **The claim protocol is gone because one transaction makes it unnecessary, not as a compromise.**
 Rust takes the claim first only because `Invoices::draft` owns its own transaction and `settle`
-is a second write, so a crash between the two strands the set. `tx::with` spans both, and with
+is a second write, so a crash between the two strands the set. `tx::run` spans both, and with
 it go the claim token, `by_checkout`, the release-on-validation-failure path, `orphaned_claims`
 and the alert. `a_note_the_draft_refuses_rolls_the_checkout_back` is the case that proves it:
 the Rust twin needs a pre-check in `book` *plus* a release path in `checkout` to reach the end
@@ -100,7 +101,7 @@ Each of these cost a debugging session.
 - **A host binding *takes* its `String` argument**, and a field read hands out the same cell, so
   a uid used twice is empty on the second use. Read it once into a local and interpolate
   `` `${local}` `` at every call site — a local survives interpolation, a field does not.
-- **A `tx::with` block must not end in a bare local.** Its tail expression is handed to the host
+- **A `tx::run` block must not end in a bare local.** Its tail expression is handed to the host
   as `Inline::Empty` rather than the value, and the caller sees
   `E-SCRIPT-RUNTIME: cannot serialize empty values`. Return `#{ uid }`, not `uid`.
 - **A block must not end in a `for` loop** either, for the same reason with a different message.
@@ -117,7 +118,7 @@ Each of these cost a debugging session.
 |---|---|
 | `main.rn` | the whole served surface — mounts, the six routes, the object type, the init hook — plus the shared helpers |
 | `bookings.rn` | `book`, `list_bookings`, and the view that keeps the unbilled marker off the wire |
-| `checkout.rn` | checkout, `pay_by_transfer`, `discard` — one `tx::with` each |
+| `checkout.rn` | checkout, `pay_by_transfer`, `discard` — one `tx::run` each |
 | `seed.rn` | `on_init`: the `sellers` row, its published version, the two catalogue services |
 | `nav.rn` | the read-only NAV filing record |
 | `tests.rn` | the 15 cases |

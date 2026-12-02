@@ -55,11 +55,6 @@ fn org_currency_of((code, convert, fee_bp): OrgCurrencyRow) -> OrgCurrency {
 /// The `vies_checks` columns `vies_cached` selects, in order.
 type CachedRow = (bool, Option<String>, Option<String>, Option<String>, Option<String>, i64);
 
-/// The ext-blob object types `delete_party`/`delete_draft` sweep — the SQLite adapter's
-/// `objects::ext_type("party")`/`("invoice")`; a script writing one spells the same name.
-pub(crate) const PARTY_EXT: &str = "party.ext";
-pub(crate) const INVOICE_EXT: &str = "invoice.ext";
-
 fn currency_of(row: CurrencyRow) -> Currency {
 	let (code, price_round_step, cash_round_step, mode, fixed_rate_e6, fee_bp, enabled) = row;
 	Currency {
@@ -423,10 +418,17 @@ pub(crate) fn vat_group_row(row: &PgRow) -> ClResult<InvoiceVatGroup> {
 	})
 }
 
+/// What [`document_row`] reads; `sha256`/`bytes` come from the blob the row points at.
+const DOC_SELECT: &str =
+	"SELECT d.invoice_id, d.kind, b.uid AS blob_uid, b.sha256, b.size AS bytes,
+	 d.template_version, d.rendered_at
+	 FROM invoice_documents d JOIN blobs b ON b.id = d.blob_id";
+
 fn document_row(row: &PgRow) -> ClResult<InvoiceDocument> {
 	Ok(InvoiceDocument {
 		invoice_id: row.try_get("invoice_id").db()?,
 		kind: row.try_get("kind").db()?,
+		blob: mintworks_core::ids::BlobId::from_trusted(row.try_get("blob_uid").db()?),
 		sha256: row.try_get("sha256").db()?,
 		bytes: row.try_get("bytes").db()?,
 		template_version: row.try_get("template_version").db()?,
@@ -1386,16 +1388,6 @@ impl InvoiceStore for PgStore {
 			.execute(&mut *tx.lock().await?)
 			.await
 			.db()?;
-		// The ext blob's `(type, uid)` pair carries no FK, so this is the only thing removing it.
-		if done.rows_affected() > 0 {
-			sqlx::query("DELETE FROM objects WHERE org_id = $1 AND type = $2 AND uid = $3")
-				.bind(org_id)
-				.bind(PARTY_EXT)
-				.bind(uid.as_str())
-				.execute(&mut *tx.lock().await?)
-				.await
-				.db()?;
-		}
 		tx.commit().await?;
 		Ok(done.rows_affected() > 0)
 	}
@@ -1775,14 +1767,13 @@ impl InvoiceStore for PgStore {
 		// freeze the pre-edit note into a PDF served `immutable`. The first render wins — the
 		// row is immutable evidence, so a re-driven render after a template change is a no-op.
 		let res = sqlx::query(
-			"INSERT INTO invoice_documents
-			 (invoice_id, kind, sha256, bytes, template_version, rendered_at)
-			 SELECT $1, 'PDF', $2, $3, $4, $5 FROM invoices WHERE id = $1 AND version = $6
+			"INSERT INTO invoice_documents (invoice_id, kind, blob_id, template_version, rendered_at)
+			 SELECT $1, 'PDF', (SELECT id FROM blobs WHERE uid = $2), $3, $4
+			 FROM invoices WHERE id = $1 AND version = $5
 			 ON CONFLICT (invoice_id, kind) DO NOTHING",
 		)
 		.bind(doc.invoice_id)
-		.bind(&doc.sha256)
-		.bind(doc.bytes)
+		.bind(doc.blob.as_str())
 		.bind(&doc.template_version)
 		.bind(doc.rendered_at.0)
 		.bind(version)
@@ -1793,11 +1784,13 @@ impl InvoiceStore for PgStore {
 	}
 
 	async fn invoice_document(&self, invoice_id: i64) -> ClResult<Option<InvoiceDocument>> {
-		sqlx::query("SELECT * FROM invoice_documents WHERE invoice_id = $1 AND kind = 'PDF'")
-			.bind(invoice_id)
-			.fetch_optional(&mut *self.reader().await?)
-			.await
-			.one(document_row)
+		sqlx::query(sqlx::AssertSqlSafe(format!(
+			"{DOC_SELECT} WHERE d.invoice_id = $1 AND d.kind = 'PDF'"
+		)))
+		.bind(invoice_id)
+		.fetch_optional(&mut *self.reader().await?)
+		.await
+		.one(document_row)
 	}
 
 	async fn mail_queue(&self, mail: &NewMail, caps: &MailCaps) -> ClResult<MailQueued> {
@@ -1843,26 +1836,13 @@ impl InvoiceStore for PgStore {
 	}
 
 	async fn invoice_documents_for(&self, ids: &[i64]) -> ClResult<Vec<InvoiceDocument>> {
-		sqlx::query(
-			"SELECT * FROM invoice_documents WHERE kind = 'PDF' AND invoice_id = ANY($1)
-			 ORDER BY invoice_id",
-		)
+		sqlx::query(sqlx::AssertSqlSafe(format!(
+			"{DOC_SELECT} WHERE d.kind = 'PDF' AND d.invoice_id = ANY($1) ORDER BY d.invoice_id"
+		)))
 		.bind(ids)
 		.fetch_all(&mut *self.reader().await?)
 		.await
 		.all(document_row)
-	}
-
-	async fn invoice_document_in_org(&self, sha256: &str, org_id: i64) -> ClResult<bool> {
-		sqlx::query_scalar(
-			"SELECT EXISTS (SELECT 1 FROM invoice_documents d JOIN invoices i ON i.id = d.invoice_id
-			  WHERE d.sha256 = $1 AND i.org_id = $2)",
-		)
-		.bind(sha256)
-		.bind(org_id)
-		.fetch_one(&mut *self.reader().await?)
-		.await
-		.db()
 	}
 
 	// -- currency

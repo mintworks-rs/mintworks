@@ -24,7 +24,6 @@ pub mod job;
 // Request-id plumbing, mounted by `AppBuilder::run` itself. Nothing outside the crate names it.
 pub(crate) mod log;
 pub mod money;
-pub mod objects;
 pub mod prelude;
 pub mod ratelimit;
 pub mod refs;
@@ -37,6 +36,18 @@ pub mod types;
 pub use app::{App, AppBuilder, AppState};
 pub use ctx::{Actor, Ctx};
 pub use error::{ClResult, Error, Retry};
+
+/// Registers the framework-wide blob uploads: [`blob::SETTINGS`], the sweep handler and its first
+/// job. The `AccountExport`/`AccountErase` hooks for [`blob::BlobHook`] are the composition's:
+/// this crate cannot name `mintworks-auth`'s hook points.
+pub fn install(builder: AppBuilder, _cfg: ()) -> AppBuilder {
+	// `register` installs the handler only; without the seed the sweep never runs.
+	builder
+		.bundle("refs", refs::routes)
+		.settings(blob::SETTINGS)
+		.jobs(blob::register)
+		.on_init(|app: App| async move { blob::seed(&app.store).await })
+}
 
 // There is deliberately no `mintworks_core::routes` bundle to merge: `AppBuilder::run` already
 // mounts `health::public()`, so merging it too trips axum's duplicate-route check and panics at

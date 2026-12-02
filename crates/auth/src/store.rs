@@ -558,7 +558,7 @@ pub trait AuthStore: Send + Sync + 'static {
 	/// them, so the list grows with accounts, not with shared orgs. Uids only: callers needing
 	/// more read `org_by_uid`.
 	/// Unbounded; add a cursor argument when a deployment outgrows one page.
-	async fn active_tenant_org_uids(&self) -> ClResult<Vec<OrgId>>;
+	async fn active_org_uids(&self) -> ClResult<Vec<OrgId>>;
 
 	async fn update_org(
 		&self,
@@ -1028,11 +1028,6 @@ pub struct ErasurePlan {
 	pub billing_parties: &'static [ErasedCol],
 	/// `invoice_emails` columns cleared, for the mail of invoices billed to those parties.
 	pub invoice_emails: &'static [ErasedCol],
-	/// `objects` columns cleared, `kind = 'PERSONAL'` orgs owned by the account. An opaque JSON
-	/// `body` has no columns to blank, so the entry is the whole body; the `object_index` rows
-	/// derived from it are dropped by the store in the same transaction, as mechanics rather
-	/// than an allowlist entry.
-	pub objects: &'static [ErasedCol],
 	/// `agent_runs` columns cleared, for the account's runs. The run row itself is kept; its
 	/// `agent_run_events` are deleted with it, before `account_id` is cleared. Empty: neither.
 	pub agent_runs: &'static [ErasedCol],

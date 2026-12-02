@@ -12,7 +12,7 @@ use crate::fixture::{Fixture, call, req};
 use crate::routes::{Level, routes};
 use crate::subjects::clone_subject;
 
-/// Script routes are declared at runtime, not by literal.
+/// Script routes are declared at runtime, not by literal; the fixture's are [`script_routes`].
 const SKIP: &[&str] = &["crates/script/src/routes.rs"];
 
 pub async fn check(fx: &'static Fixture) {
@@ -49,6 +49,7 @@ pub async fn check(fx: &'static Fixture) {
 		}
 		scanned.extend(scan(&rel, &std::fs::read_to_string(&f).unwrap(), &mut problems));
 	}
+	scanned.extend(script_routes(crate::fixture::SCRIPT));
 	for (m, p) in scanned.difference(&specs) {
 		problems.push(format!("no RouteSpec: {m} {p}"));
 	}
@@ -76,6 +77,19 @@ pub fn no_preflight() {
 		.filter_map(|s| s.path.strip_prefix("/api/auth/").map(str::to_owned))
 		.collect();
 	assert_eq!(js, rs, "NO_PREFLIGHT in js/client/src/http.ts drifted from the public auth POSTs");
+}
+
+/// `(METHOD, path)` for every `app.<verb>("<path>"` the fixture's Rune script declares: the
+/// registry mounts the framework bundles, the script mounts these.
+fn script_routes(src: &str) -> Vec<(String, String)> {
+	src.lines()
+		.filter_map(|l| {
+			let (verb, rest) = l.trim().strip_prefix("app.")?.split_once("(\"")?;
+			let method =
+				["get", "post", "put", "patch", "delete"].contains(&verb).then_some(verb)?;
+			Some((method.to_uppercase(), rest.split_once('"')?.0.to_owned()))
+		})
+		.collect()
 }
 
 fn placeholder(path: &str) -> String {

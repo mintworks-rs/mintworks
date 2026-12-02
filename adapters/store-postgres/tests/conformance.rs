@@ -36,11 +36,6 @@ mod billing {
 	mintworks_store_conformance::billing_tests!(PgHarness);
 }
 
-mod objects {
-	use super::common::PgHarness;
-	mintworks_store_conformance::objects_tests!(PgHarness);
-}
-
 mod pdf {
 	use super::common::PgHarness;
 	mintworks_store_conformance::pdf_tests!(PgHarness);

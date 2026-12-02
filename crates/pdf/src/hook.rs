@@ -4,15 +4,15 @@
 
 use std::sync::Arc;
 
-use mintworks_core::{ClResult, Error, ids::AccountId};
+use mintworks_core::{ClResult, ids::AccountId};
 use serde_json::{Value, json};
 
-use crate::{DocumentStore, doc_path};
+use crate::DocumentStore;
 
+/// Pairs with `mintworks_core::blob::BlobHook`, which erases the PDFs themselves: a document's
+/// bytes are a blob of its org.
 pub struct DocumentHook {
 	pub docs: Arc<dyn DocumentStore>,
-	/// `Config::data_dir`, the root [`doc_path`] fans out from.
-	pub data_dir: String,
 }
 
 /// Registered on `mintworks_auth::hooks` by the composition root, as export section `"documents"`.
@@ -36,17 +36,7 @@ impl DocumentHook {
 		Ok(json!(docs))
 	}
 
-	/// Idempotent: files go before rows, so a failed removal leaves the rows for the retry to
-	/// find, and a file already removed is not an error.
 	pub async fn erase(&self, acc: &AccountId) -> ClResult<()> {
-		for sha in self.docs.documents_orphaned_by_account(acc).await? {
-			match std::fs::remove_file(doc_path(&self.data_dir, &sha)?) {
-				Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-					return Err(Error::internal(format!("mintworks-pdf: remove {sha}: {e}")));
-				}
-				_ => {}
-			}
-		}
 		self.docs.documents_erase_account(acc).await
 	}
 }

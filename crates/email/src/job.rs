@@ -2,14 +2,14 @@
 //! The `SEND_EMAIL` job: the only way mail leaves this framework.
 //!
 //! `mintworks-core` reserves the kind but registers no handler; the application wires this one
-//! in with `AppBuilder::jobs(mintworks_email::job::register)`. Retry, backoff and the terminal
+//! in with `AppBuilder::jobs(mintworks_email::register)`. Retry, backoff and the terminal
 //! `FAILED` state all belong to `mintworks_core::job::Runner`.
 
 use std::{path::PathBuf, sync::Arc};
 
 use mintworks_core::{
 	App, ClResult, Error,
-	blob::{blob_path, sha_path},
+	blob::blob_path,
 	error::StatusCode,
 	job::{Job, Runner},
 	store::CoreStore,
@@ -26,7 +26,7 @@ pub const KIND: &str = "SEND_EMAIL";
 ///
 /// # Errors
 /// `Error::Validation` when `reply_to` is set but is not a bare email address.
-pub async fn enqueue(store: &Arc<dyn CoreStore>, req: &SendEmail) -> ClResult<Option<i64>> {
+pub(crate) async fn enqueue(store: &Arc<dyn CoreStore>, req: &SendEmail) -> ClResult<Option<i64>> {
 	validate(req)?;
 	let payload = serde_json::to_string(req)
 		.map_err(|e| Error::internal(format!("cannot serialise {KIND}: {e}")))?;
@@ -57,9 +57,6 @@ fn validate(req: &SendEmail) -> ClResult<()> {
 /// A missing blob is `E-EMAIL-ATTACHMENT-MISSING` and **retryable**: an app may enqueue before
 /// the PDF it attaches has finished rendering. Over the cap is `E-EMAIL-ATTACHMENT-TOO-LARGE`,
 /// permanent — the mail fails visibly rather than going out without the file.
-///
-/// Falls back to `documents/…/{sha}.pdf`, where invoice PDFs rendered before they moved into
-/// `blobs/` still live (the same fallback as `mintworks_invoice`'s `Invoices::document`).
 pub(crate) fn load_attachments(
 	data_dir: &str,
 	atts: &[Attachment],
@@ -72,9 +69,7 @@ pub(crate) fn load_attachments(
 		if a.sha256.len() != 64 || !a.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
 			return Err(Error::validation(format!("attachment '{}': bad sha256", a.filename)));
 		}
-		let blob = blob_path(data_dir, &a.sha256)?;
-		let path =
-			if blob.is_file() { blob } else { sha_path(data_dir, "documents", &a.sha256, ".pdf")? };
+		let path = blob_path(data_dir, &a.sha256)?;
 		let io = |e: std::io::Error| {
 			if e.kind() == std::io::ErrorKind::NotFound {
 				Error::coded_retry(
@@ -99,7 +94,7 @@ pub(crate) fn load_attachments(
 	Ok(out)
 }
 
-/// `AppBuilder::jobs(mintworks_email::job::register)`.
+/// `AppBuilder::jobs(mintworks_email::register)`.
 pub fn register(runner: &mut Runner, app: App) {
 	runner.register(KIND, move |job| {
 		let app = app.clone();
@@ -119,21 +114,19 @@ async fn run(app: &App, job: &Job) -> ClResult<()> {
 /// single-use link must not have that link sitting in `jobs.payload` — `mintworks_auth::job` keeps
 /// an account uid there instead, mints the token when its own handler runs, and finishes
 /// through here.
-pub async fn deliver(app: &App, req: SendEmail) -> ClResult<()> {
-	// `retryable`: a bad `email.template_dir` must delay this mail, not destroy it — the read
-	// parses, so it raises `Error::Setting`, which is `Retry::Never`.
-	let dir =
-		PathBuf::from(app.settings.text("email.template_dir").await.map_err(sender::retryable)?);
+pub(crate) async fn deliver(app: &App, req: SendEmail) -> ClResult<()> {
 	let mut vars = req.vars;
 	if let Value::Object(map) = &mut vars {
 		map.insert("base_url".into(), Value::String(app.config.base_url.clone()));
 	}
+	// `retryable`: a bad setting must delay this mail, not destroy it — the read parses, so it
+	// raises `Error::Setting`, which is `Retry::Never`.
 	let app_dir = app.settings.text("email.app_template_dir").await.map_err(sender::retryable)?;
 	let dirs: Vec<PathBuf> = [app_dir.trim()]
 		.into_iter()
 		.filter(|d| !d.is_empty())
 		.map(PathBuf::from)
-		.chain([dir])
+		.chain([PathBuf::from(template::BUILTIN)])
 		.collect();
 	let out = template::render_in(&dirs, &req.template, &req.lang, &vars)?;
 	let attachments = if req.attachments.is_empty() {
@@ -215,7 +208,7 @@ mod tests {
 		let req =
 			|r: Option<&str>| SendEmail { reply_to: r.map(str::to_owned), ..SendEmail::default() };
 		validate(&req(None)).unwrap();
-		validate(&req(Some("billing@tenant.example"))).unwrap();
+		validate(&req(Some("billing@org.example"))).unwrap();
 		validate(&req(Some(""))).unwrap_err();
 		validate(&req(Some("a@b.c\r\nBcc: x@y.z"))).unwrap_err();
 	}

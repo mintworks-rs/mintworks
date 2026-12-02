@@ -3,8 +3,8 @@
 
 pub fn main(app) {
 	// `email.*` is `.required()`; a suite has no `.env`, and the harness sends no mail.
-	app.test_default("email.from", "noreply@subscription.test");
-	app.test_default("email.smtp.host", "localhost");
+	app.test_setting("email.from", "noreply@subscription.test");
+	app.test_setting("email.smtp.host", "localhost");
 
 	app.feature("entitle");
 	app.entitlement("export", "feature");
@@ -106,7 +106,16 @@ pub fn main(app) {
 	app.post("/api/demo/has-in-own", has_in_own);
 
 	// Refs: an app ref type admitting at activation (`params.admits`), and a later redeem.
-	app.object_type("activation", #{});
+	// `$n` placeholders: this app's suite also runs on PostgreSQL, and SQLite reads `$1` too.
+	app.table("activation", #{
+		cols: #{
+			id:          "INTEGER PRIMARY KEY",
+			org_id:      "INTEGER NOT NULL",
+			account_uid: "TEXT NOT NULL",
+			ref_uid:     "TEXT",
+		},
+		indexes: [["org_id", "account_uid"]],
+	});
 	app.on_event("auth.account_activated", on_activated);
 	app.post("/api/demo/activation", activation);
 	app.post("/api/demo/redeem", redeem);
@@ -132,7 +141,7 @@ pub async fn on_org_deleted(ctx, org_uid) {
 	settings::set(ctx, "app.last_deleted_org", org_uid, #{}).await
 }
 
-/// Spends 10 `ai_credits` per call; a retried `idem` spends once. 402 `E-ENT-EXHAUSTED` when short.
+/// Spends 10 `ai_credits` per call; a retried `idem` spends once. 402 `E-ENTITLE-EXHAUSTED` when short.
 pub async fn generate(ctx, req) {
 	let body = req.body;
 	let balance = entitle::consume(ctx, "ai_credits", 10, `${body.idem}`).await?;
@@ -150,26 +159,34 @@ pub async fn activate(ctx, req) {
 	plans::activate(ctx, req.body.uid, None).await
 }
 
-/// `entitle::has_in` from a request, escalated: refused, since any route could then read any
-/// org's entitlements.
+/// `sys::in_org` from an escalated request: refused, since any route could then read any org's
+/// entitlements.
 pub async fn has_in(ctx, req) {
-	Ok(#{ export: entitle::has_in(sys::escalate(ctx)?, req.body.org, "export").await? })
+	let ctx = sys::in_org(sys::escalate(ctx)?, req.body.org).await?;
+	Ok(#{ export: entitle::has(ctx, "export").await? })
 }
 
-/// `entitle::has_in` with the caller's own ctx: served for an org the user is a member of.
+/// `sys::in_org` with the caller's own ctx: served for an org the user is a member of.
 pub async fn has_in_own(ctx, req) {
-	Ok(#{ export: entitle::has_in(ctx, req.body.org, "export").await? })
+	Ok(#{ export: entitle::has(sys::in_org(ctx, req.body.org).await?, "export").await? })
 }
 
 /// Runs on its own task in the root org's `System` ctx, so it leaves a row the suite polls for.
 pub async fn on_activated(ctx, event) {
-	objects::put(ctx, "activation", `${event.account}`, #{ refUid: event.refUid }).await?;
+	db::exec(ctx, "INSERT INTO activation (org_id, account_uid, ref_uid) VALUES ($1, $2, $3)",
+		[db::org(ctx)?, `${event.account}`, event.refUid]).await?;
 	Ok(())
 }
 
 /// What `on_activated` recorded for `#{account}`, or `()`. Root org only: that is where it wrote.
 pub async fn activation(ctx, req) {
-	Ok(#{ row: objects::get(ctx, "activation", `${req.body.account}`).await? })
+	let rows = db::query(ctx, "SELECT ref_uid FROM activation
+		WHERE org_id = $1 AND account_uid = $2 ORDER BY id DESC LIMIT 1",
+		[db::org(ctx)?, `${req.body.account}`]).await?;
+	if rows.is_empty() {
+		return Ok(#{ row: () });
+	}
+	Ok(#{ row: #{ body: #{ refUid: rows[0].ref_uid } } })
 }
 
 /// `#{org, account, appRole}`; the caller needs ADMIN on `org`, which need not be its active org.
@@ -199,8 +216,8 @@ pub async fn my_orgs(ctx, req) {
 
 /// `#{org?}`: without `org`, the no-argument form, which is the active org.
 pub async fn members(ctx, req) {
-	if req.body.get("org").is_some() {
-		Ok(#{ items: auth::members_in(ctx, req.body).await? })
+	if let Some(org) = req.body.get("org") {
+		Ok(#{ items: auth::members(sys::in_org(ctx, org).await?).await? })
 	} else {
 		Ok(#{ items: auth::members(ctx).await? })
 	}
@@ -211,36 +228,39 @@ pub async fn member_uids(ctx, req) {
 	Ok(#{ items: auth::member_uids(ctx, req.body).await? })
 }
 
-/// `#{org, key, account}`.
+/// `#{org, key, account}`: the seat calls act on the ctx's org, so switch to `org` first.
 pub async fn seat_assign(ctx, req) {
-	Ok(#{ seated: seat::assign(ctx, req.body).await? })
+	let ctx = sys::in_org(ctx, req.body.org).await?;
+	Ok(#{ seated: entitle::seat_assign(ctx, #{ key: req.body.key, account: req.body.account }).await? })
 }
 
-/// `#{org, key, account}`: seats inside `tx::with`, then rolls the block back.
+/// `#{org, key, account}`: seats inside `tx::run`, then rolls the block back.
 pub async fn seat_assign_rollback(ctx, req) {
-	tx::with(ctx, async |ctx| {
-		seat::assign(ctx, req.body).await?;
+	let ctx = sys::in_org(ctx, req.body.org).await?;
+	tx::run(ctx, async |ctx| {
+		entitle::seat_assign(ctx, #{ key: req.body.key, account: req.body.account }).await?;
 		Err(err::conflict("rollback"))
 	}).await
 }
 
 /// `#{org, key, account}`.
 pub async fn seat_release(ctx, req) {
-	Ok(#{ released: seat::release(ctx, req.body).await? })
+	let ctx = sys::in_org(ctx, req.body.org).await?;
+	Ok(#{ released: entitle::seat_release(ctx, #{ key: req.body.key, account: req.body.account }).await? })
 }
 
 /// `#{org, key}`.
 pub async fn seat_list(ctx, req) {
-	Ok(#{ items: seat::list(ctx, req.body).await? })
+	Ok(#{ items: entitle::seat_list(sys::in_org(ctx, req.body.org).await?, #{ key: req.body.key }).await? })
 }
 
 /// `#{account}`.
 pub async fn seat_of_account(ctx, req) {
-	Ok(#{ items: seat::of_account(ctx, req.body.account).await? })
+	Ok(#{ items: entitle::seat_of_account(ctx, req.body.account).await? })
 }
 
 /// `#{subject}`: caps the subject at 0, books one paid call, then answers `spend::check`'s
-/// refusal — 402 `E-SPEND-BUDGET`. Outside `tx::with`: `record` and `check` refuse inside one.
+/// refusal — 402 `E-SPEND-BUDGET`. Outside `tx::run`: `record` and `check` refuse inside one.
 pub async fn spend_capped(ctx, req) {
 	let subject = `${req.body.subject}`;
 	spend::set_budget(ctx, subject.clone(), 300).await?;
@@ -323,8 +343,8 @@ pub async fn redeem(ctx, req) {
 /// The seller and the services the offers name, idempotent on every boot. A demo, so the values
 /// are fixed rather than read from `.env` as `examples/booking/app-rune/seed.rn` does.
 pub async fn seed(ctx) {
-	invoices::put_seller(ctx, #{ seriesCode: "S-", navBaseUrl: "" }).await?;
-	invoices::sync_seller(ctx, #{
+	invoice::put_seller(ctx, #{ seriesCode: "S-", navBaseUrl: "" }).await?;
+	invoice::sync_seller(ctx, #{
 		name: "Előfizetés Demo Kft.",
 		country: "HU",
 		taxNumber: "23310795208",
@@ -334,7 +354,7 @@ pub async fn seed(ctx) {
 		bankAccount: "12345678-12345678-12345678",
 		bankName: "Példa Bank Zrt.",
 	}).await?;
-	invoices::sync_services(ctx, [
+	invoice::sync_services(ctx, [
 		#{ code: "PLAN", name: "Előfizetés", description: (), unit: "month",
 		   unitPrice: money("0.00", "HUF")?, vatCode: "STD27" },
 		#{ code: "STORAGE", name: "Tárhely bővítés", description: (), unit: "month",

@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `RENDER_DOC`: render a template directory to a content-addressed PDF under `DATA_DIR`.
+//! `RENDER_DOC`: render a template directory to a PDF stored as a blob of the document's org.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::ids::DocId;
+use axum::body::Bytes;
 use mintworks_core::app::App;
+use mintworks_core::blob::Blobs;
+use mintworks_core::ctx::Ctx;
 use mintworks_core::error::{ClResult, Error};
 use mintworks_core::job::{Job, Runner};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::store::DocumentStore;
+use crate::store::{DocumentStore, blob_holder};
 
 pub const KIND_RENDER_DOC: &str = "RENDER_DOC";
 
@@ -28,13 +31,14 @@ struct Payload {
 	/// Each entry becomes `sys.inputs.<key>`.
 	#[serde(default)]
 	inputs: BTreeMap<String, String>,
-	/// The `documents.uid` to mark rendered, when [`crate::Documents`] enqueued it.
-	#[serde(default)]
-	doc: Option<String>,
+	/// The `documents.uid` to mark rendered.
+	doc: String,
+	/// The document's `org_id`, which owns the blob.
+	org: i64,
 }
 
-/// Registers the `RENDER_DOC` handler; payload directories resolve under `root`. `docs` is
-/// required for a payload carrying `doc`, i.e. one [`crate::Documents`] enqueued.
+/// Registers the `RENDER_DOC` handler; payload directories resolve under `root`. Every payload
+/// names a document, so a job without `docs` fails.
 pub fn register(
 	runner: &mut Runner,
 	app: App,
@@ -47,13 +51,20 @@ pub fn register(
 			let p: Payload = serde_json::from_str(&job.payload).map_err(|e| {
 				Error::internal(format!("mintworks-pdf: bad {KIND_RENDER_DOC} payload: {e}"))
 			})?;
-			let doc = p.doc.clone();
-			let (sha256, bytes) = run(&app.config.data_dir, &root, p).await?;
-			if let Some(uid) = doc {
-				let docs = docs.as_ref().ok_or_else(|| {
-					Error::internal("mintworks-pdf: RENDER_DOC for a document, no DocumentStore")
-				})?;
-				docs.document_rendered(&DocId::from_trusted(uid), &sha256, bytes).await?;
+			let docs = docs.as_ref().ok_or_else(|| {
+				Error::internal("mintworks-pdf: RENDER_DOC without a DocumentStore")
+			})?;
+			let (uid, org) = (DocId::from_trusted(p.doc.clone()), p.org);
+			let (sha256, pdf) = run(&root, p).await?;
+			// Claimed before the row names it, so `BLOB_GC` never collects a live document.
+			let (ctx, blobs, holder) =
+				(Ctx::system("pdf-render"), Blobs::from_app(&app)?, blob_holder(&uid));
+			let blob = blobs.put(&ctx, org, Bytes::from(pdf), "application/pdf", None).await?;
+			blobs.claim(&ctx, blob.as_str(), &holder).await?;
+			if docs.document_rendered(&uid, &blob).await? {
+				blobs.release_others(&ctx, &holder, &blob).await?;
+			} else {
+				blobs.release(&ctx, blob.as_str(), &holder).await?;
 			}
 			app.store.job_set_result(job.id, &sha256).await
 		}
@@ -65,7 +76,8 @@ pub(crate) fn is_contained(rel: &Path) -> bool {
 	rel.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-async fn run(data_dir: &str, root: &Path, p: Payload) -> ClResult<(String, i64)> {
+/// The PDF and its sha256, which the job row hands back as its result.
+async fn run(root: &Path, p: Payload) -> ClResult<(String, Vec<u8>)> {
 	let rel = Path::new(&p.dir);
 	if !is_contained(rel) {
 		return Err(Error::internal(format!(
@@ -74,20 +86,10 @@ async fn run(data_dir: &str, root: &Path, p: Payload) -> ClResult<(String, i64)>
 		)));
 	}
 	let dir = root.join(rel);
-	let data_dir = data_dir.to_owned();
-	tokio::task::spawn_blocking(move || -> ClResult<(String, i64)> {
+	tokio::task::spawn_blocking(move || -> ClResult<(String, Vec<u8>)> {
 		let files = crate::load_dir(&dir)?;
 		let pdf = crate::render(&files, &p.main, &p.inputs, false)?;
-		let sha256 = hex::encode(Sha256::digest(&pdf));
-		let path = crate::doc_path(&data_dir, &sha256)?;
-		if let Some(parent) = path.parent() {
-			std::fs::create_dir_all(parent)
-				.map_err(|e| Error::Unavailable(format!("mintworks-pdf: mkdir: {e}")))?;
-		}
-		// Content-addressed: an identical file already there is the same bytes.
-		std::fs::write(&path, &pdf)
-			.map_err(|e| Error::Unavailable(format!("mintworks-pdf: write: {e}")))?;
-		Ok((sha256, i64::try_from(pdf.len()).unwrap_or(i64::MAX)))
+		Ok((hex::encode(Sha256::digest(&pdf)), pdf))
 	})
 	.await
 	.map_err(|e| Error::internal(format!("mintworks-pdf: render task: {e}")))?

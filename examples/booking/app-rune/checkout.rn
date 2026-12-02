@@ -3,9 +3,9 @@
 //!
 //! **No claim protocol.** `../app-rust/src/bookings.rs` claims (`chk_<ULID>`) before it drafts
 //! only because `Invoices::draft` and `settle` are two transactions, so a crash between them
-//! strands the set; `tx::with` makes them one, leaving nothing to claim, release or alert on.
+//! strands the set; `tx::run` makes them one, leaving nothing to claim, release or alert on.
 
-/// How many bookings one checkout bills. The whole block is one draft plus N object writes while
+/// How many bookings one checkout bills. The whole block is one draft plus one claim while
 /// holding the process's only writer connection, and `script.tx_timeout_ms` defaults to 2000 ms;
 /// 50 lines is already a large consultancy invoice and the remainder is simply the next
 /// checkout's set, exactly as the Rust `LIMIT` intended.
@@ -24,38 +24,35 @@ pub async fn checkout(ctx, req) {
 	// OWNER of their own org only, so `Invoices`'s seller-org gate refuses the customer's own
 	// ctx. `../app-rust/src/bookings.rs` escalates the same way and for the same reason.
 	let sys = sys::escalate(ctx)?;
-	// **The block yields an object, never a bare local.** A `tx::with` closure whose tail
+	let org = db::org(sys)?;
+	// **The block yields an object, never a bare local.** A `tx::run` closure whose tail
 	// expression is a local variable hands the host `Inline::Empty` instead of that value, and
 	// `E-SCRIPT-RUNTIME: cannot serialize empty values` is all the caller ever sees.
-	let done = tx::with(sys, async |sys| {
-		let page = objects::query(sys, "booking", "$.invoiceUid", unbilled(),
-		                          #{ limit: checkout_limit() }).await?;
+	let done = tx::run(sys, async |sys| {
+		// Oldest first: a stable order is what makes a retried checkout draw the same document.
+		let rows = db::query(sys, `SELECT ${booking_cols()} FROM booking
+			WHERE org_id = ? AND invoice_uid IS NULL ORDER BY id LIMIT ?`,
+			[org, checkout_limit()]).await?;
 		let lines = [];
-		let pending = [];
-		for row in page.items {
-			let b = row.body;
-			// `objects::query` answers newest-first; an invoice's lines read oldest-first, and
-			// a stable order is what makes a retried checkout draw the same document.
-			lines.insert(0, line_for(b)?);
-			pending.push(#{ uid: `${row.uid}`, body: b });
+		for b in rows {
+			lines.push(line_for(b)?);
 		}
 		if lines.is_empty() {
 			return ();
 		}
+		let last = rows[rows.len() - 1].id;
 		// `partyUid` omitted: absent is `Party::OrgDefault`, which is what
 		// `../app-rust/src/bookings.rs` asks for.
 		// No method: `draft` refuses CARD, and `billing::pay` stamps it when the payment starts.
-		let inv = invoices::draft(sys, #{ lines }).await?;
+		let inv = invoice::draft(sys, #{ lines }).await?;
 		let uid = `${inv.uid}`;
-		for p in pending {
-			let b = p.body;
-			b.insert("invoiceUid", `${uid}`);
-			objects::put(sys, "booking", `${p.uid}`, b).await?;
-		}
+		// `id <= last` claims exactly the rows drafted, not one booked since the read.
+		db::exec(sys, "UPDATE booking SET invoice_uid = ? WHERE org_id = ? AND invoice_uid IS NULL
+			AND id <= ?", [`${uid}`, org, last]).await?;
 		// A transfer is issued here: it has nothing to redirect to and needs a number to quote
 		// as its payment reference.
 		if issue_it {
-			invoices::issue(sys, `${uid}`).await?;
+			invoice::issue(sys, `${uid}`).await?;
 		}
 		#{ uid }
 	}).await?;
@@ -67,7 +64,7 @@ pub async fn checkout(ctx, req) {
 			// does too: a started payment locks the draft to `PENDING`, so a copy taken before
 			// it is a status behind and the page would offer to edit a frozen invoice.
 			let redirect = card_redirect(ctx, `${uid}`, `${method}`, body).await?;
-			let inv = invoices::full(ctx, `${uid}`).await?;
+			let inv = invoice::full(ctx, `${uid}`).await?;
 			inv.insert("redirectUrl", redirect);
 			Ok(inv)
 		}
@@ -91,12 +88,11 @@ async fn card_redirect(ctx, invoice_uid, method, body) {
 		Some(p) => `${p}`,
 		None => return Ok(()),
 	};
-	let base = env_req("APP_BASE_URL")?;
-	// `requestId` omitted: `billing::pay` defaults it to the invoice uid, and `payments` is
-	// UNIQUE (org_id, request_id), so a retried checkout finds its existing payment instead of
-	// opening a second one at the gateway.
+	let base = settings::get(ctx, "base_url", #{}).await?;
+	// Pinned to the invoice so a retried start reuses its payment (UNIQUE (org_id, request_id)).
 	let started = billing::pay(ctx, `${invoice_uid}`, #{
 		provider,
+		requestId: `${invoice_uid}`,
 		returnUrl: `${base}/invoices/${invoice_uid}`,
 	}).await;
 	match started {
@@ -114,9 +110,9 @@ pub async fn pay_by_transfer(ctx, req) {
 	let uid = `${req.path.uid}`;
 	let sys = sys::escalate(ctx)?;
 	refuse_if_payment_open(sys, uid).await?;
-	tx::with(sys, async |sys| {
-		invoices::patch(sys, `${uid}`, #{ paymentMethod: "TRANSFER" }).await?;
-		invoices::issue(sys, `${uid}`).await?
+	tx::run(sys, async |sys| {
+		invoice::patch(sys, `${uid}`, #{ paymentMethod: "TRANSFER" }).await?;
+		invoice::issue(sys, `${uid}`).await?
 	}).await?
 }
 
@@ -124,12 +120,12 @@ pub async fn pay_by_transfer(ctx, req) {
 /// or one whose money already moved, must not have its draft deleted — `delete_draft` drops the
 /// link row, so a later settle finds no invoice and the bookings bill twice.
 ///
-/// Called before `tx::with`, never inside it: `billing::refresh_invoice` is a gateway round trip
+/// Called before `tx::run`, never inside it: `billing::refresh_invoice` is a gateway round trip
 /// and the block holds the process's only writer connection.
 async fn refuse_if_payment_open(ctx, uid) {
 	for p in billing::refresh_invoice(ctx, `${uid}`).await? {
 		if p.live || p.moved {
-			return Err(err::app(409, "E-APP-PAYMENT-OPEN", "a payment is open on this draft")?);
+			return Err(err::app(409, "E-APP-PAYMENT-OPEN", "a payment is open on this draft"));
 		}
 	}
 	Ok(())
@@ -145,18 +141,10 @@ pub async fn discard(ctx, req) {
 	let uid = `${req.path.uid}`;
 	let sys = sys::escalate(ctx)?;
 	refuse_if_payment_open(sys, uid).await?;
-	tx::with(sys, async |sys| {
-		invoices::delete_draft(sys, `${uid}`).await?;
-		let page = objects::query(sys, "booking", "$.invoiceUid", `${uid}`, ()).await?;
-		let released = 0;
-		for row in page.items {
-			let body = row.body;
-			body.insert("invoiceUid", unbilled());
-			objects::put(sys, "booking", `${row.uid}`, body).await?;
-			released += 1;
-		}
-		// An explicit tail: a block ending in a `for` loop hands the host the loop's own value,
-		// which is not representable as JSON.
+	tx::run(sys, async |sys| {
+		invoice::delete_draft(sys, `${uid}`).await?;
+		let released = db::exec(sys, "UPDATE booking SET invoice_uid = NULL
+			WHERE org_id = ? AND invoice_uid = ?", [db::org(sys)?, `${uid}`]).await?;
 		#{ released }
 	}).await?;
 	resp::no_content()

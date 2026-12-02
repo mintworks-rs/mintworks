@@ -26,10 +26,12 @@ struct SearchTool {
 }
 
 /// `web_search` and `fetch`, for [`crate::Tools::add`].
+/// Empty when no `SearchStore` is registered.
 pub fn search_tools(app: &App) -> Vec<Arc<dyn Tool>> {
+	let Ok(search) = Search::from_app(app) else { return Vec::new() };
 	[Op::WebSearch, Op::Fetch]
 		.into_iter()
-		.map(|op| Arc::new(SearchTool { search: Search::new(app.clone()), op }) as Arc<dyn Tool>)
+		.map(|op| Arc::new(SearchTool { search: search.clone(), op }) as Arc<dyn Tool>)
 		.collect()
 }
 

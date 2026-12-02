@@ -44,7 +44,11 @@ fn schedule(raw: &str) -> Vec<i64> {
 
 /// Every issued invoice past its due date and not yet fully paid, oldest first — the admin
 /// API's aging list. `org_id` `None` is every org, which is what the sweep asks for.
-pub async fn aging(app: &App, org_id: Option<i64>, limit: i64) -> ClResult<Vec<OverdueInvoice>> {
+pub(crate) async fn aging(
+	app: &App,
+	org_id: Option<i64>,
+	limit: i64,
+) -> ClResult<Vec<OverdueInvoice>> {
 	store(app)?.overdue_invoices(org_id, None, limit).await
 }
 
@@ -63,9 +67,9 @@ pub async fn seed(store: &Arc<dyn CoreStore>) -> ClResult<()> {
 	job::seed_periodic(store, KIND).await
 }
 
-/// One pass of the reminder sweep. Public so a test can drive it without the job runner; the
+/// One pass of the reminder sweep. Reached through `Billing::sweep` without the job runner; the
 /// application reaches it through [`register`].
-pub async fn sweep(app: &App) -> ClResult<()> {
+pub(crate) async fn sweep(app: &App) -> ClResult<()> {
 	let steps = schedule(&app.settings.text(SCHEDULE_SETTING).await?);
 	if steps.is_empty() {
 		return Ok(());

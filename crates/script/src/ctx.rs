@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `Ctx` as an opaque Rune handle: read accessors only, and no constructor script can reach.
 
-use mintworks_core::{Actor, App, Ctx};
+use mintworks_core::{Actor, App, ClResult, Ctx};
 use rune::{Any, ContextError, Module};
 
 use crate::value::ScriptError;
@@ -10,7 +10,7 @@ use crate::value::ScriptError;
 ///
 /// The `App` travels with the `Ctx` because a Rune host function is a free `fn` that captures
 /// nothing, and every bound service method needs one to build its handle. It is the same `App`
-/// inside a `tx::with` block as outside: the transaction is joined by task, not by handle.
+/// inside a `tx::run` block as outside: the transaction is joined by task, not by handle.
 ///
 /// There is no Rune constructor for this type and there must never be one — that is what makes
 /// `Actor` unmintable from script, and `Actor::System` is the most privileged actor there is.
@@ -27,7 +27,7 @@ impl ScriptCtx {
 		Self { app, ctx }
 	}
 
-	/// Infallible: a call inside `tx::with` joins the transaction whichever ctx made it. The
+	/// Infallible: a call inside `tx::run` joins the transaction whichever ctx made it. The
 	/// `Result` only keeps the call sites uniform.
 	#[allow(clippy::unnecessary_wraps)]
 	pub fn app(&self) -> Result<&App, ScriptError> {
@@ -37,6 +37,15 @@ impl ScriptCtx {
 	#[must_use]
 	pub fn ctx(&self) -> &Ctx {
 		&self.ctx
+	}
+
+	/// A feature's service handle plus an owned ctx, so the caller can drop the non-`Send` `Ref`
+	/// before its first `.await`.
+	pub(crate) fn handle<T>(
+		&self,
+		from_app: impl FnOnce(&App) -> ClResult<T>,
+	) -> crate::error::R<(T, Ctx)> {
+		Ok((from_app(&self.app).map_err(ScriptError)?, self.ctx.clone()))
 	}
 }
 

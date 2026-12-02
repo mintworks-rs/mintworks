@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::OauthIdentityId;
-use crate::oauth::{self, IdentityView};
+use crate::oauth::IdentityView;
 use crate::service_api::Auth;
 use crate::store::{AccountStatus, OrgKind, Role};
 use crate::token::AccountBody;
@@ -137,7 +137,7 @@ pub async fn get_setting(
 	Path(key): Path<String>,
 	ctx: Ctx,
 ) -> ClResult<Json<SettingBody>> {
-	Ok(Json(SettingBody { value: Auth::new(app).account_setting(&ctx, &key).await? }))
+	Ok(Json(SettingBody { value: Auth::from_app(&app)?.account_setting(&ctx, &key).await? }))
 }
 
 /// `PUT /api/account/settings/{key}` — body `{"value": …|null}`.
@@ -147,7 +147,9 @@ pub async fn put_setting(
 	ctx: Ctx,
 	Json(req): Json<SettingRequest>,
 ) -> ClResult<StatusCode> {
-	Auth::new(app).set_account_setting(&ctx, &key, req.value.as_ref()).await?;
+	Auth::from_app(&app)?
+		.set_account_setting(&ctx, &key, req.value.as_ref())
+		.await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -157,12 +159,12 @@ pub async fn patch(
 	ctx: Ctx,
 	Json(req): Json<AccountPatch>,
 ) -> ClResult<Json<AccountBody>> {
-	Ok(Json(Auth::new(app).update_account(&ctx, &req).await?))
+	Ok(Json(Auth::from_app(&app)?.update_account(&ctx, &req).await?))
 }
 
 /// `GET /api/account/oauth`.
 pub async fn oauth_list(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Vec<IdentityView>>> {
-	Ok(Json(oauth::oauth_identities(&app, &ctx).await?))
+	Ok(Json(Auth::from_app(&app)?.oauth_identities(&ctx).await?))
 }
 
 #[derive(Deserialize)]
@@ -179,7 +181,7 @@ pub async fn oauth_connect(
 	Query(q): Query<ConnectQuery>,
 	ctx: Ctx,
 ) -> ClResult<Response> {
-	let (url, cookie) = oauth::oauth_connect(&app, &ctx, &provider, q.next).await?;
+	let (url, cookie) = Auth::from_app(&app)?.oauth_connect(&ctx, &provider, q.next).await?;
 	let cookie = HeaderValue::from_str(&cookie)
 		.map_err(|e| Error::internal(format!("oauth cookie: {e}")))?;
 	let mut resp = Json(serde_json::json!({ "url": url })).into_response();
@@ -194,7 +196,7 @@ pub async fn oauth_unlink(
 	Path(uid): Path<String>,
 	ctx: Ctx,
 ) -> ClResult<StatusCode> {
-	oauth::oauth_unlink(&app, &ctx, &OauthIdentityId::parse(&uid)?).await?;
+	Auth::from_app(&app)?.oauth_unlink(&ctx, &OauthIdentityId::parse(&uid)?).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 

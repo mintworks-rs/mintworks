@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use mintworks_core::prelude::*;
 use mintworks_search::ids::SourceId;
-use mintworks_search::store::{SearchKey, SearchStore, Source};
+use mintworks_search::{SearchKey, SearchStore, Source};
 use sqlx::Row;
 use sqlx::postgres::PgRow;
 

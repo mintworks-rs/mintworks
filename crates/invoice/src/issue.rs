@@ -390,7 +390,7 @@ pub async fn run(
 	// The PDF is a priority blob that may exceed the quota, so the quota refuses here instead,
 	// on the seller's org, where `pdf::run` stores it.
 	let seller_org = store.seller_by_id(invoice.seller_id).await?.ok_or(Error::NotFound)?.org_id;
-	if mintworks_core::blob::Blobs::new(app).over_quota(seller_org).await? {
+	if mintworks_core::blob::Blobs::from_app(app)?.over_quota(seller_org).await? {
 		let msg = "storage quota exceeded; free space before issuing";
 		return Err(Error::coded(StatusCode::PAYLOAD_TOO_LARGE, "E-CORE-QUOTA", msg));
 	}

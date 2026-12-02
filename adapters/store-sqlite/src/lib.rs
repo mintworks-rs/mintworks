@@ -98,7 +98,6 @@ mod invoice_mail;
 pub mod migrate;
 mod migrations;
 mod nav;
-mod objects;
 mod pdf;
 mod plans;
 mod refs;
@@ -301,7 +300,7 @@ impl SqliteStore {
 	/// Runs `fut` with this process's *pooled* handles joined to `tx`.
 	///
 	/// [`begin`](Self::begin) binds a handle; this binds a task, for the caller that cannot hand
-	/// the bound handle to what runs inside it — a script's `tx::with` block reaches its service
+	/// the bound handle to what runs inside it — a script's `tx::run` block reaches its service
 	/// methods through an `App` it cannot rebuild. A handle bound by `begin` still wins.
 	///
 	/// A `tokio::spawn` inside `fut` does **not** inherit the scope: its writes take their own

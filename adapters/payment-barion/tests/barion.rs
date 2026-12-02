@@ -120,7 +120,7 @@ async fn every_barion_status_maps_or_fails_loudly() {
 		let got = provider(&server.uri()).fetch_state("bar-1").await;
 		match want {
 			Some(state) => assert_eq!(got.unwrap(), state, "{status}"),
-			None => assert_eq!(code_of(&got.unwrap_err()), "E-PAY-PROVIDER-DOWN", "{status}"),
+			None => assert_eq!(code_of(&got.unwrap_err()), "E-BILLING-PROVIDER-DOWN", "{status}"),
 		}
 	}
 }
@@ -174,8 +174,8 @@ async fn an_errors_array_is_a_failure_even_on_200() {
 
 	let err = provider(&server.uri()).start(&payment(10_000, "HUF")).await.unwrap_err();
 	// A named Barion error is the merchant's configuration or this request, not an outage, so it
-	// is `E-PAY-PROVIDER` and nothing retries into it.
-	assert_eq!(code_of(&err), "E-PAY-PROVIDER");
+	// is `E-BILLING-PROVIDER` and nothing retries into it.
+	assert_eq!(code_of(&err), "E-BILLING-PROVIDER");
 	assert_eq!(err.retry(), Retry::Never);
 }
 
@@ -191,10 +191,14 @@ async fn huf_filler_never_reaches_the_gateway() {
 		.await;
 
 	let err = provider(&server.uri()).start(&payment(10_050, "HUF")).await.unwrap_err();
-	assert_eq!(code_of(&err), "E-PAY-ROUNDING");
+	assert_eq!(code_of(&err), "E-BILLING-ROUNDING");
 	// EUR has two decimals at both ends, so the same amount goes through.
 	let err = provider(&server.uri()).start(&payment(10_050, "EUR")).await.unwrap_err();
-	assert_eq!(code_of(&err), "E-PAY-PROVIDER-DOWN", "no PaymentId in the reply, but it was sent");
+	assert_eq!(
+		code_of(&err),
+		"E-BILLING-PROVIDER-DOWN",
+		"no PaymentId in the reply, but it was sent"
+	);
 }
 
 #[tokio::test]
@@ -208,7 +212,7 @@ async fn an_unreachable_gateway_is_provider_down() {
 		.fetch_state("bar-1")
 		.await
 		.unwrap_err();
-	assert_eq!(code_of(&err), "E-PAY-PROVIDER-DOWN");
+	assert_eq!(code_of(&err), "E-BILLING-PROVIDER-DOWN");
 	// The one case that never reached Barion at all, so the one that may be retried.
 	assert_eq!(err.retry(), Retry::Backoff);
 }
@@ -227,7 +231,7 @@ async fn a_gateway_that_never_answers_is_provider_down() {
 		.await;
 
 	let err = provider(&server.uri()).fetch_state("bar-1").await.unwrap_err();
-	assert_eq!(code_of(&err), "E-PAY-PROVIDER-DOWN");
+	assert_eq!(code_of(&err), "E-BILLING-PROVIDER-DOWN");
 	// The request may have landed, and Barion's `Refund` carries no idempotency token, so a
 	// blind retry refunds twice. Only a refused connection is `Retry::Backoff`.
 	assert_eq!(err.retry(), Retry::Never);
@@ -255,7 +259,7 @@ async fn a_429_is_a_throttle_not_a_parse_failure() {
 		.await;
 
 	let err = provider(&server.uri()).fetch_state("bar-1").await.unwrap_err();
-	assert_eq!(code_of(&err), "E-PAY-PROVIDER-DOWN");
+	assert_eq!(code_of(&err), "E-BILLING-PROVIDER-DOWN");
 	assert_eq!(err.retry(), Retry::Backoff);
 	assert!(err.to_string().contains("429"), "{err}");
 }
@@ -348,7 +352,7 @@ async fn a_throttle_stops_further_calls() {
 	let p = provider(&server.uri());
 	assert_eq!(p.fetch_state("bar-1").await.unwrap_err().retry(), Retry::Backoff);
 	let second = p.fetch_state("bar-2").await.unwrap_err();
-	assert_eq!(code_of(&second), "E-PAY-PROVIDER-DOWN");
+	assert_eq!(code_of(&second), "E-BILLING-PROVIDER-DOWN");
 	assert_eq!(second.retry(), Retry::Backoff);
 	assert_eq!(
 		server.received_requests().await.unwrap().len(),
@@ -368,7 +372,7 @@ async fn a_500_with_an_html_body_names_its_status() {
 		.await;
 
 	let err = provider(&server.uri()).fetch_state("bar-1").await.unwrap_err();
-	assert_eq!(code_of(&err), "E-PAY-PROVIDER-DOWN");
+	assert_eq!(code_of(&err), "E-BILLING-PROVIDER-DOWN");
 	assert_eq!(err.retry(), Retry::Backoff);
 	assert!(err.to_string().contains("500"), "{err}");
 }
@@ -386,7 +390,7 @@ async fn a_callback_yields_only_a_reference() {
 	);
 	assert_eq!(
 		code_of(&p.parse_callback(&headers, b"nothing=here").unwrap_err()),
-		"E-PAY-PROVIDER"
+		"E-BILLING-PROVIDER"
 	);
 }
 
@@ -589,7 +593,7 @@ async fn a_reply_that_refunds_nothing_is_never_ok() {
 		.await;
 	assert_eq!(
 		code_of(&provider(&down.uri()).fetch_state("bar-1").await.unwrap_err()),
-		"E-PAY-PROVIDER-DOWN"
+		"E-BILLING-PROVIDER-DOWN"
 	);
 	assert_eq!(
 		code_of(
@@ -598,7 +602,7 @@ async fn a_reply_that_refunds_nothing_is_never_ok() {
 				.await
 				.unwrap_err()
 		),
-		"E-PAY-PROVIDER-DOWN"
+		"E-BILLING-PROVIDER-DOWN"
 	);
 
 	// The state read is fine; the Refund POST is the one that fails, first with a 502 and then
@@ -629,7 +633,7 @@ async fn a_reply_that_refunds_nothing_is_never_ok() {
 			.refund("bar-1", Money(20_000), "pay_x:0")
 			.await
 			.unwrap_err();
-		assert_eq!(code_of(&err), "E-PAY-PROVIDER-DOWN");
+		assert_eq!(code_of(&err), "E-BILLING-PROVIDER-DOWN");
 	}
 }
 
@@ -740,7 +744,7 @@ async fn a_reply_with_no_shop_transaction_is_a_fault() {
 		.refund("bar-1", Money(20_000), "pay_x:0")
 		.await
 		.unwrap_err();
-	assert_eq!(code_of(&err), "E-PAY-PROVIDER-DOWN");
+	assert_eq!(code_of(&err), "E-BILLING-PROVIDER-DOWN");
 	assert!(
 		!server
 			.received_requests()

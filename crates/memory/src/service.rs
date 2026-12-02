@@ -6,14 +6,24 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use mintworks_auth::store::AuthStore;
-use mintworks_core::{ClResult, Ctx, Error};
+use mintworks_core::{App, ClResult, Ctx, Error};
 
 use crate::store::{Doc, MemoryStore, NewVersion, SearchHit, Version, WriteMode};
+
+/// No memory store is registered: the app did not declare `app.feature("memory")`.
+pub const E_CONFIG: &str = "E-MEMORY-CONFIG";
+/// An author is missing, or is not an `acc_`/`run_` uid.
+pub const E_AUTHOR: &str = "E-MEMORY-AUTHOR";
+/// A space key that is not `<kind>:<id>`.
+pub const E_KEY: &str = "E-MEMORY-KEY";
+/// A doc path that is not relative and `/`-separated.
+pub const E_PATH: &str = "E-MEMORY-PATH";
 
 const MAX_PATH: usize = 512;
 const MAX_KEY: usize = 200;
 const MAX_SEARCH: u32 = 100;
 
+#[derive(Clone)]
 pub struct Memory {
 	pub(crate) store: Arc<dyn MemoryStore>,
 	/// The core DB, for the uids the app DB stores in place of foreign keys.
@@ -21,6 +31,19 @@ pub struct Memory {
 }
 
 impl Memory {
+	/// Over the `Arc<dyn MemoryStore>` (app DB) and `Arc<dyn AuthStore>` (core DB) in
+	/// `app.extensions`; `E-CORE-INTERNAL` when either is missing.
+	pub fn from_app(app: &App) -> ClResult<Self> {
+		let store = app.extensions.get::<Arc<dyn MemoryStore>>().cloned().ok_or_else(|| {
+			Error::internal("mintworks-memory: no MemoryStore was registered on the app")
+		})?;
+		let orgs = app.extensions.get::<Arc<dyn AuthStore>>().cloned().ok_or_else(|| {
+			Error::internal("mintworks-memory: no AuthStore was registered on the app")
+		})?;
+		Ok(Self::new(store, orgs))
+	}
+
+	/// For the erase hooks, which are registered before an `App` exists, and for tests.
 	pub fn new(store: Arc<dyn MemoryStore>, orgs: Arc<dyn AuthStore>) -> Self {
 		Self { store, orgs }
 	}
@@ -135,7 +158,7 @@ impl Memory {
 		let author = match author {
 			Some(a) if a.starts_with("acc_") || a.starts_with("run_") => a.to_owned(),
 			Some(_) => {
-				return Err(invalid("E-MEMORY-AUTHOR", "author must be an acc_ or run_ uid"));
+				return Err(invalid(E_AUTHOR, "author must be an acc_ or run_ uid"));
 			}
 			None => self.account_uid(ctx).await?,
 		};
@@ -165,9 +188,10 @@ impl Memory {
 	}
 
 	async fn account_uid(&self, ctx: &Ctx) -> ClResult<String> {
-		let id = ctx.actor.account_id().ok_or_else(|| {
-			invalid("E-MEMORY-AUTHOR", "an author is required when no account is acting")
-		})?;
+		let id = ctx
+			.actor
+			.account_id()
+			.ok_or_else(|| invalid(E_AUTHOR, "an author is required when no account is acting"))?;
 		let acc = self.orgs.account_by_id(id).await?.ok_or(Error::NotFound)?;
 		Ok(acc.uid.to_string())
 	}
@@ -185,7 +209,7 @@ pub(crate) fn check_key(key: &str) -> ClResult<()> {
 				&& kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 				&& !id.is_empty()
 		}) && !key.chars().any(|c| c.is_whitespace() || c.is_control());
-	if ok { Ok(()) } else { Err(invalid("E-MEMORY-KEY", "space key must be <kind>:<id>")) }
+	if ok { Ok(()) } else { Err(invalid(E_KEY, "space key must be <kind>:<id>")) }
 }
 
 /// Relative and `/`-separated: no leading `/`, no empty, `.` or `..` segment, no `\`.
@@ -194,7 +218,7 @@ pub(crate) fn check_path(path: &str) -> ClResult<()> {
 		&& path.len() <= MAX_PATH
 		&& path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 		&& !path.chars().any(|c| c == '\\' || c.is_control());
-	if ok { Ok(()) } else { Err(invalid("E-MEMORY-PATH", "path must be relative, / separated")) }
+	if ok { Ok(()) } else { Err(invalid(E_PATH, "path must be relative, / separated")) }
 }
 
 #[cfg(test)]

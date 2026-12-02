@@ -3,7 +3,7 @@
 A minimal Rune app whose SQL is PostgreSQL dialect: one `app.migration` with `UUID DEFAULT
 gen_random_uuid()`, `JSONB`, `TEXT[]`, `NUMERIC`, `DOUBLE PRECISION`, `TIMESTAMPTZ DEFAULT now()`,
 a partial unique index and a `CHECK`; routes doing `INSERT … ON CONFLICT … RETURNING` and
-`SELECT … FOR UPDATE` inside `db::tx`, and a unique violation answering 409.
+`SELECT … FOR UPDATE` inside `tx::run`, and a unique violation answering 409.
 
 It cannot run on SQLite. Its suite needs a `postgres` build and a server whose role may
 `CREATE DATABASE`:

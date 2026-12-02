@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mintworks_core::app::App;
-use mintworks_core::auth_mw::{require_member_role_on, require_operator};
-use mintworks_core::ctx::{Actor, Ctx};
+use mintworks_core::auth_mw::{require_framework, require_member_role_on, require_operator};
+use mintworks_core::ctx::Ctx;
 use mintworks_core::error::{ClResult, Error, StatusCode};
 use mintworks_core::ids::{AccountId, OrgId};
 use mintworks_core::prelude::Timestamp;
@@ -20,15 +20,15 @@ use crate::store::{Debit, EntitleStore, Grant, NewGrant, SeatOutcome, Source};
 use crate::{EntitlementRegistry, Kind};
 
 /// 422: the key was never declared, or is declared as another kind.
-pub const E_UNKNOWN: &str = "E-ENT-UNKNOWN";
+pub const E_UNKNOWN: &str = "E-ENTITLE-UNKNOWN";
 /// 402, not 403: the SPA answers it with an upsell.
-pub const E_DENIED: &str = "E-ENT-DENIED";
+pub const E_DENIED: &str = "E-ENTITLE-DENIED";
 /// 402: the meter's balance is short of the amount asked.
-pub const E_EXHAUSTED: &str = "E-ENT-EXHAUSTED";
+pub const E_EXHAUSTED: &str = "E-ENTITLE-EXHAUSTED";
 /// 409: an idempotency key replayed with a different key or amount than its first debit.
-pub const E_IDEM: &str = "E-ENT-IDEM";
+pub const E_IDEM: &str = "E-ENTITLE-IDEM";
 /// 409: every seat the org's limit allows is assigned.
-pub const E_SEATS_FULL: &str = "E-ENT-SEATS-FULL";
+pub const E_SEATS_FULL: &str = "E-ENTITLE-SEATS-FULL";
 
 /// A grant as a caller asks for it; the uid is minted here.
 #[derive(Clone, Debug, Deserialize)]
@@ -76,17 +76,13 @@ pub struct Entitle {
 }
 
 impl Entitle {
-	pub fn new(app: App, store: Arc<dyn EntitleStore>, registry: EntitlementRegistry) -> Self {
-		Self { app, store, registry }
-	}
-
 	/// Over the `Arc<dyn EntitleStore>` and the [`EntitlementRegistry`] in `app.extensions`.
 	pub fn from_app(app: &App) -> ClResult<Self> {
 		let store = app.extensions.get::<Arc<dyn EntitleStore>>().cloned().ok_or_else(|| {
 			Error::internal("mintworks-entitle: no EntitleStore extension registered")
 		})?;
 		let registry = app.extensions.get::<EntitlementRegistry>().cloned().unwrap_or_default();
-		Ok(Self::new(app.clone(), store, registry))
+		Ok(Self { app: app.clone(), store, registry })
 	}
 
 	pub async fn has(&self, ctx: &Ctx, key: &str) -> ClResult<bool> {
@@ -110,7 +106,7 @@ impl Entitle {
 		Ok(balance_of(&self.active(ctx.org()?, Some(key)).await?))
 	}
 
-	/// [`Self::has`], or 402 `E-ENT-DENIED`.
+	/// [`Self::has`], or 402 `E-ENTITLE-DENIED`.
 	pub async fn require(&self, ctx: &Ctx, key: &str) -> ClResult<()> {
 		if self.has(ctx, key).await? {
 			return Ok(());
@@ -122,7 +118,7 @@ impl Entitle {
 		))
 	}
 
-	/// Debits `n` if the balance covers it, else 402 `E-ENT-EXHAUSTED`. A retried `idem`
+	/// Debits `n` if the balance covers it, else 402 `E-ENTITLE-EXHAUSTED`. A retried `idem`
 	/// debits once. Returns the balance after.
 	pub async fn consume(&self, ctx: &Ctx, key: &str, n: i64, idem: &str) -> ClResult<i64> {
 		if !self.debit(ctx, key, n, idem, false).await? {
@@ -291,7 +287,7 @@ impl Entitle {
 
 	/// `Admin` on `org_uid`. Seats `account_uid` — an accepted member of the org or of an org
 	/// below it — on the `Limit` key `key`, up to the org's limit (no grant = no seats).
-	/// `true` when newly seated, `false` when it already was; full is 409 `E-ENT-SEATS-FULL`.
+	/// `true` when newly seated, `false` when it already was; full is 409 `E-ENTITLE-SEATS-FULL`.
 	pub async fn seat_assign(
 		&self,
 		ctx: &Ctx,
@@ -353,7 +349,7 @@ impl Entitle {
 	) -> ClResult<Vec<(OrgId, String, Timestamp)>> {
 		let account_id = self.account_id(account_uid).await?;
 		let own = ctx.actor.account_id() == Some(account_id);
-		if !own && !matches!(ctx.actor, Actor::System { .. }) {
+		if !own && require_framework(ctx).is_err() {
 			require_operator(&self.app, ctx).await.map_err(|e| match e {
 				Error::Coded { status: StatusCode::FORBIDDEN, .. } => Error::NotFound,
 				e => e,

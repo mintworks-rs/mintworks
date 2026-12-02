@@ -64,7 +64,6 @@ mod invoice_mail;
 pub mod migrate;
 mod migrations;
 mod nav;
-mod objects;
 mod pdf;
 mod plans;
 mod refs;

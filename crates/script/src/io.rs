@@ -24,14 +24,15 @@ use crate::{
 	value::{ScriptError, from_json},
 };
 
-/// How long a script's own HTTP call may take. Not a setting: the `tx::with` deadline is the
+/// How long a script's own HTTP call may take. Not a setting: the `tx::run` deadline is the
 /// one that protects the writer connection, and a script that needs a different budget is
 /// better served by a job than by a knob.
 const HTTP_DEADLINE: Duration = Duration::from_secs(30);
 
-/// What `app.test_env(…)` declared. A cell because the `env` module is compiled in before
-/// `main` runs; only `mintworks test` ever fills it, so a served app sees it empty.
-pub(crate) type TestEnv = Arc<OnceLock<HashMap<String, String>>>;
+/// The secrets `app.test_setting(…)` planted, by key. A cell because the `secret` module is
+/// compiled in before `main` runs; only `mintworks test` ever fills it, so a served app sees it
+/// empty.
+pub(crate) type TestSecrets = Arc<OnceLock<HashMap<String, String>>>;
 
 /// What `fs::read` buffers at most. A script reads a template or a fixture, not a dataset, so
 /// the cap is what keeps an unbounded `read_to_string` from being a memory-exhaustion
@@ -98,7 +99,7 @@ impl IoProfile {
 	///
 	/// # Errors
 	/// `E-SCRIPT-COMPILE` for `fs` without a root, or whatever Rune raises registering a module.
-	pub(crate) fn modules(&self, test_env: &TestEnv) -> ClResult<Vec<Module>> {
+	pub(crate) fn modules(&self, test_secrets: &TestSecrets) -> ClResult<Vec<Module>> {
 		let ce = |e: ContextError| error::compile(e.to_string());
 		let mut out = Vec::new();
 		if self.fs {
@@ -112,8 +113,8 @@ impl IoProfile {
 			out.push(http::module(self.http_hosts.clone()).map_err(ce)?);
 		}
 		if self.env {
-			out.push(env::module(Arc::clone(test_env)).map_err(ce)?);
-			out.push(crate::secret::module(Arc::clone(test_env)).map_err(ce)?);
+			out.push(env::module().map_err(ce)?);
+			out.push(crate::secret::module(Arc::clone(test_secrets)).map_err(ce)?);
 		}
 		if self.sys {
 			out.push(crate::sys::module().map_err(ce)?);
@@ -519,14 +520,12 @@ mod http {
 mod env {
 	use super::*;
 
-	/// `env::get`. No `tx::with` guard: reading the process environment is not I/O and holds
+	/// `env::get`. No `tx::run` guard: reading the process environment is not I/O and holds
 	/// nothing. Only `APP_*` is visible: `mintworks` loads the app's `.env` into the process, so
 	/// the framework's secrets (`MASTER_KEY`, `NAV_SIGN_KEY`, …) sit in the same environment.
-	/// Under a suite a declared `app.test_env` value wins over the process: `mintworks test`
-	/// still loads `.env`, whose blank `KEY=` would otherwise hide it. `main` never sees one.
-	fn get(name: &str, test_env: &TestEnv) -> R<Value> {
-		let test = test_env.get().filter(|_| !crate::testing::is_declaring());
-		match lookup(name, test, |n| std::env::var(n).ok()) {
+	/// Unvalidated and with no test layer: configuration belongs in `app.setting`.
+	fn get(name: &str) -> R<Value> {
+		match read(name, |n| std::env::var(n).ok()) {
 			Some(v) => text(&Json::String(v)),
 			// `Value::from(())`, not `Value::empty()`: rune's `Inline::Empty` is not unit, so it
 			// matches no `()` arm, is filtered by no `is_unit`, and cannot be serialized.
@@ -540,17 +539,9 @@ mod env {
 		name.starts_with("APP_").then(|| var(name)).flatten()
 	}
 
-	pub(super) fn lookup(
-		name: &str,
-		test: Option<&HashMap<String, String>>,
-		var: impl FnOnce(&str) -> Option<String>,
-	) -> Option<String> {
-		read(name, |n| test.and_then(|t| t.get(n).cloned()).or_else(|| var(n)))
-	}
-
-	pub fn module(test_env: TestEnv) -> Result<Module, ContextError> {
+	pub fn module() -> Result<Module, ContextError> {
 		let mut m = Module::with_item(["env"])?;
-		m.function("get", move |name: String| get(&name, &test_env)).build()?;
+		m.function("get", |name: String| get(&name)).build()?;
 		Ok(m)
 	}
 }
@@ -567,8 +558,8 @@ mod tests {
 
 	#[test]
 	fn the_sandboxed_profile_registers_nothing() {
-		assert_eq!(IoProfile::sandboxed().modules(&TestEnv::default()).unwrap().len(), 0);
-		assert_eq!(IoProfile::app(tmp()).modules(&TestEnv::default()).unwrap().len(), 8);
+		assert_eq!(IoProfile::sandboxed().modules(&TestSecrets::default()).unwrap().len(), 0);
+		assert_eq!(IoProfile::app(tmp()).modules(&TestSecrets::default()).unwrap().len(), 8);
 		assert!(!IoProfile::sandboxed().sys);
 	}
 
@@ -582,7 +573,7 @@ mod tests {
 	#[test]
 	fn fs_without_a_root_does_not_build() {
 		let err = IoProfile { fs: true, ..IoProfile::default() }
-			.modules(&TestEnv::default())
+			.modules(&TestSecrets::default())
 			.err()
 			.unwrap();
 		assert_eq!(err.parts().1, error::E_COMPILE);
@@ -665,27 +656,6 @@ mod tests {
 		]);
 		assert_eq!(m["set-cookie"], "a=1\nb=2");
 		assert_eq!(m["accept"], "x, y");
-	}
-
-	fn one(name: &str, value: &str) -> HashMap<String, String> {
-		HashMap::from([(name.to_owned(), value.to_owned())])
-	}
-
-	#[test]
-	fn a_test_env_value_beats_a_blank_or_set_process_var() {
-		let t = one("APP_X", "t");
-		assert_eq!(env::lookup("APP_X", Some(&t), |_| Some(String::new())).as_deref(), Some("t"));
-		assert_eq!(env::lookup("APP_X", Some(&t), |_| Some("real".into())).as_deref(), Some("t"));
-	}
-
-	#[test]
-	fn without_a_test_env_the_process_var_is_read() {
-		assert_eq!(env::lookup("APP_X", None, |_| Some("real".into())).as_deref(), Some("real"));
-	}
-
-	#[test]
-	fn a_test_env_name_outside_app_stays_invisible() {
-		assert_eq!(env::lookup("SECRET", Some(&one("SECRET", "x")), |_| None), None);
 	}
 
 	mod redirects {

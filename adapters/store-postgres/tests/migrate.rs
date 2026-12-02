@@ -63,7 +63,7 @@ async fn a_fresh_database_gets_the_framework_schema_and_a_rerun_is_a_no_op() {
 
 static SEEN: AtomicI64 = AtomicI64::new(-1);
 
-/// Undoes blocks 12–29 of `migrations.rs` and stamps v11. A new block needs its undo added here.
+/// Undoes blocks 12–32 of `migrations.rs` and stamps v11. A new block needs its undo added here.
 /// Block 19 rebuilds the filing tables, so the stubs carry only what blocks 13 and 17 touch.
 async fn rewind_to_v11(store: &PgStore) {
 	sqlx::raw_sql(
@@ -88,6 +88,7 @@ async fn rewind_to_v11(store: &PgStore) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v32_to_v30(store).await;
 	undo_v29(store).await;
 	undo_v28(store).await;
 	undo_v27(store).await;
@@ -124,6 +125,22 @@ const FLAGS_V26: [(&str, &str, Option<&str>); 22] = [
 	("offer_entitlements", "per_seat", Some("FALSE")),
 	("subscriptions", "cancel_at_period_end", Some("FALSE")),
 ];
+
+/// Undoes blocks 32–30: the PDF rows back on `sha256`/`bytes` (30 drops `IF EXISTS`).
+async fn undo_v32_to_v30(store: &PgStore) {
+	sqlx::raw_sql(
+		"DROP INDEX idx_invoice_documents_blob;
+		 ALTER TABLE invoice_documents DROP COLUMN blob_id,
+			ADD COLUMN sha256 TEXT NOT NULL, ADD COLUMN bytes BIGINT NOT NULL;
+		 CREATE INDEX idx_invoice_document_sha ON invoice_documents(sha256);
+		 DROP INDEX idx_documents_blob;
+		 ALTER TABLE documents DROP COLUMN blob_id, ADD COLUMN sha256 TEXT, ADD COLUMN bytes BIGINT;
+		 CREATE INDEX idx_documents_sha ON documents(sha256);",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+}
 
 /// Undoes block 29: the OAuth identity table.
 async fn undo_v29(store: &PgStore) {
@@ -265,6 +282,7 @@ async fn a_v25_database_keeps_its_flag_values_as_booleans() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v32_to_v30(&store).await;
 	undo_v29(&store).await;
 	undo_v28(&store).await;
 	undo_v27(&store).await;
@@ -310,6 +328,7 @@ async fn a_v19_database_gains_the_comparison_columns() {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v32_to_v30(&store).await;
 	undo_v29(&store).await;
 	undo_v28(&store).await;
 	undo_v27(&store).await;

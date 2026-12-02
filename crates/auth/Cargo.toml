@@ -1,6 +1,6 @@
 [package]
 name = "mintworks-auth"
-description = "Accounts, tenants, memberships, API keys, TOTP and consent for Mintworks."
+description = "Accounts, orgs, memberships, API keys, TOTP and consent for Mintworks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -153,7 +153,7 @@ pub fn register(
 
 /// A job or init handler acts for the deployment's root org. `Ctx::system` leaves `org_id`
 /// unset and `Ctx::org()` then raises `E-AUTH-FORBIDDEN`, so without this *every* org-scoped
-/// call fails from `on_init`. A handler working for a tenant moves with `sys::in_org`.
+/// call fails from `on_init`. A handler working for an org moves with `sys::in_org`.
 pub(crate) async fn system_ctx(app: &App, source: &'static str) -> ClResult<Ctx> {
 	Ok(Ctx::system(source).with_org(app.store.root_org_id().await?))
 }
@@ -368,8 +368,7 @@ mod tests {
 }
 
 /// `jobs::enqueue(ctx, kind, payload, #{run_at?, dedup_key?})` — queues one run of an `app.job`
-/// kind. A row write, so allowed inside `tx::with`, where it lands only on commit, and refused
-/// inside a bare `db::tx`. Answers the job id, or `()` when `dedup_key` is already queued.
+/// kind. A row write, so allowed inside `tx::run`, where it lands only on commit. Answers the job id, or `()` when `dedup_key` is already queued.
 #[rune::function]
 async fn enqueue(
 	c: Ref<ScriptCtx>,
@@ -377,7 +376,6 @@ async fn enqueue(
 	payload: Value,
 	opts: Value,
 ) -> Result<Option<i64>, ScriptError> {
-	crate::tx::outside_app_tx("jobs::enqueue")?;
 	let app = c.app()?.clone();
 	drop(c);
 	let declared = app
@@ -417,10 +415,10 @@ async fn enqueue(
 /// reclaims a finished unkeyed row, so `()` does not say how the job ended.
 ///
 /// Job and init handlers only, because `jobs` has no org to scope a read to: a request handler or
-/// an escalated ctx is refused with `E-SCRIPT-INIT-ONLY`.
+/// an escalated ctx is refused with `E-AUTH-FORBIDDEN` (`require_framework`).
 #[rune::function]
 async fn status(c: Ref<ScriptCtx>, id: i64) -> Result<Value, ScriptError> {
-	crate::api::system_only(c.ctx())?;
+	mintworks_core::auth_mw::require_framework(c.ctx()).map_err(ScriptError)?;
 	let app = c.app()?.clone();
 	drop(c);
 	let status = app.store.job_status(id).await.map_err(ScriptError)?;

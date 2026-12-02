@@ -105,7 +105,7 @@ impl SecretStore {
 	}
 
 	/// The plaintext of `key` at `org_id`. Org 0 is [`Self::get`]; any other org reads **its own
-	/// row only** — never the environment, never org 0 — so one tenant's missing credential
+	/// row only** — never the environment, never org 0 — so one org's missing credential
 	/// cannot resolve to the deployment's.
 	pub async fn get_at(&self, org_id: i64, key: &str) -> ClResult<Option<Vec<u8>>> {
 		match org_id {

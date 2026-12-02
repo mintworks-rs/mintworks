@@ -16,61 +16,60 @@
 )]
 
 #[cfg(feature = "ai")]
-pub mod agent;
-pub mod api;
-pub mod blob;
-pub mod ctx;
+mod agent;
+mod api;
+mod auth;
+mod billing;
+mod blob;
+mod ctx;
 pub mod db;
-pub mod email;
-pub mod entitle;
+mod email;
+mod entitle;
+mod err;
 pub mod error;
-pub mod io;
-pub mod jobs;
+mod ids;
+mod invoice;
+mod io;
+mod jobs;
 #[cfg(feature = "ai")]
-pub mod llm;
+mod llm;
 #[cfg(feature = "ai")]
-pub mod memory;
-pub mod money;
-pub mod objects;
-pub mod pdf;
-pub mod plans;
-pub mod refs;
+mod memory;
+mod money;
+mod nav;
+mod pdf;
+mod plans;
+mod refs;
 pub mod routes;
 #[cfg(feature = "ai")]
-pub mod search;
-pub mod seat;
-pub mod secret;
-pub mod settings;
+mod search;
+mod secret;
+mod settings;
 #[cfg(feature = "ai")]
-pub mod skills;
-pub mod spend;
-pub mod stream;
-pub mod sys;
+mod skills;
+mod spend;
+mod stream;
+mod sys;
 pub mod testing;
-pub mod time;
+mod time;
 pub mod tx;
-pub mod value;
-pub mod vm;
+mod value;
+mod vm;
 
 use std::{collections::BTreeSet, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
-use mintworks_core::{
-	App, AppBuilder,
-	auth_mw::RouteGate,
-	error::ClResult,
-	objects::{ObjectStore, ObjectType},
-	settings::SettingDef,
-};
+use mintworks_core::{App, AppBuilder, auth_mw::RouteGate, error::ClResult, settings::SettingDef};
 use rune::Context;
 
 pub use api::modules as api_modules;
 pub use ctx::ScriptCtx;
-pub use db::{ColDef, ColType, TableDef};
+pub use db::{ColDef, ColType, TableDef, app_db};
 pub use error::{E_BUDGET, E_COMPILE, E_DB, E_RUNTIME, E_TIMEOUT};
 pub use io::IoProfile;
 pub use money::{Money, Qty};
-pub use objects::ObjectTypeDef;
+pub use testing::declaring_extension;
+pub use time::{from_local, to_local};
 pub use tx::{E_TX_REMOTE, E_TX_TIMEOUT};
 pub use value::{ScriptError, from_json, to_json};
 pub use vm::{Limits, Script};
@@ -101,7 +100,7 @@ pub static SETTINGS: &[SettingDef] = &[
 	SettingDef::int(
 		"script.tx_timeout_ms",
 		"2000",
-		"Wall-clock milliseconds a tx::with block may run before E-SCRIPT-TX-TIMEOUT.",
+		"Wall-clock milliseconds a tx::run block may run before E-SCRIPT-TX-TIMEOUT.",
 	)
 	// Far shorter than `script.timeout_ms`, and bounded above by it in spirit: the block holds
 	// the process's only writer connection, so every other write waits out this number.
@@ -128,7 +127,6 @@ pub static SETTINGS: &[SettingDef] = &[
 /// failing on the request that reaches it.
 pub struct ScriptApp {
 	sources: Vec<(String, String)>,
-	objects: Arc<dyn ObjectStore>,
 	tx: Option<Arc<dyn TxHook>>,
 	db: Option<Arc<dyn AppDb>>,
 	gate: RouteGate,
@@ -141,14 +139,9 @@ impl ScriptApp {
 	/// **separate** directory the caller chooses, and is what the default [`IoProfile`] confines
 	/// `fs` to: rooting it at the application directory would put its `.env` in a script's reach.
 	#[must_use]
-	pub fn new(
-		sources: Vec<(String, String)>,
-		objects: Arc<dyn ObjectStore>,
-		root: std::path::PathBuf,
-	) -> Self {
+	pub fn new(sources: Vec<(String, String)>, root: std::path::PathBuf) -> Self {
 		Self {
 			sources,
-			objects,
 			tx: None,
 			db: None,
 			gate: mintworks_auth::routes::consent_gate(),
@@ -210,7 +203,7 @@ impl ScriptApp {
 	where
 		F: FnOnce(AppBuilder, &BTreeSet<String>) -> ClResult<AppBuilder>,
 	{
-		let script = Arc::new(self.compile(&io::TestEnv::default(), None)?);
+		let script = Arc::new(self.compile(&io::TestSecrets::default(), None)?);
 		self.install_compiled(builder, features, script, None).await
 	}
 
@@ -220,10 +213,10 @@ impl ScriptApp {
 	/// reach, so a served application can never call it.
 	pub(crate) fn compile(
 		&self,
-		test_env: &io::TestEnv,
+		test_secrets: &io::TestSecrets,
 		tests: Option<&mut testing::TestVisitor>,
 	) -> ClResult<Script> {
-		let mut context = self.context(test_env)?;
+		let mut context = self.context(test_secrets)?;
 		if tests.is_some() {
 			context
 				.install(testing::module().map_err(|e| error::compile(e.to_string()))?)
@@ -239,7 +232,7 @@ impl ScriptApp {
 	/// Everything [`install`](Self::install) does after the compile: the declaration pass and
 	/// what binds to this `builder`'s databases, so a suite repeats it per case on one `script`.
 	///
-	/// `test_env` is `Some` under a suite, the cell `script` was compiled with.
+	/// `test_secrets` is `Some` under a suite, the cell `script` was compiled with.
 	///
 	/// # Errors
 	/// As [`install`](Self::install).
@@ -248,7 +241,7 @@ impl ScriptApp {
 		builder: AppBuilder,
 		features: F,
 		script: Arc<Script>,
-		test_env: Option<io::TestEnv>,
+		test_secrets: Option<io::TestSecrets>,
 	) -> ClResult<AppBuilder>
 	where
 		F: FnOnce(AppBuilder, &BTreeSet<String>) -> ClResult<AppBuilder>,
@@ -257,13 +250,17 @@ impl ScriptApp {
 		// The declaration pass. `rune::Value` is not `Send`, but this runs once at boot on the
 		// thread that builds the app, so the non-`Send` future never reaches a task. It runs
 		// under the compiled defaults: `script.budget`/`script.timeout_ms` load in `on_init`.
-		let _: rune::Value = testing::declaring(script.invoke(["main"], (decl.clone(),))).await?;
+		let _: rune::Value = testing::declaring(
+			builder.extensions().clone(),
+			script.invoke(["main"], (decl.clone(),)),
+		)
+		.await?;
 		let decls = decl.take();
 		if !decls.errors.is_empty() {
 			return Err(error::compile(decls.errors.join("; ")));
 		}
 
-		let mut runtime = ScriptRuntime::new(Arc::clone(&self.objects), decls.types.clone());
+		let mut runtime = ScriptRuntime::new();
 		if let Some(hook) = self.tx {
 			runtime = runtime.with_tx_hook(hook);
 		}
@@ -279,7 +276,6 @@ impl ScriptApp {
 				.collect(),
 		);
 		runtime.secrets = Arc::new(decls.secrets.iter().map(|&k| k.to_owned()).collect());
-		let scoped = routes::build(&script, &decls, &self.gate)?;
 		// Here as well as in the `try_jobs` closure: with `jobs.workers = 0` that closure never
 		// runs, and a kind that will not intern must still fail the boot.
 		for job in &decls.jobs {
@@ -289,23 +285,23 @@ impl ScriptApp {
 		let mut builder = features(builder, &decls.features)?;
 		// Here, not in the `features` closure: that one sees the feature names, not `decls`.
 		if decls.features.contains("entitle") {
-			builder = mintworks_entitle::install(builder, decls.entitlements.clone());
+			let defs = decls.entitlements.clone();
+			builder =
+				mintworks_entitle::install(builder, mintworks_entitle::EntitleConfig { defs });
 		}
 		if !decls.member_roles.is_empty() {
-			builder =
-				builder.extension(mintworks_auth::org::MemberRoles(decls.member_roles.clone()));
+			builder = builder.extension(mintworks_auth::MemberRoles(decls.member_roles.clone()));
 		}
 		if !decls.oauth_providers.is_empty() {
-			builder = builder
-				.extension(mintworks_auth::oauth::OauthProviders(decls.oauth_providers.clone()));
+			builder =
+				builder.extension(mintworks_auth::OauthProviders(decls.oauth_providers.clone()));
 		}
 		if !decls.consents.is_empty() {
 			builder =
 				builder.extension(mintworks_auth::consent::ConsentKinds(decls.consents.clone()));
 		}
 		if !decls.account_roles.is_empty() {
-			builder =
-				builder.extension(mintworks_auth::org::AccountRoles(decls.account_roles.clone()));
+			builder = builder.extension(mintworks_auth::AccountRoles(decls.account_roles.clone()));
 		}
 		for (env, key, value) in &decls.setting_defaults {
 			let (key, value) = (routes::intern(key)?, routes::intern(value)?);
@@ -314,11 +310,15 @@ impl ScriptApp {
 				None => builder.setting_default(key, value),
 			};
 		}
-		if let Some(test_env) = test_env {
+		if let Some(test_secrets) = test_secrets {
+			let (secrets, settings): (Vec<_>, Vec<_>) = decls
+				.test_settings
+				.iter()
+				.partition(|(k, _)| decls.secrets.contains(&k.as_str()));
 			// The cell is shared by every case; `testing::declaring` keeps it from `main`, and each
 			// case's `main` declares the same values, so a repeat `set` loses nothing.
-			let _ = test_env.set(decls.test_env.iter().cloned().collect());
-			for (key, value) in &decls.test_defaults {
+			let _ = test_secrets.set(secrets.into_iter().cloned().collect());
+			for (key, value) in settings {
 				let (key, value) = (routes::intern(key)?, routes::intern(value)?);
 				builder = builder.setting_default_for("test", key, value);
 			}
@@ -357,20 +357,16 @@ impl ScriptApp {
 			.settings(app_settings)
 			.secrets(secrets)
 			.extension(runtime)
-			.routes(scoped)
 			.try_jobs(move |runner, app| jobs::register(runner, &app, &jobs_script, &jobs_decls))
 			.on_init(move |app: App| async move {
 				let _ = hook_app.set(app.clone());
 				// First: every invocation below and after shares this `Script`.
 				init_script.load_limits(Limits::load(&app.settings).await?);
-				// Before the object index, and before `jobs::init`: a script's own `on_init`
+				// Before `jobs::init`: a script's own `on_init`
 				// seed may already write to the tables `app.migration`/`app.table` declared.
 				if let Some(db) = &init_runtime.db {
 					db.reconcile(&init_runtime.migrations, &init_runtime.tables).await?;
 				}
-				// Before anything queries: the index follows the declarations, so a path added
-				// to `app.object_type` is queryable on the first request after the restart.
-				init_runtime.objects.object_index_reconcile(&init_runtime.declared()).await?;
 				jobs::init(&init_script, &app, &init_decls.init).await?;
 				// After the script's own seeds. `register_periodic`/`register_next` only install
 				// a handler, so without a first row an `app.every`/`app.next` kind never runs.
@@ -389,9 +385,14 @@ impl ScriptApp {
 				Ok(())
 			});
 		let mut builder = match plans {
-			Some(offers) => mintworks_plans::install(builder, offers),
+			Some(offers) => {
+				mintworks_plans::install(builder, mintworks_plans::PlansConfig { offers })
+			}
 			None => builder,
 		};
+		// After every install: a mount resolves against the bundles the installs registered.
+		let scoped = routes::build(&script, &decls, &builder, &self.gate)?;
+		builder = builder.routes(scoped);
 		// After `install`: handlers run in registration order, so a script's
 		// `billing.payment_settled` handler sees the grants `mintworks-plans` wrote for it.
 		let mut kinds: Vec<(&str, Vec<rune::Hash>)> = Vec::new();
@@ -418,23 +419,22 @@ impl ScriptApp {
 	///
 	/// `fs`, `http` and `env` are installed from [`IoProfile`] and are never in the base set —
 	/// that single edit is what would foreclose org-level scripting.
-	fn context(&self, test_env: &io::TestEnv) -> ClResult<Context> {
+	fn context(&self, test_secrets: &io::TestSecrets) -> ClResult<Context> {
 		let ce = |e: rune::ContextError| error::compile(e.to_string());
 		let mut modules = api::modules().map_err(ce)?;
 		modules.push(ctx::module().map_err(ce)?);
 		modules.push(value::module().map_err(ce)?);
 		modules.push(value::json_module().map_err(ce)?);
 		modules.push(money::module().map_err(ce)?);
-		modules.push(objects::module().map_err(ce)?);
 		modules.push(tx::module().map_err(ce)?);
 		modules.push(pdf::module().map_err(ce)?);
 		modules.push(refs::module().map_err(ce)?);
 		modules.push(blob::module().map_err(ce)?);
 		modules.push(entitle::module().map_err(ce)?);
-		modules.push(seat::module().map_err(ce)?);
 		modules.push(plans::module().map_err(ce)?);
 		modules.push(stream::module().map_err(ce)?);
 		modules.push(time::module().map_err(ce)?);
+		modules.push(ids::module().map_err(ce)?);
 		modules.push(settings::module().map_err(ce)?);
 		modules.push(spend::module().map_err(ce)?);
 		#[cfg(feature = "ai")]
@@ -453,7 +453,7 @@ impl ScriptApp {
 			modules.push(db::module().map_err(ce)?);
 		}
 		modules.extend(routes::modules().map_err(ce)?);
-		modules.extend(self.io.modules(test_env)?);
+		modules.extend(self.io.modules(test_secrets)?);
 		for f in &self.modules {
 			modules.push(f().map_err(ce)?);
 		}
@@ -466,21 +466,19 @@ impl ScriptApp {
 	}
 }
 
-/// What a Rune host function cannot capture: a host function is a free `fn`, so the object
-/// store, the transaction hook and the declared object types travel in the `App`'s type-map.
+/// What a Rune host function cannot capture: a host function is a free `fn`, so the transaction
+/// hook, the app DB and the declarations travel in the `App`'s type-map.
 ///
 /// [`ScriptApp::install`] registers one through `AppBuilder::extension`. It is the same instance
-/// inside a `tx::with` block as outside: the transaction is joined by task, so the object store
-/// handle in here needs no rebinding.
-#[derive(Clone)]
+/// inside a `tx::run` block as outside: the transaction is joined by task, so no handle in here
+/// needs rebinding.
+#[derive(Clone, Default)]
 pub struct ScriptRuntime {
-	pub objects: Arc<dyn ObjectStore>,
-	/// `None` until the application supplies one; `tx::with` then fails with a message naming
+	/// `None` until the application supplies one; `tx::run` then fails with a message naming
 	/// the missing hook rather than panicking.
 	pub tx: Option<Arc<dyn TxHook>>,
 	/// `None` leaves the `db::` module uninstalled, which is the whole permission system.
 	pub db: Option<Arc<dyn AppDb>>,
-	pub types: Arc<Vec<ObjectTypeDef>>,
 	/// What `app.table(…)` declared, reconciled once at startup.
 	pub tables: Arc<Vec<db::TableDef>>,
 	/// What `app.migration(…)` declared, in version order; applied before `tables`.
@@ -493,12 +491,10 @@ pub struct ScriptRuntime {
 
 impl ScriptRuntime {
 	#[must_use]
-	pub fn new(objects: Arc<dyn ObjectStore>, types: Vec<ObjectTypeDef>) -> Self {
+	pub fn new() -> Self {
 		Self {
-			objects,
 			tx: None,
 			db: None,
-			types: Arc::new(types),
 			tables: Arc::new(Vec::new()),
 			migrations: Arc::new(Vec::new()),
 			job_kinds: Arc::new(BTreeSet::new()),
@@ -524,21 +520,10 @@ impl ScriptRuntime {
 		self.tables = Arc::new(tables);
 		self
 	}
-
-	#[must_use]
-	pub fn type_def(&self, type_name: &str) -> Option<&ObjectTypeDef> {
-		self.types.iter().find(|d| d.type_name == type_name)
-	}
-
-	/// What `ObjectStore::object_index_reconcile` takes, run at startup before anything queries.
-	#[must_use]
-	pub fn declared(&self) -> Vec<ObjectType> {
-		self.types.iter().map(ObjectTypeDef::declared).collect()
-	}
 }
 
-/// The body of a `tx::with` block, as [`TxHook`] receives it — and of a `db::tx` block, as
-/// [`AppDb::transaction`] does.
+/// The body of a `tx::run` block, as [`AppDb::transaction`] receives it — and that transaction,
+/// as [`TxHook`] does (the app DB nests inside the core DB, so it commits first).
 ///
 /// Boxed rather than generic because `TxHook` is used as a trait object: the application
 /// registers one `Arc<dyn TxHook>` for the whole process. **Not `Send`**: it drives a Rune
@@ -546,7 +531,7 @@ impl ScriptRuntime {
 /// is what confines that for axum, and it is upstream of here.
 pub type TxBody<'a> = Pin<Box<dyn Future<Output = ClResult<serde_json::Value>> + 'a>>;
 
-/// How a `tx::with` block runs inside a transaction, supplied by the consumer application.
+/// How a `tx::run` block runs inside a core-DB transaction, supplied by the consumer application.
 ///
 /// `mintworks-script` cannot reach the store adapter's transaction API — the adapter is a leaf, and
 /// naming it here would make the script runtime SQLite-only. So the application opens the
@@ -578,7 +563,8 @@ pub trait AppDb: Send + Sync + 'static {
 	/// raised otherwise — a busy one stays `E-CORE-UNAVAILABLE` and retryable. `E-SCRIPT-DB` too
 	/// for a statement that would write, and for one returning more than `max_rows` rows: an
 	/// error, never a silent truncation. The one write it runs is `INSERT`/`UPDATE`/`DELETE …
-	/// RETURNING` inside [`transaction`](Self::transaction); outside one, `query` is read-only.
+	/// RETURNING` inside [`transaction`](Self::transaction) — a `tx::run` block, which always
+	/// opens one when an `AppDb` is registered; outside one, `query` is read-only.
 	async fn query(
 		&self,
 		sql: &str,
@@ -609,8 +595,8 @@ pub trait AppDb: Send + Sync + 'static {
 	) -> ClResult<()>;
 
 	/// One transaction on the script database, committed on `Ok` and rolled back on `Err`.
-	/// It covers **this** database only: a framework `tx::with` rollback does not undo what this
-	/// block wrote, and this block rolling back does not undo a framework write.
+	/// `tx::run` calls it **inside** [`TxHook::run`], so it commits before the core DB does; a
+	/// core commit that then fails leaves this one's writes in place.
 	///
 	/// Hand-written rather than `async fn`, because the two halves of this trait need opposite
 	/// bounds: `body` drives a Rune closure, whose future is not `Send`, while `reconcile` runs

@@ -10,12 +10,12 @@
 
 pub fn main(app) {
 	// `email.*` is `.required()`; a suite has no `.env`, and the harness sends no mail.
-	app.test_default("email.from", "noreply@agent-demo.test");
-	app.test_default("email.smtp.host", "localhost");
+	app.test_setting("email.from", "noreply@agent-demo.test");
+	app.test_setting("email.smtp.host", "localhost");
 
 	app.feature("llm");
-	app.test_default("llm.kind.fake", "fake");
-	app.test_default("llm.profile.writer", "fake:demo");
+	app.test_setting("llm.kind.fake", "fake");
+	app.test_setting("llm.profile.writer", "fake:demo");
 	app.post("/api/app/llm", llm_echo);
 	app.post("/api/app/llm/tuned", llm_tuned);
 	app.post("/api/app/llm/report", llm_report);
@@ -52,10 +52,10 @@ pub fn main(app) {
 
 	// Adds the `web_search`/`fetch` agent tools; `test::search_fixture` feeds the fakes.
 	app.feature("search");
-	app.test_default("search.provider", "fake");
-	app.test_default("search.fetcher", "fake");
+	app.test_setting("search.provider", "fake");
+	app.test_setting("search.fetcher", "fake");
 	// Priced so a search's ledger row shows up in its subject's spend.
-	app.test_default("search.price.fake", "1000");
+	app.test_setting("search.price.fake", "1000");
 
 	app.feature("pdf");
 	app.mount("pdf.documents");

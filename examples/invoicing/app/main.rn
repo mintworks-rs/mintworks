@@ -28,8 +28,8 @@ const NAV_SOFTWARE_PROD = [
 
 pub fn main(app) {
 	// `email.*` is `.required()`; a suite has no `.env`, and the harness sends no mail.
-	app.test_default("email.from", "noreply@invoicing.test");
-	app.test_default("email.smtp.host", "localhost");
+	app.test_setting("email.from", "noreply@invoicing.test");
+	app.test_setting("email.smtp.host", "localhost");
 	// `auth.public`, `auth.authenticated`, `email` and the `/api/{*rest}` 404 are on without
 	// asking. Mounting either auth bundle again is a duplicate axum route: a startup panic.
 	app.mount("invoice.org_read");
@@ -58,7 +58,7 @@ pub fn main(app) {
 	//   auth.operator — account administration is not this application's business.
 	//   billing.public / org / operator — no payment gateway is configured.
 	// No `app.feature(…)`: a mount implies its feature. `nav.org_credentials` turns on `nav`,
-	// so the `nav.software_*` keys are required; each tenant's NAV credentials are its own.
+	// so the `nav.software_*` keys are required; each org's NAV credentials are its own.
 
 	// `/api/app/…` because the mounted `invoice.org_read` already owns `/api/invoices` (a duplicate
 	// axum path panics at startup). The reads are the bundle's; only the writes are wrapped here.
@@ -94,15 +94,29 @@ pub fn main(app) {
 
 	app.get("/api/app/health", health).public().tier("PUBLIC");
 
-	// The prefix carries no underscore — `objects::create` appends one ("prj" → `prj_01J…`).
-	// The declared paths are reconciled at startup, so `objects::query` answers on them without
-	// anyone writing a migration; an undeclared path is a load-time error, not an empty result.
-	app.object_type("project", #{ prefix: "prj", paths: ["$.partyUid"] });
-	// No prefix: an ext row is keyed by the entity's own uid, so it has no `create`.
-	app.object_type("invoice.ext", #{ paths: ["$.projectUid"] });
+	// `projects.rn`'s tables. The wire uid is `prj_<id>`; the link is keyed by the invoice's own
+	// uid, so it stays writable after the invoice goes `ISSUED`.
+	app.table("project", #{
+		cols: #{
+			id:        "INTEGER PRIMARY KEY",
+			org_id:    "INTEGER NOT NULL",
+			name:      "TEXT NOT NULL",
+			party_uid: "TEXT NOT NULL",
+			status:    "TEXT NOT NULL",
+			notes:     "TEXT",
+		},
+		indexes: [["org_id"]],
+	});
+	app.table("invoice_project", #{
+		cols: #{
+			invoice_uid: "TEXT PRIMARY KEY",
+			org_id:      "INTEGER NOT NULL",
+			project_id:  "INTEGER NOT NULL",
+		},
+		indexes: [["org_id", "project_id"]],
+	});
 
-	// The escape hatch from the object store: a real table in the script's **own** database file,
-	// for the `SUM(...) GROUP BY` a JSON body plus indexed paths cannot do. Reconciled additively
+	// Every `app.table` lives in the script's **own** database file and is reconciled additively
 	// at startup (a new column or index appears on restart, nothing is ever dropped), so it has no
 	// version and never reaches `schema_version`. `ledger.rn`'s `db::` SQL is SQLite's dialect.
 	app.table("ledger", #{

@@ -12,7 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use mintworks_auth::InviteGate;
 use mintworks_billing::ids::PaymentId;
 use mintworks_billing::store::BillingStore;
-use mintworks_billing::{Allocation, ManualPayment, allocate};
+use mintworks_billing::{Allocation, ManualPayment};
 use mintworks_core::refs::{CreateRef, RefStore, Refs};
 use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, prelude::*};
 use mintworks_entitle::{Entitle, EntitleStore, EntitlementDef, EntitlementRegistry};
@@ -87,8 +87,6 @@ async fn setup(db: &TmpDb) -> (App, SqliteStore) {
 		.store(Arc::new(store.clone()) as Arc<dyn mintworks_core::store::CoreStore>)
 		.settings(mintworks_invoice::SETTINGS)
 		.settings(mintworks_billing::SETTINGS)
-		.settings(mintworks_plans::SETTINGS)
-		.secrets(mintworks_plans::SECRETS)
 		.extension(Arc::new(store.clone()) as Arc<dyn InvoiceStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn BillingStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn EntitleStore>)
@@ -97,9 +95,14 @@ async fn setup(db: &TmpDb) -> (App, SqliteStore) {
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_auth::store::AuthStore>);
 	let builder = mintworks_entitle::install(
 		builder,
-		[EntitlementDef::meter("credits"), EntitlementDef::meter("invites")],
+		mintworks_entitle::EntitleConfig {
+			defs: vec![EntitlementDef::meter("credits"), EntitlementDef::meter("invites")],
+		},
 	);
-	let app = mintworks_plans::install(builder, []).build().await.unwrap();
+	let app = mintworks_plans::install(builder, mintworks_plans::PlansConfig::default())
+		.build()
+		.await
+		.unwrap();
 
 	for sql in [
 		"INSERT INTO accounts (id, uid, email, created_at) VALUES (1, 'acc_01JCZ5X8K9N7QW3M6R2T4V8Y0B', 't@e.st', 0)",
@@ -227,27 +230,28 @@ async fn buy_and_pay(app: &App, store: &SqliteStore) -> PaymentId {
 
 /// A manual TRANSFER payment of `inv` in full; returns its uid.
 async fn pay(app: &App, inv: &Invoice) -> PaymentId {
-	allocate::manual(
-		app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "TRANSFER".into(),
-			amount: inv.gross,
-			currency: inv.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: None,
-			note: None,
-			allocations: vec![Allocation {
-				invoice_uid: inv.uid.clone(),
+	mintworks_billing::Billing::from_app(app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "TRANSFER".into(),
 				amount: inv.gross,
 				currency: inv.currency.clone(),
-			}],
-		},
-	)
-	.await
-	.unwrap()
-	.uid
+				received_at: Timestamp::now(),
+				ext_ref: None,
+				note: None,
+				allocations: vec![Allocation {
+					invoice_uid: inv.uid.clone(),
+					amount: inv.gross,
+					currency: inv.currency.clone(),
+				}],
+			},
+		)
+		.await
+		.unwrap()
+		.uid
 }
 
 #[tokio::test]
@@ -264,7 +268,11 @@ async fn a_full_refund_cuts_the_purchase() {
 	let (app, store) = setup(&db).await;
 	let payment = buy_and_pay(&app, &store).await;
 	credits_become(&app, 2000).await;
-	mintworks_billing::refund(&app, &ctx(), &payment, None, None).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment, None, None)
+		.await
+		.unwrap();
 	credits_become(&app, 0).await;
 }
 
@@ -278,7 +286,7 @@ async fn a_price_change_makes_the_quote_stale() {
 		.await
 		.unwrap();
 	let req = CheckoutReq { quote_token: q.quote_token, pay_method: PayMethod::Transfer };
-	assert_eq!(code_of(plans.checkout(&ctx(), &req).await), "E-PLAN-QUOTE-STALE");
+	assert_eq!(code_of(plans.checkout(&ctx(), &req).await), "E-PLANS-QUOTE-STALE");
 }
 
 #[tokio::test]
@@ -309,7 +317,7 @@ async fn an_expired_or_forged_token_is_refused() {
 	let sig = mintworks_core::crypto::hmac_hex(&key, &json).unwrap();
 	let expired = format!("{}.{sig}", B64.encode(json.as_bytes()));
 	let req = CheckoutReq { quote_token: expired, pay_method: PayMethod::Transfer };
-	assert_eq!(code_of(plans.checkout(&ctx(), &req).await), "E-PLAN-QUOTE-EXPIRED");
+	assert_eq!(code_of(plans.checkout(&ctx(), &req).await), "E-PLANS-QUOTE-EXPIRED");
 
 	let forged = format!("{}.{}", B64.encode(json.as_bytes()), "0".repeat(64));
 	let req = CheckoutReq { quote_token: forged, pay_method: PayMethod::Transfer };
@@ -326,7 +334,7 @@ async fn an_offer_without_a_price_in_the_currency_is_refused() {
 		.await
 		.unwrap();
 	let plans = Plans::from_app(&app).unwrap();
-	assert_eq!(code_of(plans.quote(&ctx(), &quote_req("eur_only", 1)).await), "E-PLAN-NO-PRICE");
+	assert_eq!(code_of(plans.quote(&ctx(), &quote_req("eur_only", 1)).await), "E-PLANS-NO-PRICE");
 }
 
 /// The seeded `USD` row is disabled: an offer priced in it must fail the boot, not the checkout.
@@ -421,7 +429,7 @@ async fn a_coupon_discounts_the_line_and_is_used_once_per_org() {
 		.unwrap();
 	assert_eq!(link.coupon_ref_id, Some(c.id));
 
-	assert_eq!(code_of(plans.quote(&user(), &req).await), "E-PLAN-COUPON-INVALID");
+	assert_eq!(code_of(plans.quote(&user(), &req).await), "E-PLANS-COUPON-INVALID");
 	let other = mint(
 		&app,
 		"coupon",
@@ -429,7 +437,7 @@ async fn a_coupon_discounts_the_line_and_is_used_once_per_org() {
 	)
 	.await;
 	req.coupon = Some(other.code);
-	assert_eq!(code_of(plans.quote(&user(), &req).await), "E-PLAN-COUPON-INVALID");
+	assert_eq!(code_of(plans.quote(&user(), &req).await), "E-PLANS-COUPON-INVALID");
 }
 
 /// A CARD checkout spent its coupon at link time, so a draft abandoned unpaid burned it.
@@ -453,7 +461,7 @@ async fn a_coupon_is_held_by_its_draft_until_paid() {
 	};
 
 	let draft = checkout(2, PayMethod::Card).await;
-	let invoices = mintworks_invoice::Invoices::new(app.clone());
+	let invoices = mintworks_invoice::Invoices::from_app(&app).unwrap();
 	invoices.delete_draft(&ctx(), draft.as_str()).await.unwrap();
 
 	let uid = checkout(3, PayMethod::Transfer).await;
@@ -466,7 +474,7 @@ async fn a_coupon_is_held_by_its_draft_until_paid() {
 		.await
 		.unwrap();
 	assert_eq!(held, 0, "settled on payment");
-	assert_eq!(code_of(plans.quote(&user(), &req(4)).await), "E-PLAN-COUPON-INVALID");
+	assert_eq!(code_of(plans.quote(&user(), &req(4)).await), "E-PLANS-COUPON-INVALID");
 }
 
 #[tokio::test]
@@ -546,7 +554,7 @@ async fn a_coupon_minted_outside_the_seller_org_is_refused() {
 	let mut req = quote_req("credits_1000", 1);
 	req.coupon = Some(c.code);
 	let buyer = Ctx::system("test").with_org(OTHER).as_user(2);
-	assert_eq!(code_of(plans.quote(&buyer, &req).await), "E-PLAN-COUPON-INVALID");
+	assert_eq!(code_of(plans.quote(&buyer, &req).await), "E-PLANS-COUPON-INVALID");
 }
 
 /// The use row is per account: spending it again from another org must not pass as a replay.
@@ -566,7 +574,7 @@ async fn a_coupon_used_in_one_org_is_refused_in_another() {
 		if ok {
 			out.unwrap();
 		} else {
-			assert_eq!(code_of(out), "E-PLAN-COUPON-INVALID");
+			assert_eq!(code_of(out), "E-PLANS-COUPON-INVALID");
 		}
 	}
 }
@@ -595,7 +603,7 @@ async fn a_parallel_replay_never_issues_a_discount_without_its_use() {
 		let both = tokio::join!(plans.checkout(&buyer, &pay), plans.checkout(&buyer, &pay));
 		for out in [both.0, both.1] {
 			match out {
-				Err(Error::Coded { code, .. }) => assert_eq!(code, "E-PLAN-COUPON-INVALID"),
+				Err(Error::Coded { code, .. }) => assert_eq!(code, "E-PLANS-COUPON-INVALID"),
 				// Both inserted the shared draft at once: refused before any link.
 				Err(Error::Conflict(_)) => {}
 				other => panic!("issued with the discount but no use: {other:?}"),
@@ -643,10 +651,12 @@ async fn install_without_auth_store_fails_the_boot() {
 	let builder = AppBuilder::new()
 		.config(config(&db))
 		.store(Arc::new(store.clone()) as Arc<dyn mintworks_core::store::CoreStore>)
-		.settings(mintworks_plans::SETTINGS)
-		.secrets(mintworks_plans::SECRETS)
 		.extension(Arc::new(store.clone()) as Arc<dyn PlanStore>);
-	let err = mintworks_plans::install(builder, []).build().await.err().unwrap();
+	let err = mintworks_plans::install(builder, mintworks_plans::PlansConfig::default())
+		.build()
+		.await
+		.err()
+		.unwrap();
 	assert!(err.to_string().contains("AuthStore"), "{err}");
 }
 
@@ -714,7 +724,11 @@ async fn a_refunded_payment_pays_no_referral_reward() {
 	let inv = store.invoice_by_uid(None, &invoice).await.unwrap().unwrap();
 	let payment = pay(&app, &inv).await;
 	credits_become(&app, 2000).await;
-	mintworks_billing::refund(&app, &ctx(), &payment, None, None).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment, None, None)
+		.await
+		.unwrap();
 	let r = mint_in(&app, OTHER, "signup", serde_json::json!({})).await;
 	store.ref_redeem(r.id, 1, ORG, None, Timestamp::now()).await.unwrap().unwrap();
 
@@ -735,7 +749,7 @@ async fn the_meter_gate_charges_one_invite_per_ref() {
 	let (app, _store) = setup(&db).await;
 	let gate = MeterInviteGate;
 	let entitle = Entitle::from_app(&app).unwrap();
-	assert_eq!(code_of(gate.may_invite(&app, &user(), "signup").await), "E-ENT-EXHAUSTED");
+	assert_eq!(code_of(gate.may_invite(&app, &user(), "signup").await), "E-ENTITLE-EXHAUSTED");
 
 	let grant = GrantReq {
 		key: "invites".into(),
@@ -751,7 +765,7 @@ async fn the_meter_gate_charges_one_invite_per_ref() {
 	gate.invited(&app, &user(), &r.uid).await.unwrap();
 	gate.invited(&app, &user(), &r.uid).await.unwrap();
 	assert_eq!(entitle.balance(&ctx(), "invites").await.unwrap(), 0, "one charge per ref uid");
-	assert_eq!(code_of(gate.may_invite(&app, &user(), "signup").await), "E-ENT-EXHAUSTED");
+	assert_eq!(code_of(gate.may_invite(&app, &user(), "signup").await), "E-ENTITLE-EXHAUSTED");
 }
 
 /// `GET /api/plans/offers` is public and spends its own IP bucket, not `legal`'s.
@@ -765,7 +779,7 @@ async fn offers_charge_their_own_ip_bucket() {
 	let (app, _store) = setup(&db).await;
 	let ip: std::net::IpAddr = [203, 0, 113, 7].into();
 	let router: axum::Router<App> =
-		mintworks_plans::routes::routes(&mintworks_auth::routes::consent_gate()).into();
+		mintworks_plans::routes(&mintworks_auth::routes::consent_gate()).into();
 	let router = router
 		.layer(axum::Extension(ClientIp(ip)))
 		.layer(axum::Extension(app.clone()))

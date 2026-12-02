@@ -10,11 +10,11 @@
 //! document is a deployment act rather than business logic.
 
 pub async fn seed(ctx) {
-	// Minting a `sellers` row is a grant, not an org-admin operation: `put_seller` has no
-	// service wrapper and no HTTP route, and from script it is reachable only here — any other
-	// actor gets `E-SCRIPT-INIT-ONLY`.
-	invoices::put_seller(ctx, #{
-		seriesCode: env_req("APP_SELLER_SERIES_CODE")?,
+	// Minting a `sellers` row is a grant, not an org-admin operation: `put_seller` is
+	// framework-only with no HTTP route, so from script it is reachable only here — any other
+	// actor, an escalated one included, gets `E-AUTH-FORBIDDEN`.
+	invoice::put_seller(ctx, #{
+		seriesCode: seller(ctx, "series_code").await?,
 		// Blank on purpose: it falls back to `settings['nav.base_url']`, so a deployment's NAV
 		// endpoint stays configuration instead of being baked into the row.
 		navBaseUrl: "",
@@ -23,21 +23,21 @@ pub async fn seed(ctx) {
 	// The statutory half, re-read on every boot. `sync_seller` publishes a version only when the
 	// merged row differs from the live one, so an unchanged config stacks nothing and a changed
 	// one takes effect; it refuses rather than clobbering an operator's open draft.
-	invoices::sync_seller(ctx, #{
-		name: env_req("APP_SELLER_NAME")?,
+	invoice::sync_seller(ctx, #{
+		name: seller(ctx, "name").await?,
 		country: "HU",
-		taxNumber: env_req("APP_SELLER_TAX_NUMBER")?,
-		postcode: env_req("APP_SELLER_POSTCODE")?,
-		city: env_req("APP_SELLER_CITY")?,
-		street: env_req("APP_SELLER_STREET")?,
-		bankAccount: env_req("APP_SELLER_BANK_ACCOUNT")?,
-		bankName: env_req("APP_SELLER_BANK_NAME")?,
+		taxNumber: seller(ctx, "tax_number").await?,
+		postcode: seller(ctx, "postcode").await?,
+		city: seller(ctx, "city").await?,
+		street: seller(ctx, "street").await?,
+		bankAccount: seller(ctx, "bank_account").await?,
+		bankName: seller(ctx, "bank_name").await?,
 	}).await?;
 
 	// The two catalogue rows `../app-rust/src/seed.rs` seeds, at the same prices.
 	// `sync_services` upserts by `code`, so editing a price here is an update and never a
 	// second row.
-	invoices::sync_services(ctx, [
+	invoice::sync_services(ctx, [
 		#{ code: "CONSULT", name: "Tanácsadás", description: (), unit: "hour",
 		   unitPrice: money("15000.00", "HUF")?, vatCode: "STD27" },
 		#{ code: "SITEVISIT", name: "Helyszíni kiszállás", description: (), unit: "occasion",

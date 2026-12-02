@@ -7,7 +7,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use mintworks_core::{App, ClResult, Ctx, Error, error::StatusCode};
 use mintworks_llm::{
-	CallSpec, ChatEvent, ChatRequest, Llm, Message as Wire, Prompts, ToolCall, service::E_CONFIG,
+	CallSpec, ChatEvent, ChatRequest, E_CONFIG, Llm, Message as Wire, Prompts, ToolCall,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -265,7 +265,7 @@ async fn drive(app: &App, tools: &Tools, adm: &Admitted) -> ClResult<End> {
 	let thread = threads.thread_get(&run.thread).await?.ok_or(Error::NotFound)?;
 	let subject = spec.subject.clone().or_else(|| thread.subject.clone());
 	let ctx = actor(adm);
-	let llm = Llm::new(app.clone());
+	let llm = Llm::from_app(app)?;
 	let max_steps = spec.max_steps.unwrap_or(DEFAULT_MAX_STEPS);
 
 	// Context: rendered system prompt, the compaction summary, then the uncompacted messages.

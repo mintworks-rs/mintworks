@@ -13,7 +13,7 @@ use mintworks_billing::provider::{
 	RefundResult, StartPayment, StartedPayment,
 };
 use mintworks_billing::store::BillingStore;
-use mintworks_billing::{Allocation, ManualPayment, StartRequest, allocate};
+use mintworks_billing::{Allocation, ManualPayment, StartRequest};
 use mintworks_core::refs::RefStore;
 use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, prelude::*};
 use mintworks_entitle::{EntitleStore, EntitlementDef, EntitlementRegistry};
@@ -125,8 +125,6 @@ async fn setup_with(
 		.store(Arc::new(store.clone()) as Arc<dyn mintworks_core::store::CoreStore>)
 		.settings(mintworks_invoice::SETTINGS)
 		.settings(mintworks_billing::SETTINGS)
-		.settings(mintworks_plans::SETTINGS)
-		.secrets(mintworks_plans::SECRETS)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_auth::store::AuthStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn InvoiceStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn BillingStore>)
@@ -136,9 +134,14 @@ async fn setup_with(
 	let builder = extra(builder);
 	let builder = mintworks_entitle::install(
 		builder,
-		[EntitlementDef::meter("credits"), EntitlementDef::meter("invites")],
+		mintworks_entitle::EntitleConfig {
+			defs: vec![EntitlementDef::meter("credits"), EntitlementDef::meter("invites")],
+		},
 	);
-	let app = mintworks_plans::install(builder, []).build().await.unwrap();
+	let app = mintworks_plans::install(builder, mintworks_plans::PlansConfig::default())
+		.build()
+		.await
+		.unwrap();
 
 	for sql in [
 		"INSERT INTO accounts (id, uid, email, created_at) VALUES (1, 'acc_t', 't@e.st', 0)",
@@ -262,26 +265,27 @@ async fn grant_until_becomes(store: &SqliteStore, source_ref: &str, until: Times
 }
 
 async fn pay(app: &App, inv: &Invoice) {
-	allocate::manual(
-		app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "TRANSFER".into(),
-			amount: inv.gross,
-			currency: inv.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: None,
-			note: None,
-			allocations: vec![Allocation {
-				invoice_uid: inv.uid.clone(),
+	mintworks_billing::Billing::from_app(app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "TRANSFER".into(),
 				amount: inv.gross,
 				currency: inv.currency.clone(),
-			}],
-		},
-	)
-	.await
-	.unwrap();
+				received_at: Timestamp::now(),
+				ext_ref: None,
+				note: None,
+				allocations: vec![Allocation {
+					invoice_uid: inv.uid.clone(),
+					amount: inv.gross,
+					currency: inv.currency.clone(),
+				}],
+			},
+		)
+		.await
+		.unwrap();
 }
 
 /// Quote → checkout TRANSFER for `offer`; returns the sub and its first invoice.
@@ -337,7 +341,7 @@ async fn a_second_live_sub_in_the_family_is_refused() {
 	// The family already had a sub, so `pro` quotes without its trial.
 	let q = plans.quote(&ctx(), &quote_req("pro", 1)).await.unwrap();
 	let req = CheckoutReq { quote_token: q.quote_token, pay_method: PayMethod::Transfer };
-	assert_eq!(code_of(plans.checkout(&ctx(), &req).await), "E-PLAN-FAMILY-LIVE");
+	assert_eq!(code_of(plans.checkout(&ctx(), &req).await), "E-PLANS-FAMILY-LIVE");
 }
 
 #[tokio::test]
@@ -399,7 +403,7 @@ async fn a_failed_trial_checkout_keeps_the_trial() {
 	let q = plans.quote(&ctx(), &with_coupon).await.unwrap();
 	store.ref_redeem(c.id, 2, 1, None, Timestamp::now()).await.unwrap().unwrap();
 	let pay = CheckoutReq { quote_token: q.quote_token, pay_method: PayMethod::Transfer };
-	assert_eq!(code_of(plans.checkout(&ctx(), &pay).await), "E-PLAN-COUPON-INVALID");
+	assert_eq!(code_of(plans.checkout(&ctx(), &pay).await), "E-PLANS-COUPON-INVALID");
 
 	let q = plans.quote(&ctx(), &quote_req("pro", 1)).await.unwrap();
 	assert_eq!(q.period_end.unwrap().0 - q.period_start.unwrap().0, 14 * DAY, "still a trial");
@@ -648,7 +652,7 @@ async fn a_change_to_the_sub_since_the_quote_is_stale() {
 	let (s, _) = subscribe(&app, &store, "basic").await;
 	let q = plans.quote(&ctx(), &change_req("pro", 1, &s)).await.unwrap();
 	plans.cancel(&ctx(), s.uid.as_str()).await.unwrap();
-	assert_eq!(code_of(checkout_transfer(&plans, q.quote_token).await), "E-PLAN-QUOTE-STALE");
+	assert_eq!(code_of(checkout_transfer(&plans, q.quote_token).await), "E-PLANS-QUOTE-STALE");
 	assert_eq!(sub(&store, &s.uid).await.price, Money(500_000), "nothing applied");
 }
 
@@ -737,7 +741,7 @@ async fn seats_go_up_now_and_down_at_the_boundary() {
 	assert_eq!(sub(&store, &s.uid).await.next_qty, None);
 
 	let same = plans.quote(&ctx(), &change_req("basic", 3, &s)).await;
-	assert_eq!(code_of(same), "E-PLAN-CHANGE-INVALID");
+	assert_eq!(code_of(same), "E-PLANS-CHANGE-INVALID");
 }
 
 #[tokio::test]
@@ -747,7 +751,7 @@ async fn a_change_across_families_is_refused() {
 	let plans = Plans::from_app(&app).unwrap();
 	let (s, _) = subscribe(&app, &store, "basic").await;
 	let r = plans.quote(&ctx(), &change_req("addon", 1, &s)).await;
-	assert_eq!(code_of(r), "E-PLAN-FAMILY-MISMATCH");
+	assert_eq!(code_of(r), "E-PLANS-FAMILY-MISMATCH");
 }
 
 #[tokio::test]
@@ -1161,7 +1165,11 @@ async fn a_refused_recurring_charge_drops_the_card_and_a_pay_link_enrols_a_new_o
 			return_url: "https://app.invalid/back".into(),
 			locale: None,
 		};
-		allocate::start(&app, &owner(), inv, req).await.unwrap();
+		mintworks_billing::Billing::from_app(&app)
+			.unwrap()
+			.start(&owner(), inv, req)
+			.await
+			.unwrap();
 	};
 	let q = plans.quote(&owner(), &quote_req("basic", 1)).await.unwrap();
 	let req = CheckoutReq { quote_token: q.quote_token, pay_method: PayMethod::Card };
@@ -1402,7 +1410,8 @@ async fn an_unpaid_card_upgrade_leaves_the_tier_unchanged() {
 	assert_eq!(upgrade_credits(&store, &s, &inv_uid).await, None, "nothing granted unpaid");
 
 	// Settled (here by transfer, so no gateway is needed): the tier applies then.
-	let inv = mintworks_invoice::Invoices::new(app.clone())
+	let inv = mintworks_invoice::Invoices::from_app(&app)
+		.unwrap()
 		.issue(&ctx(), inv_uid.as_str())
 		.await
 		.unwrap();
@@ -1430,7 +1439,7 @@ async fn a_second_upgrade_is_refused_while_one_is_unpaid() {
 
 	let s = sub(&store, &s.uid).await;
 	let again = plans.quote(&ctx(), &change_req("pro", 2, &s)).await;
-	assert_eq!(code_of(again), mintworks_plans::quote::E_CHANGE_INVALID);
+	assert_eq!(code_of(again), mintworks_plans::E_CHANGE_INVALID);
 }
 
 #[tokio::test]
@@ -1627,7 +1636,11 @@ async fn pay_by_card(app: &App, inv: &InvoiceId) {
 		return_url: "https://app.invalid/back".into(),
 		locale: None,
 	};
-	allocate::start(app, &owner(), inv, req).await.unwrap();
+	mintworks_billing::Billing::from_app(app)
+		.unwrap()
+		.start(&owner(), inv, req)
+		.await
+		.unwrap();
 }
 
 async fn status_becomes(
@@ -1719,11 +1732,11 @@ async fn a_trial_paid_ahead_may_switch_its_interval_only() {
 	assert!(store.invoice_by_uid(None, &same.invoice_uid).await.unwrap().is_none(), "replaced");
 	assert_eq!(
 		code_of(plans.activate(&owner(), uid, Some("basic")).await),
-		"E-PLAN-CHANGE-INVALID"
+		"E-PLANS-CHANGE-INVALID"
 	);
 	assert_eq!(
 		code_of(plans.activate(&owner(), uid, Some("addon")).await),
-		"E-PLAN-CHANGE-INVALID"
+		"E-PLANS-CHANGE-INVALID"
 	);
 }
 
@@ -1784,7 +1797,7 @@ async fn only_a_running_card_trial_can_be_paid_ahead() {
 	let (s, _) = subscribe(&app, &store, "basic").await;
 	let plans = Plans::from_app(&app).unwrap();
 	let r = plans.activate(&owner(), s.uid.as_str(), None).await;
-	assert_eq!(code_of(r), "E-PLAN-CHANGE-INVALID");
+	assert_eq!(code_of(r), "E-PLANS-CHANGE-INVALID");
 	let member = ctx().as_user(2);
 	assert_eq!(code_of(plans.activate(&member, s.uid.as_str(), None).await), "E-AUTH-FORBIDDEN");
 }
@@ -2029,7 +2042,11 @@ async fn pending_pay_ahead_on(
 /// replayed settlement refunds and stornoes nothing more.
 async fn settles_into_a_refund(app: &App, store: &SqliteStore, inv: &Invoice) {
 	let p = store.payments_by_invoice(ORG, inv.id).await.unwrap().remove(0);
-	allocate::apply_state(app, &p, PaymentState::Succeeded).await.unwrap();
+	mintworks_billing::Billing::from_app(app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &p, PaymentState::Succeeded)
+		.await
+		.unwrap();
 	let mut back = None;
 	for _ in 0..100 {
 		let now = store.payments_by_invoice(ORG, inv.id).await.unwrap().remove(0);
@@ -2098,7 +2115,7 @@ async fn cancel_change_refuses_while_a_switched_pay_ahead_payment_is_open() {
 	pay_by_card(&app, &a.invoice_uid).await;
 	let r = plans.cancel_change(&owner(), uid).await;
 	assert!(
-		matches!(r, Err(Error::Coded { status, code: "E-PLAN-PAYMENT-OPEN", .. }) if status == 409)
+		matches!(r, Err(Error::Coded { status, code: "E-PLANS-PAYMENT-OPEN", .. }) if status == 409)
 	);
 	assert!(sub(&store, &s.uid).await.next_offer_id.is_some(), "the switch stays queued");
 }
@@ -2109,7 +2126,7 @@ async fn an_open_pay_ahead_payment_blocks_a_switch_but_not_a_cancel() {
 	let (app, store, s, inv) = pending_pay_ahead(&db).await;
 	let plans = Plans::from_app(&app).unwrap();
 	let uid = s.uid.as_str();
-	assert_eq!(code_of(plans.activate(&owner(), uid, None).await), "E-PLAN-PAYMENT-OPEN");
+	assert_eq!(code_of(plans.activate(&owner(), uid, None).await), "E-PLANS-PAYMENT-OPEN");
 	plans.cancel(&owner(), uid).await.unwrap();
 	settles_into_a_refund(&app, &store, &inv).await;
 	let after = sub(&store, &s.uid).await;
@@ -2234,7 +2251,7 @@ async fn a_paid_ahead_trial_cannot_upgrade_before_its_period_starts() {
 	pay_by_card(&app, &a.invoice_uid).await;
 	let paid = status_becomes(&store, &s.uid, SubStatus::Active).await;
 	let up = plans.quote(&owner(), &change_req("pro", 2, &paid)).await;
-	assert_eq!(code_of(up), "E-PLAN-CHANGE-INVALID");
+	assert_eq!(code_of(up), "E-PLANS-CHANGE-INVALID");
 }
 
 #[tokio::test]

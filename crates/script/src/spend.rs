@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `spend::` — `mintworks-spend` for script: the operator's outgoing-spend ledger and budgets.
 //!
-//! Compiled into every build, not only `ai`; without a registered `SpendStore` a call fails
+//! Compiled into every build, not only `ai`; without a registered spend store a call fails
 //! `E-SPEND-CONFIG`.
 
-use mintworks_core::error::{Error, StatusCode};
 use mintworks_core::ids::AccountId;
 use mintworks_core::prelude::Timestamp;
-use mintworks_core::{App, Ctx};
 use mintworks_spend::{UsageDim, UsageQuery, UsageRow};
 use rune::{ContextError, Module, Value, runtime::Ref};
 use serde::{Deserialize, Serialize};
@@ -17,7 +15,7 @@ use crate::{
 	ctx::ScriptCtx,
 	error::{R, bad},
 	tx,
-	value::{ScriptError, arg, from_json, to_json, wire},
+	value::{ScriptError, de, from_json, out},
 };
 
 /// `spend::check(ctx, subject?)` — refuses a paid call before it is made: `E-SPEND-BUDGET` once
@@ -76,7 +74,7 @@ async fn set_budgets(c: Ref<ScriptCtx>, subject: String, windows: Value) -> R<()
 	tx::outside_tx("spend::")?;
 	let app = c.app()?.clone();
 	drop(c);
-	let ws: Vec<WindowArg> = arg("spend::set_budgets", &windows)?;
+	let ws: Vec<WindowArg> = de(&windows, "spend::set_budgets")?;
 	let ws: Vec<(i64, i64)> = ws.into_iter().map(|w| (w.window, w.cap)).collect();
 	mintworks_spend::set_budgets(&app, &subject, &ws).await.map_err(ScriptError)
 }
@@ -88,7 +86,7 @@ async fn windows(c: Ref<ScriptCtx>, subject: String) -> R<Value> {
 	let app = c.app()?.clone();
 	drop(c);
 	let ws = mintworks_spend::windows(&app, &subject).await.map_err(ScriptError)?;
-	let out: Vec<WindowRow> = ws
+	let items: Vec<WindowRow> = ws
 		.into_iter()
 		.map(|w| WindowRow {
 			window: w.window_secs,
@@ -97,7 +95,7 @@ async fn windows(c: Ref<ScriptCtx>, subject: String) -> R<Value> {
 			oldest: w.oldest.map(|t| t.0),
 		})
 		.collect();
-	wire(out)
+	out(&items)
 }
 
 /// A `spend::windows` row.
@@ -134,8 +132,7 @@ async fn record(c: Ref<ScriptCtx>, args: Value) -> R<()> {
 	tx::outside_tx("spend::")?;
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let a: RecordArgs =
-		serde_json::from_value(to_json(&args)?).map_err(|e| bad(format!("spend::record: {e}")))?;
+	let a: RecordArgs = de(&args, "spend::record")?;
 	if a.cost_micro_eur < 0 || a.units.is_some_and(|u| u < 0) {
 		return Err(bad("spend::record: costMicroEur and units cannot be negative"));
 	}
@@ -157,36 +154,6 @@ async fn record(c: Ref<ScriptCtx>, args: Value) -> R<()> {
 	mintworks_spend::record(&app, &row).await.map_err(ScriptError)
 }
 
-/// The ledger an actor may read: an operator or system ctx the deployment-wide one (`None`), an
-/// org Admin or Owner their org's; anyone else is `E-AUTH-FORBIDDEN`.
-async fn usage_scope(app: &App, ctx: &Ctx) -> R<Option<i64>> {
-	Ok(match ctx.actor {
-		mintworks_core::Actor::Operator { .. } | mintworks_core::Actor::System { .. } => None,
-		_ => {
-			let org = ctx.org().map_err(ScriptError)?;
-			let role = match ctx.actor.account_id() {
-				Some(me) => mintworks_auth::routes::store(app)
-					.map_err(ScriptError)?
-					.accepted_membership_role(org, me)
-					.await
-					.map_err(ScriptError)?,
-				None => None,
-			};
-			if !matches!(
-				role,
-				Some(mintworks_core::store::Role::Admin | mintworks_core::store::Role::Owner)
-			) {
-				return Err(ScriptError(Error::coded(
-					StatusCode::FORBIDDEN,
-					"E-AUTH-FORBIDDEN",
-					"insufficient role",
-				)));
-			}
-			Some(org)
-		}
-	})
-}
-
 /// The `#{…}` argument of `spend::spent`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,28 +163,22 @@ struct SpentArgs {
 }
 
 /// `spend::spent(ctx, #{subject, since})` → the subject's micro-EUR since `since`, every kind
-/// summed, within the ledger [`usage_scope`] grants.
+/// summed, within the ledger `mintworks_spend::usage_for` grants.
 #[rune::function]
 async fn spent(c: Ref<ScriptCtx>, args: Value) -> R<i64> {
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let org_id = usage_scope(&app, &ctx).await?;
-	let a: SpentArgs =
-		serde_json::from_value(to_json(&args)?).map_err(|e| bad(format!("spend::spent: {e}")))?;
+	let a: SpentArgs = de(&args, "spend::spent")?;
 	let q = UsageQuery {
 		since: Timestamp(a.since),
 		until: None,
 		by: Vec::new(),
-		org_id,
+		org_id: None,
 		subject: Some(a.subject),
 		kind: None,
 		account_id: None,
 	};
-	let groups = mintworks_spend::store(&app)
-		.map_err(ScriptError)?
-		.usage_grouped(&q)
-		.await
-		.map_err(ScriptError)?;
+	let groups = mintworks_spend::usage_for(&app, &ctx, q).await.map_err(ScriptError)?;
 	Ok(groups.first().map_or(0, |g| g.micro_eur))
 }
 
@@ -248,9 +209,7 @@ struct ReportArgs {
 async fn usage_report(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let org_id = usage_scope(&app, &ctx).await?;
-	let args: ReportArgs = serde_json::from_value(to_json(&args)?)
-		.map_err(|e| bad(format!("spend::usage_report: {e}")))?;
+	let args: ReportArgs = de(&args, "spend::usage_report")?;
 	let by = args
 		.by
 		.iter()
@@ -267,13 +226,13 @@ async fn usage_report(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
 	if args.kind.as_deref() == Some("") {
 		return Err(bad("spend::usage_report: kind cannot be empty"));
 	}
-	let auth = mintworks_auth::routes::store(&app).map_err(ScriptError)?;
+	let auth = mintworks_auth::service_api::Auth::from_app(&app).map_err(ScriptError)?;
 	let account_id = match &args.account {
 		None => None,
 		Some(uid) => {
 			let uid = AccountId::parse(uid).map_err(ScriptError)?;
 			// An unknown uid matches no row, rather than telling the caller it does not exist.
-			match auth.account_by_uid(&uid).await.map_err(ScriptError)? {
+			match auth.identity_by_uid(&ctx, &uid).await.map_err(ScriptError)? {
 				Some(a) => Some(a.id),
 				None => return from_json(&Json::Array(Vec::new())).map_err(ScriptError),
 			}
@@ -283,16 +242,12 @@ async fn usage_report(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
 		since: Timestamp(args.since),
 		until: args.until.map(Timestamp),
 		by,
-		org_id,
+		org_id: None,
 		subject: args.subject,
 		kind: args.kind,
 		account_id,
 	};
-	let groups = mintworks_spend::store(&app)
-		.map_err(ScriptError)?
-		.usage_grouped(&q)
-		.await
-		.map_err(ScriptError)?;
+	let groups = mintworks_spend::usage_for(&app, &ctx, q).await.map_err(ScriptError)?;
 	let mut rows = Vec::with_capacity(groups.len());
 	for g in groups {
 		let mut row = json!({
@@ -314,7 +269,7 @@ async fn usage_report(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
 		}
 		// One lookup per account group; batch if reports grow.
 		if let Some(id) = g.account_id
-			&& let Some(a) = auth.account_by_id(id).await.map_err(ScriptError)?
+			&& let Some(a) = auth.identity_by_id(&ctx, id).await.map_err(ScriptError)?
 		{
 			row["account"] = Json::String(a.uid.as_str().to_owned());
 		}

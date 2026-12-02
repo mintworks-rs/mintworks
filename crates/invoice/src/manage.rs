@@ -91,8 +91,8 @@ impl Invoices {
 		let seller = self.seller_of_invoice(&original).await?;
 		// Before the draft: a member's replay of `requestId` would hand back an admin's draft,
 		// which the failed storno below would then delete.
-		self.require_seller_role(ctx, &seller, Role::Admin).await?;
-		let store = self.store()?;
+		self.require_document_role(ctx, &seller, Role::Admin).await?;
+		let store = self.store();
 		let existing = match original.status {
 			InvoiceStatus::Stornoed => store.storno_of(original.id).await?,
 			_ => None,
@@ -149,7 +149,7 @@ impl Invoices {
 	/// invoice discount, and every line as an ad-hoc line with its discount, note and goods
 	/// flag. The due date takes the draft default; the fulfilment date per [`keeps_fulfilment`].
 	async fn correction_draft(&self, original: &Invoice) -> ClResult<NewDraft> {
-		let store = self.store()?;
+		let store = self.store();
 		let billing_party = match original.billing_party_id {
 			Some(id) => match store.party_by_id(id).await? {
 				Some(p) if p.org_id == original.org_id => Party::Uid(p.uid),
@@ -221,7 +221,7 @@ impl Invoices {
 	/// full payment.
 	pub async fn timeline(&self, ctx: &Ctx, uid: &str) -> ClResult<Timeline> {
 		let inv = self.invoice(ctx, uid).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let (filing, can_storno) = self.filing_and_gate(ctx, &inv).await;
 		let mut t = Timeline {
 			items: Vec::new(),
@@ -283,11 +283,11 @@ impl Invoices {
 	/// `invoice.mail.problem_days` window as `?email=problem`. A Member of the seller's org.
 	pub async fn counts(&self, ctx: &Ctx) -> ClResult<InvoiceCounts> {
 		let seller = self.seller_of_org(ctx).await?;
-		self.require_seller_role(ctx, &seller, Role::Member).await?;
+		self.require_document_role(ctx, &seller, Role::Member).await?;
 		let now = Timestamp::now();
 		let today = numbering::date_of(now)?;
 		let days = crate::mail::org_int(&self.app, ctx.org()?, "invoice.mail.problem_days").await?;
-		self.store()?
+		self.store()
 			.invoice_counts(ctx.org()?, &today, Some(Timestamp(now.0 - days * 86_400)))
 			.await
 	}

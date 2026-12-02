@@ -20,7 +20,6 @@ use mintworks_core::job::{Job, Runner};
 use mintworks_core::money::{Money, Qty, format_scaled};
 use mintworks_core::types::Timestamp;
 use mintworks_pdf::Files;
-pub use mintworks_pdf::doc_path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -339,7 +338,7 @@ async fn logo(
 		None => None,
 	};
 	let Some(uid) = series.or_else(|| seller.logo_blob.clone()) else { return Ok(None) };
-	let (blob, path) = match Blobs::new(app).open(&Ctx::system("invoice-pdf"), &uid).await {
+	let (blob, path) = match Blobs::from_app(app)?.open(&Ctx::system("invoice-pdf"), &uid).await {
 		Ok(found) => found,
 		Err(Error::NotFound) => return Ok(None),
 		Err(e) => return Err(e),
@@ -530,7 +529,7 @@ pub async fn run(app: &App, store: &dyn InvoiceStore, invoice_id: i64) -> ClResu
 	// still collect would lose the statutory copy, and a retry short-circuits on the row.
 	// A priority put: the quota was checked before issue (`issue::run`), never here.
 	let (ctx, blobs, holder) =
-		(Ctx::system("invoice-pdf"), Blobs::new(app), format!("invoice:{invoice_id}"));
+		(Ctx::system("invoice-pdf"), Blobs::from_app(app)?, format!("invoice:{invoice_id}"));
 	let uid = blobs
 		.put_priority(&ctx, seller_org, axum::body::Bytes::from(pdf), "application/pdf", None)
 		.await?;
@@ -544,6 +543,7 @@ pub async fn run(app: &App, store: &dyn InvoiceStore, invoice_id: i64) -> ClResu
 			&InvoiceDocument {
 				invoice_id,
 				kind: "PDF".to_owned(),
+				blob: uid.clone(),
 				sha256,
 				bytes,
 				template_version: TEMPLATE_VERSION.to_owned(),
@@ -561,7 +561,10 @@ pub async fn run(app: &App, store: &dyn InvoiceStore, invoice_id: i64) -> ClResu
 			return Err(e);
 		}
 	};
-	if !stored {
+	if stored {
+		// A crashed attempt's claim, made before its row landed, is never released otherwise.
+		blobs.release_others(&ctx, &holder, &uid).await?;
+	} else {
 		// Not ours to keep: either the note moved (re-rendered on retry) or another run won.
 		blobs.release(&ctx, uid.as_str(), &holder).await?;
 	}

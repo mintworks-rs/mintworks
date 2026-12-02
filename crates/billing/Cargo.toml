@@ -27,7 +27,7 @@ serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# Dev-only: `tests/billing.rs` seeds the `accounts`/`tenants`/`billing_parties` rows the foreign
+# Dev-only: `tests/billing.rs` seeds the `accounts`/`orgs`/`billing_parties` rows the foreign
 # keys demand, which no store trait exposes. Same reason as `mintworks-invoice`'s.
 sqlx.workspace = true
 # Cargo permits the cycle for a dev-dependency, which is what lets a store-backed test compile

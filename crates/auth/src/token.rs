@@ -425,7 +425,7 @@ pub(crate) fn summaries(orgs: Vec<AccountOrg>) -> Vec<LoginOrg> {
 /// `GET /api/auth/me` — the login body minus the tokens. The client's cheap
 /// "who am I, what orgs, what consents are outstanding" call.
 pub async fn me(State(app): State<App>, ctx: Ctx) -> ClResult<Json<LoginBody>> {
-	Ok(Json(crate::service_api::Auth::new(app).me(&ctx).await?))
+	Ok(Json(crate::service_api::Auth::from_app(&app)?.me(&ctx).await?))
 }
 
 // vim: ts=4

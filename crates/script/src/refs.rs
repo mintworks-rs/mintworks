@@ -9,7 +9,7 @@ use crate::{
 	ctx::ScriptCtx,
 	error::R,
 	tx,
-	value::{ScriptError, to_json, wire},
+	value::{ScriptError, de, out, to_json},
 };
 
 /// `refs::create(ctx, #{type, code?, target?, email?, params?, usesLeft?, expiresAt?})` — the
@@ -19,14 +19,13 @@ async fn create(c: Ref<ScriptCtx>, req: Value) -> R<Value> {
 	tx::outside_tx("refs::")?;
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let req: CreateRef = serde_json::from_value(to_json(&req)?)
-		.map_err(|e| ScriptError(Error::validation(format!("refs::create: {e}"))))?;
+	let req: CreateRef = de(&req, "refs::create")?;
 	let r = Refs::from_app(&app)
 		.map_err(ScriptError)?
 		.create(&ctx, &req)
 		.await
 		.map_err(ScriptError)?;
-	wire(r)
+	out(&r)
 }
 
 /// `refs::get(ctx, code)` — the public preview `#{type, valid, orgName?}`.
@@ -39,7 +38,7 @@ async fn get(c: Ref<ScriptCtx>, code: String) -> R<Value> {
 		.preview(&code, None)
 		.await
 		.map_err(ScriptError)?;
-	wire(p)
+	out(&p)
 }
 
 /// `refs::list(ctx, type)` — the org's refs, newest first; `()` for every type.
@@ -53,7 +52,7 @@ async fn list(c: Ref<ScriptCtx>, ref_type: Value) -> R<Value> {
 		.list(&ctx, ref_type.as_str())
 		.await
 		.map_err(ScriptError)?;
-	wire(refs)
+	out(&refs)
 }
 
 /// `refs::revoke(ctx, "ref_…")`.
@@ -94,7 +93,11 @@ async fn redeem(c: Ref<ScriptCtx>, ref_type: String, code: String) -> R<Value> {
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
 	let account_id = ctx.actor.account_id().ok_or_else(|| {
-		ScriptError(Error::coded(StatusCode::FORBIDDEN, "E-AUTH-FORBIDDEN", "no acting account"))
+		ScriptError(Error::coded(
+			StatusCode::FORBIDDEN,
+			crate::error::E_NO_ACCOUNT,
+			"no acting account",
+		))
 	})?;
 	let org_id = ctx.org().map_err(ScriptError)?;
 	let invalid =
@@ -105,9 +108,9 @@ async fn redeem(c: Ref<ScriptCtx>, ref_type: String, code: String) -> R<Value> {
 		return Err(invalid());
 	}
 	if let Some(bound) = &r.email {
-		let account = mintworks_auth::routes::store(&app)
+		let account = mintworks_auth::service_api::Auth::from_app(&app)
 			.map_err(ScriptError)?
-			.account_by_id(account_id)
+			.identity_by_id(&ctx, account_id)
 			.await
 			.map_err(ScriptError)?
 			.ok_or_else(invalid)?;
@@ -126,7 +129,7 @@ async fn redeem(c: Ref<ScriptCtx>, ref_type: String, code: String) -> R<Value> {
 				"this code is no longer valid",
 			))
 		})?;
-	wire(serde_json::json!({ "uid": r.uid, "type": r.ref_type, "usedAt": u.at, "fresh": fresh }))
+	out(&serde_json::json!({ "uid": r.uid, "type": r.ref_type, "usedAt": u.at, "fresh": fresh }))
 }
 
 /// Registers `refs::`.

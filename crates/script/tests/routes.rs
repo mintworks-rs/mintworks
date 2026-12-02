@@ -25,13 +25,13 @@ use http_body_util::BodyExt;
 use mintworks_appdb_sqlite::SqliteAppDb;
 use mintworks_auth::store::AuthStore;
 use mintworks_core::{
-	App, AppBuilder, auth_mw::RouteGate, config::Config, objects::ObjectStore, store::CoreStore,
+	App, AppBuilder, app::RouterScopeExt, auth_mw::RouteGate, config::Config, store::CoreStore,
 };
-use mintworks_invoice::store::InvoiceStore;
+use mintworks_invoice::{routes as invoice_routes, store::InvoiceStore};
 use mintworks_nav::{NavOp, NavStore, NavVerdict};
 use mintworks_script::{ScriptApp, TxBody, TxHook};
 use mintworks_store_sqlite::{FRAMEWORK, SqliteStore};
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use tower::ServiceExt;
 
 const ACCOUNT: &str = "acc_01JCZ5X8K9N7QW3M6R2T4V8Y0A";
@@ -41,10 +41,9 @@ const ORG_B: &str = "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D";
 /// One bundle covering every case below. `main` only declares; nothing here computes.
 const SRC: &str = r#"
 pub async fn main(app) {
-	app.object_type("note", #{ prefix: "nte" });
 	app.get("/api/ping", ping).public().tier("public");
 	app.get("/api/pub-file", pub_file).public().tier("public");
-	app.get("/api/notes/{key}", note);
+	app.get("/api/org-currencies", org_currencies);
 	app.post("/api/echo", echo);
 	app.post("/api/echo-small", echo).max_body(16);
 	app.post("/api/upload", upload).raw().max_body(4 * 1024 * 1024);
@@ -73,28 +72,29 @@ pub async fn framework_table(ctx, req) {
 }
 
 pub async fn crossing(ctx, req) {
-	tx::with(ctx, async |ctx| {
+	tx::run(ctx, async |ctx| {
 		db::exec(ctx, "INSERT INTO ledger (uid, total) VALUES ('led_1', 700)", []).await?;
-		Ok(())
+		invoice::set_org_currency(ctx, "EUR", #{ convert: false }).await?;
+		Err(err::conflict("boom"))
 	}).await
 }
 
 pub async fn settings_in_tx(ctx, req) {
-	tx::with(ctx, async |ctx| {
+	tx::run(ctx, async |ctx| {
 		settings::set(ctx, "app.any", "x", #{}).await?;
 		Ok(())
 	}).await
 }
 
 pub async fn nested(ctx, req) {
-	db::tx(ctx, async |ctx| {
+	tx::run(ctx, async |ctx| {
 		db::exec(ctx, "INSERT INTO ledger (uid, total) VALUES ('led_2', 700)", []).await?;
-		tx::with(ctx, |ctx| { Err(err::conflict("boom")) }).await
+		tx::run(ctx, |ctx| { Err(err::conflict("boom")) }).await
 	}).await
 }
 
 pub async fn tx_rollback(ctx, req) {
-	db::tx(ctx, async |ctx| {
+	tx::run(ctx, async |ctx| {
 		db::exec(ctx, "INSERT INTO ledger (uid, total) VALUES ('led_3', 700)", []).await?;
 		Err(err::conflict("boom"))
 	}).await
@@ -118,11 +118,8 @@ pub async fn ping(ctx, req) {
 	#{ ok: true, actor: ctx.actor() }
 }
 
-pub async fn note(ctx, req) {
-	match objects::get(ctx, "note", `${req.path.key}`).await? {
-		() => Err(err::not_found()),
-		found => Ok(found),
-	}
+pub async fn org_currencies(ctx, req) {
+	#{ items: invoice::org_currencies(ctx).await? }
 }
 
 pub async fn echo(ctx, req) {
@@ -156,7 +153,7 @@ pub async fn sudo(ctx, req) {
 }
 
 pub async fn boom(ctx, req) {
-	Err(err::app(418, "E-APP-TEAPOT", "no coffee here")?)
+	Err(err::app(418, "E-APP-TEAPOT", "no coffee here"))
 }
 
 pub async fn caught(ctx, req) {
@@ -166,12 +163,14 @@ pub async fn caught(ctx, req) {
 	};
 	let nf = err::not_found();
 	let core = #{ code: nf.code(), status: nf.status() };
-	#{ app: app, core: core }
+	let v = err::validation("E-APP-EMAIL", "bad email", #{ field: "email" });
+	let field = #{ code: v.code(), status: v.status(), field: v.field() };
+	#{ app: app, core: core, field: field }
 }
 
 pub async fn boom_tx(ctx, req) {
-	tx::with(ctx, |ctx| {
-		Err(err::app(418, "E-APP-TEAPOT", "no coffee here")?)
+	tx::run(ctx, |ctx| {
+		Err(err::app(418, "E-APP-TEAPOT", "no coffee here"))
 	}).await
 }
 "#;
@@ -245,29 +244,29 @@ async fn build(
 	src: &str,
 	suite: bool,
 ) -> mintworks_core::ClResult<AppBuilder> {
-	let builder = AppBuilder::new()
+	// The invoice bundles by hand, not `mintworks_invoice::install`: that seeds the MNB rate
+	// fetch, and with workers on it would reach mnb.hu from a test.
+	let builder = mintworks_auth::install(AppBuilder::new(), ())
 		.config(db.config())
 		.store(Arc::new(store.clone()) as Arc<dyn CoreStore>)
-		.settings(mintworks_auth::SETTINGS)
-		.ref_purposes(mintworks_auth::REF_PURPOSES)
 		.settings(mintworks_core::blob::SETTINGS)
 		.settings(mintworks_invoice::SETTINGS)
-		.secrets(mintworks_auth::SECRETS)
+		.bundle("invoice.org_read", |g| invoice_routes::org_read(g).scope("invoice"))
+		.bundle("invoice.org_manage", |g| invoice_routes::org_manage(g).scope("invoice"))
+		.bundle("invoice.org_seller", |g| invoice_routes::org_seller(g).into())
+		.bundle("invoice.public", |_| invoice_routes::public().scope("invoice"))
 		.extension(Arc::new(store.clone()) as Arc<dyn AuthStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn InvoiceStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn NavStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_entitle::EntitleStore>)
+		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_plans::PlanStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_core::refs::RefStore>);
 
-	let script = ScriptApp::new(
-		vec![("t.rn".to_owned(), src.to_owned())],
-		Arc::new(store.clone()) as Arc<dyn ObjectStore>,
-		db.0.clone(),
-	)
-	.gate(gate)
-	.tx_hook(Arc::new(TestTxHook(store.clone())))
-	.app_db(Arc::new(SqliteAppDb::new(db.0.join("app.db"))))
-	.modules(vec![nap_module]);
+	let script = ScriptApp::new(vec![("t.rn".to_owned(), src.to_owned())], db.0.clone())
+		.gate(gate)
+		.tx_hook(Arc::new(TestTxHook(store.clone())))
+		.app_db(Arc::new(SqliteAppDb::new(db.0.join("app.db"))))
+		.modules(vec![nap_module]);
 
 	if suite {
 		let root = db.0.clone();
@@ -277,7 +276,7 @@ async fn build(
 	}
 }
 
-/// `tx::with`'s hook, the same shape `bin/mintworks/src/app.rs` registers: the raise inside a
+/// `tx::run`'s core-DB hook, the same shape `bin/mintworks/src/app.rs` registers: the raise inside a
 /// block only reaches the wire once the hook has rolled back and handed the error on.
 struct TestTxHook(SqliteStore);
 
@@ -453,10 +452,10 @@ async fn a_public_route_needs_no_token_and_a_gated_one_does() {
 	assert_eq!(body["actor"], "system");
 }
 
-/// `put_seller` is a boot-time grant: `on_init` may call it, a request handler may not — not
-/// even after `sys::escalate`, which is also `Actor::System`.
+/// `put_seller` is framework-only: `on_init` may call it, a request handler may not — not even
+/// after `sys::escalate`, which is `Actor::System` confined to its own org.
 #[tokio::test]
-async fn escalating_does_not_satisfy_init_only_but_on_init_does() {
+async fn escalating_does_not_satisfy_put_seller_but_on_init_does() {
 	const GRANT: &str = r#"
 pub async fn main(app) {
 	app.on_init(init);
@@ -464,11 +463,11 @@ pub async fn main(app) {
 }
 
 pub async fn init(ctx) {
-	invoices::put_seller(ctx, #{ seriesCode: "TST", navBaseUrl: "" }).await?;
+	invoice::put_seller(ctx, #{ seriesCode: "TST", navBaseUrl: "" }).await?;
 }
 
 pub async fn grant(ctx, req) {
-	invoices::put_seller(sys::escalate(ctx)?, #{ seriesCode: "EVL", navBaseUrl: "" }).await?;
+	invoice::put_seller(sys::escalate(ctx)?, #{ seriesCode: "EVL", navBaseUrl: "" }).await?;
 	#{ ok: true }
 }
 "#;
@@ -483,11 +482,11 @@ pub async fn grant(ctx, req) {
 	let tok = token(&app, ORG_A).await;
 	let (status, body) = call(&router, "GET", "/api/grant", Some(&tok), None).await;
 	assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-	assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY");
+	assert_eq!(err_code(&body), "E-AUTH-FORBIDDEN");
 }
 
 /// `put_seller` refuses the retired `navLogin` key, and a boot refresh keeps the login already on
-/// the row — a tenant's, stored by `set_credentials`, which a reseed used to wipe.
+/// the row — an org's, stored by `set_credentials`, which a reseed used to wipe.
 #[tokio::test]
 async fn put_seller_refuses_nav_login_and_keeps_the_stored_one() {
 	const SRC: &str = r#"
@@ -496,10 +495,10 @@ pub async fn main(app) {
 }
 
 pub async fn init(ctx) {
-	if invoices::put_seller(ctx, #{ seriesCode: "OLD", navLogin: "techuser" }).await.is_ok() {
-		return Err(err::app(500, "E-APP-NAVLOGIN", "navLogin was accepted")?);
+	if invoice::put_seller(ctx, #{ seriesCode: "OLD", navLogin: "techuser" }).await.is_ok() {
+		return Err(err::app(500, "E-APP-NAVLOGIN", "navLogin was accepted"));
 	}
-	invoices::put_seller(ctx, #{ seriesCode: "NEW", navBaseUrl: "" }).await?;
+	invoice::put_seller(ctx, #{ seriesCode: "NEW", navBaseUrl: "" }).await?;
 }
 "#;
 	let (_db, builder, store) =
@@ -522,17 +521,17 @@ pub async fn init(ctx) {
 	assert_eq!(login.as_deref(), Some("stored1"), "the refresh dropped the stored login");
 }
 
-/// `sys::in_org` moves an init or job handler's system ctx into a tenant org, and `sys::orgs`
-/// lists exactly the active seeded tenants to it; a request handler can do neither, escalated or
-/// not. Declared `app.every`/`app.next` kinds are seeded at boot — which is also the only thing
-/// that ever runs `TENANT_GRANT` here.
+/// `sys::in_org` moves an init or job handler's system ctx into another org, and `sys::orgs`
+/// lists exactly the active seeded orgs to it; a request handler may switch only into an org
+/// it is a member of, and never escalated, and may not list orgs. Declared `app.every`/`app.next`
+/// kinds are seeded at boot — which is also the only thing that ever runs `ORG_GRANT` here.
 #[tokio::test]
-async fn in_org_serves_init_and_jobs_never_a_request_and_periodic_kinds_are_seeded() {
+async fn in_org_serves_init_jobs_and_members_and_periodic_kinds_are_seeded() {
 	const IN_ORG: &str = r#"
 pub async fn main(app) {
 	app.on_init(init);
-	app.every("TENANT_GRANT", 3600, grant);
-	app.next("TENANT_CHAIN", chain);
+	app.every("ORG_GRANT", 3600, grant);
+	app.next("ORG_CHAIN", chain);
 	app.get("/api/jump", jump);
 	app.get("/api/jump-escalated", jump_escalated);
 	app.get("/api/orgs", list_orgs);
@@ -542,24 +541,24 @@ pub async fn init(ctx) {
 	let orgs = sys::orgs(ctx).await?;
 	if orgs.len() != 2 || orgs[0] != "org_01JCZ5X8K9N7QW3M6R2T4V8Y0C"
 		|| orgs[1] != "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D" {
-		return Err(err::app(500, "E-APP-ORGS", "sys::orgs is not [ORG_A, ORG_B]")?);
+		return Err(err::app(500, "E-APP-ORGS", "sys::orgs is not [ORG_A, ORG_B]"));
 	}
 	if sys::in_org(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0Z").await.is_ok() {
-		return Err(err::app(500, "E-APP-LEAK", "an unknown org resolved")?);
+		return Err(err::app(500, "E-APP-LEAK", "an unknown org resolved"));
 	}
-	let tenant = sys::in_org(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0C").await?;
-	if auth::members(tenant).await?.len() == 0 {
-		return Err(err::app(500, "E-APP-MEMBERS", "auth::members is empty under sys::in_org")?);
+	let octx = sys::in_org(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0C").await?;
+	if auth::members(octx).await?.len() == 0 {
+		return Err(err::app(500, "E-APP-MEMBERS", "auth::members is empty under sys::in_org"));
 	}
-	if auth::org(tenant).await?.uid != "org_01JCZ5X8K9N7QW3M6R2T4V8Y0C" {
-		return Err(err::app(500, "E-APP-ORG", "auth::org is not the in_org tenant")?);
+	if auth::org(octx).await?.uid != "org_01JCZ5X8K9N7QW3M6R2T4V8Y0C" {
+		return Err(err::app(500, "E-APP-ORG", "auth::org is not the in_org org"));
 	}
-	invoices::put_seller(tenant, #{ seriesCode: "INI", navBaseUrl: "" }).await?;
+	invoice::put_seller(octx, #{ seriesCode: "INI", navBaseUrl: "" }).await?;
 }
 
 pub async fn grant(ctx, payload) {
-	let tenant = sys::in_org(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D").await?;
-	invoices::put_seller(tenant, #{ seriesCode: "JOB", navBaseUrl: "" }).await?;
+	let octx = sys::in_org(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D").await?;
+	invoice::put_seller(octx, #{ seriesCode: "JOB", navBaseUrl: "" }).await?;
 }
 
 pub async fn chain(ctx, payload) {
@@ -607,7 +606,7 @@ pub async fn list_orgs(ctx, req) {
 	};
 	assert_eq!(org_of("INI").await.as_deref(), Some(ORG_A), "on_init did not act in ORG_A");
 
-	// Nothing enqueues `TENANT_GRANT` but the boot-time seed; the default workers run it.
+	// Nothing enqueues `ORG_GRANT` but the boot-time seed; the default workers run it.
 	let mut job_org = None;
 	for _ in 0..100 {
 		job_org = org_of("JOB").await;
@@ -616,38 +615,34 @@ pub async fn list_orgs(ctx, req) {
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 	}
-	assert_eq!(job_org.as_deref(), Some(ORG_B), "the seeded TENANT_GRANT never acted in ORG_B");
-	assert!(store.job_has_live("TENANT_GRANT", None).await.unwrap());
-	assert!(store.job_has_live("TENANT_CHAIN", None).await.unwrap(), "app.next was not seeded");
+	assert_eq!(job_org.as_deref(), Some(ORG_B), "the seeded ORG_GRANT never acted in ORG_B");
+	assert!(store.job_has_live("ORG_GRANT", None).await.unwrap());
+	assert!(store.job_has_live("ORG_CHAIN", None).await.unwrap(), "app.next was not seeded");
 
 	let tok = token(&app, ORG_A).await;
-	for path in ["/api/jump", "/api/jump-escalated", "/api/orgs"] {
+	let (status, body) = call(&router, "GET", "/api/jump", Some(&tok), None).await;
+	assert_eq!(status, StatusCode::OK, "a member's switch: {body}");
+	for path in ["/api/jump-escalated", "/api/orgs"] {
 		let (status, body) = call(&router, "GET", path, Some(&tok), None).await;
 		assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
-		assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY", "{path}");
+		assert_eq!(err_code(&body), "E-AUTH-FORBIDDEN", "{path}");
 	}
 }
 
-/// `entitle::has_in` and `sys::in_org` resolve their org through `Auth`: a suspended one is
-/// `E-CORE-NOTFOUND`, not `E-AUTH-SUSPENDED`, the same as an unknown one.
+/// `sys::in_org` resolves its org through `Auth`: a suspended one is `E-CORE-NOTFOUND`, not
+/// `E-AUTH-SUSPENDED`, the same as an unknown one.
 #[tokio::test]
-async fn has_in_a_suspended_org_is_not_found() {
+async fn in_org_a_suspended_org_is_not_found() {
 	const SRC: &str = r#"
 pub async fn main(app) {
-	app.feature("entitle");
 	app.on_init(init);
 }
 
 pub async fn init(ctx) {
-	match entitle::has_in(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0S", "export").await {
-		Err(e) if e.code() == "E-CORE-NOTFOUND" => {}
-		Err(e) => return Err(err::app(500, "E-APP-LEAK", `${e.code()}`)?),
-		Ok(_) => return Err(err::app(500, "E-APP-LEAK", "a suspended org answered")?),
-	}
 	match sys::in_org(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0S").await {
 		Err(e) if e.code() == "E-CORE-NOTFOUND" => {}
-		Err(e) => return Err(err::app(500, "E-APP-LEAK", `in_org: ${e.code()}`)?),
-		Ok(_) => return Err(err::app(500, "E-APP-LEAK", "in_org entered a suspended org")?),
+		Err(e) => return Err(err::app(500, "E-APP-LEAK", `in_org: ${e.code()}`)),
+		Ok(_) => return Err(err::app(500, "E-APP-LEAK", "in_org entered a suspended org")),
 	}
 }
 "#;
@@ -664,7 +659,7 @@ pub async fn init(ctx) {
 	let _ = builder.unwrap().into_service().await.unwrap();
 }
 
-/// `jobs` has no org column, so a job id from a request would read across tenants: an init or job
+/// `jobs` has no org column, so a job id from a request would read across orgs: an init or job
 /// handler may ask, under `sys::in_org` too, and a request handler may not, escalated or not.
 #[tokio::test]
 async fn jobs_status_serves_init_and_jobs_never_a_request() {
@@ -678,9 +673,9 @@ pub async fn main(app) {
 
 pub async fn init(ctx) {
 	let id = jobs::enqueue(ctx, "LATER", #{}, #{ run_at: 4102444800 }).await?.unwrap();
-	let tenant = sys::in_org(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0C").await?;
-	if jobs::status(ctx, id).await? != "PENDING" || jobs::status(tenant, id).await? != "PENDING" {
-		return Err(err::app(500, "E-APP-STATUS", "jobs::status did not answer")?);
+	let octx = sys::in_org(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0C").await?;
+	if jobs::status(ctx, id).await? != "PENDING" || jobs::status(octx, id).await? != "PENDING" {
+		return Err(err::app(500, "E-APP-STATUS", "jobs::status did not answer"));
 	}
 }
 
@@ -702,7 +697,7 @@ pub async fn status_escalated(ctx, req) {
 	for path in ["/api/status", "/api/status-escalated"] {
 		let (status, body) = call(&router, "GET", path, Some(&tok), None).await;
 		assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
-		assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY", "{path}");
+		assert_eq!(err_code(&body), "E-AUTH-FORBIDDEN", "{path}");
 	}
 }
 
@@ -725,25 +720,27 @@ pub async fn alerts(ctx, req) {
 	let tok = token(&app, ORG_A).await;
 	let (status, body) = call(&router, "GET", "/api/alerts", Some(&tok), None).await;
 	assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-	assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY");
+	assert_eq!(err_code(&body), "E-AUTH-FORBIDDEN");
 }
 
-/// `Plans::subscriptions_in` and `Plans::activate` pass a `System` actor through every role check.
+/// `Plans` passes a `System` actor through `require_role`: an escalated ctx answers like an
+/// admin of its own org, and cannot leave it through `sys::in_org`.
 #[tokio::test]
-async fn an_escalated_request_cannot_call_the_plans_bindings_that_trust_system() {
+async fn an_escalated_request_is_confined_to_its_own_org_in_plans() {
 	const SRC: &str = r#"
 pub async fn main(app) {
-	app.get("/api/subs-in", subs_in);
 	app.get("/api/activate", activate);
-}
-
-pub async fn subs_in(ctx, req) {
-	plans::subscriptions_in(sys::escalate(ctx)?, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D").await?;
-	#{ ok: true }
+	app.get("/api/activate-other", activate_other);
 }
 
 pub async fn activate(ctx, req) {
-	plans::activate(sys::escalate(ctx)?, "sub_x", None).await?;
+	plans::activate(sys::escalate(ctx)?, "sub_01JCZ5X8K9N7QW3M6R2T4V8Y0F", None).await?;
+	#{ ok: true }
+}
+
+pub async fn activate_other(ctx, req) {
+	let other = sys::in_org(sys::escalate(ctx)?, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D").await?;
+	plans::activate(other, "sub_01JCZ5X8K9N7QW3M6R2T4V8Y0F", None).await?;
 	#{ ok: true }
 }
 "#;
@@ -751,21 +748,22 @@ pub async fn activate(ctx, req) {
 		serve_src("plans-escalated", mintworks_auth::routes::consent_gate(), true, SRC, false)
 			.await;
 	let tok = token(&app, ORG_A).await;
-	for path in ["/api/subs-in", "/api/activate"] {
+	for (path, code) in [
+		("/api/activate", "E-CORE-NOTFOUND"),
+		("/api/activate-other", "E-AUTH-FORBIDDEN"),
+	] {
 		let (status, body) = call(&router, "GET", path, Some(&tok), None).await;
-		assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
-		assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY", "{path}");
+		assert_eq!(err_code(&body), code, "{path}: {status} {body}");
 	}
 }
 
-/// These bindings trust a `System` actor, so an escalated request ctx would read a member list
-/// its own role refuses, reach another org by naming it, or grant an account role.
+/// An escalated ctx is `System` in its own org only: own-org reads answer, another org is
+/// `E-CORE-NOTFOUND`, and account-role (operator) calls are `E-AUTH-FORBIDDEN`.
 #[tokio::test]
-async fn an_escalated_request_cannot_call_the_auth_bindings_that_trust_system() {
+async fn an_escalated_request_is_confined_to_its_own_org_in_the_auth_bindings() {
 	const READS: &str = r#"
 pub async fn main(app) {
 	app.get("/api/members", members);
-	app.get("/api/members-in", members_in);
 	app.get("/api/org-peers", org_peers);
 	app.get("/api/org", org);
 	app.get("/api/set-member-role", set_member_role);
@@ -778,6 +776,19 @@ pub async fn main(app) {
 	app.get("/api/accounts", accounts);
 	app.get("/api/set-handle", set_handle);
 	app.get("/api/account-lookup", account_lookup);
+	app.entitlement("x", "feature");
+	app.get("/api/entitle-has", entitle_has);
+	app.get("/api/in-org-other", in_org_other);
+}
+
+pub async fn entitle_has(ctx, req) {
+	entitle::has(sys::escalate(ctx)?, "x").await?;
+	#{ ok: true }
+}
+
+pub async fn in_org_other(ctx, req) {
+	entitle::has(sys::in_org(sys::escalate(ctx)?, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D").await?, "x").await?;
+	#{ ok: true }
 }
 
 pub async fn account_lookup(ctx, req) {
@@ -835,11 +846,6 @@ pub async fn members(ctx, req) {
 	#{ ok: true }
 }
 
-pub async fn members_in(ctx, req) {
-	auth::members_in(sys::escalate(ctx)?, #{ org: "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D" }).await?;
-	#{ ok: true }
-}
-
 pub async fn org_peers(ctx, req) {
 	auth::org_peers(sys::escalate(ctx)?, #{ org: "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D", appRole: "x" }).await?;
 	#{ ok: true }
@@ -850,41 +856,43 @@ pub async fn org(ctx, req) {
 	#{ ok: true }
 }
 "#;
+	const OWN: Option<&str> = None;
+	const OTHER: Option<&str> = Some("E-CORE-NOTFOUND");
+	const OPERATOR: Option<&str> = Some("E-AUTH-FORBIDDEN");
 	let (_db, app, router, _store) =
 		serve_src("auth-reads", mintworks_auth::routes::consent_gate(), true, READS, false).await;
 	let tok = token(&app, ORG_A).await;
-	for path in [
-		"/api/members",
-		"/api/members-in",
-		"/api/org-peers",
-		"/api/org",
-		"/api/set-member-role",
-		"/api/create-invite-code",
-		"/api/invite-codes",
-		"/api/set-account-role",
-		"/api/invite-account-role",
-		"/api/accounts-with-role",
-		"/api/account-roles",
-		"/api/accounts",
-		"/api/set-handle",
-		"/api/account-lookup",
+	for (path, expect) in [
+		("/api/members", OWN),
+		("/api/entitle-has", OWN),
+		("/api/in-org-other", OPERATOR),
+		("/api/org", OWN),
+		("/api/accounts", OWN),
+		("/api/org-peers", OTHER),
+		("/api/set-member-role", OTHER),
+		("/api/create-invite-code", OTHER),
+		("/api/invite-codes", OTHER),
+		("/api/set-account-role", OPERATOR),
+		("/api/invite-account-role", OPERATOR),
+		("/api/accounts-with-role", OPERATOR),
+		("/api/account-roles", OPERATOR),
+		("/api/set-handle", OPERATOR),
+		("/api/account-lookup", OPERATOR),
 	] {
 		let (status, body) = call(&router, "GET", path, Some(&tok), None).await;
-		assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
-		assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY", "{path}");
+		match expect {
+			None => assert_eq!(status, StatusCode::OK, "{path}: {body}"),
+			Some(code) => assert_eq!(err_code(&body), code, "{path}: {status} {body}"),
+		}
 	}
 }
 
-/// `seller_admin` passes a `System` actor and `seller_for_org` climbs to an ancestor, so an
-/// escalated tenant request would rewrite the seller it inherits. Raising invoices stays open:
-/// that is what `sys::escalate` is for.
+/// `seller_for_org` climbs to an ancestor, so an escalated org request would rewrite the
+/// seller it inherits; the ancestor is another org, so it is `E-CORE-NOTFOUND`.
 #[tokio::test]
-async fn an_escalated_request_cannot_write_seller_master_data() {
+async fn an_escalated_request_cannot_write_an_inherited_seller() {
 	const WRITES: &str = r#"
 pub async fn main(app) {
-	app.get("/api/create-service", create_service);
-	app.get("/api/update-service", update_service);
-	app.get("/api/sync-services", sync_services);
 	app.get("/api/set-org-currency", set_org_currency);
 	app.get("/api/seller-draft", seller_draft);
 	app.get("/api/save-seller-draft", save_seller_draft);
@@ -892,54 +900,44 @@ pub async fn main(app) {
 	app.get("/api/sync-seller", sync_seller);
 }
 
-pub async fn create_service(ctx, req) {
-	invoices::create_service(sys::escalate(ctx)?, #{}).await?;
-	#{ ok: true }
-}
-
-pub async fn update_service(ctx, req) {
-	invoices::update_service(sys::escalate(ctx)?, "x", #{}).await?;
-	#{ ok: true }
-}
-
-pub async fn sync_services(ctx, req) {
-	invoices::sync_services(sys::escalate(ctx)?, []).await?;
-	#{ ok: true }
-}
-
 pub async fn set_org_currency(ctx, req) {
-	invoices::set_org_currency(sys::escalate(ctx)?, "EUR", #{ convert: false }).await?;
+	invoice::set_org_currency(sys::escalate(ctx)?, "EUR", #{ convert: false }).await?;
 	#{ ok: true }
 }
 
 pub async fn seller_draft(ctx, req) {
-	invoices::seller_draft(sys::escalate(ctx)?).await?;
+	invoice::seller_draft(sys::escalate(ctx)?).await?;
 	#{ ok: true }
 }
 
 pub async fn save_seller_draft(ctx, req) {
-	invoices::save_seller_draft(sys::escalate(ctx)?, #{}).await?;
+	invoice::save_seller_draft(sys::escalate(ctx)?, #{}).await?;
 	#{ ok: true }
 }
 
 pub async fn publish_seller(ctx, req) {
-	invoices::publish_seller(sys::escalate(ctx)?).await?;
+	invoice::publish_seller(sys::escalate(ctx)?).await?;
 	#{ ok: true }
 }
 
 pub async fn sync_seller(ctx, req) {
-	invoices::sync_seller(sys::escalate(ctx)?, #{}).await?;
+	invoice::sync_seller(sys::escalate(ctx)?, #{}).await?;
 	#{ ok: true }
 }
 "#;
-	let (_db, app, router, _store) =
+	let (_db, app, router, store) =
 		serve_src("seller-writes", mintworks_auth::routes::consent_gate(), true, WRITES, false)
 			.await;
+	sqlx::query(
+		"INSERT INTO sellers (id, uid, org_id, nav_base_url, series_code, created_at)
+		 SELECT id, 'sel_01JCZ5X8K9N7QW3M6R2T4V8Y0C', id, '', 'TST', 0
+		 FROM orgs WHERE kind = 'ROOT'",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
 	let tok = token(&app, ORG_A).await;
 	for path in [
-		"/api/create-service",
-		"/api/update-service",
-		"/api/sync-services",
 		"/api/set-org-currency",
 		"/api/seller-draft",
 		"/api/save-seller-draft",
@@ -947,75 +945,8 @@ pub async fn sync_seller(ctx, req) {
 		"/api/sync-seller",
 	] {
 		let (status, body) = call(&router, "GET", path, Some(&tok), None).await;
-		assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
-		assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY", "{path}");
-	}
-}
-
-/// The manage bindings resolve any tenant's invoice for a `System` actor, so an escalated
-/// request must not storno, correct, pay, issue-with-options or read the timeline or counts.
-#[tokio::test]
-async fn an_escalated_request_cannot_call_the_invoice_manage_bindings() {
-	const SRC: &str = r#"
-pub async fn main(app) {
-	app.get("/api/issue-opts", issue_opts);
-	app.get("/api/storno", storno);
-	app.get("/api/correct", correct);
-	app.get("/api/record-payment", record_payment);
-	app.get("/api/timeline", timeline);
-	app.get("/api/counts", counts);
-}
-
-pub async fn issue_opts(ctx, req) {
-	invoices::issue_opts(sys::escalate(ctx)?, "inv_x", #{}).await?;
-	#{ ok: true }
-}
-
-pub async fn storno(ctx, req) {
-	invoices::storno(sys::escalate(ctx)?, "inv_x", "x").await?;
-	#{ ok: true }
-}
-
-pub async fn correct(ctx, req) {
-	invoices::correct(sys::escalate(ctx)?, "inv_x", "x").await?;
-	#{ ok: true }
-}
-
-pub async fn record_payment(ctx, req) {
-	invoices::record_payment(sys::escalate(ctx)?, "inv_x", #{ paidOn: "2026-01-01" }).await?;
-	#{ ok: true }
-}
-
-pub async fn timeline(ctx, req) {
-	invoices::timeline(sys::escalate(ctx)?, "inv_x").await?;
-	#{ ok: true }
-}
-
-pub async fn counts(ctx, req) {
-	invoices::counts(sys::escalate(ctx)?).await?;
-	#{ ok: true }
-}
-"#;
-	let (_db, app, router, _store) = serve_src(
-		"invoice-manage-escalated",
-		mintworks_auth::routes::consent_gate(),
-		true,
-		SRC,
-		false,
-	)
-	.await;
-	let tok = token(&app, ORG_A).await;
-	for path in [
-		"/api/issue-opts",
-		"/api/storno",
-		"/api/correct",
-		"/api/record-payment",
-		"/api/timeline",
-		"/api/counts",
-	] {
-		let (status, body) = call(&router, "GET", path, Some(&tok), None).await;
-		assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
-		assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY", "{path}");
+		assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+		assert_eq!(err_code(&body), "E-CORE-NOTFOUND", "{path}");
 	}
 }
 
@@ -1058,8 +989,8 @@ pub async fn main(app) {
 	app.mount("invoice.org_read");
 	app.mount("invoice.org_seller");
 	app.mount("invoice.public");
-	app.post("/api/vies", vies);
-	app.post("/api/vies-public", vies).public().tier("public");
+	app.post("/api/app/vies", vies);
+	app.post("/api/app/vies-public", vies).public().tier("public");
 	app.post("/api/retry/{uid}", retry);
 	app.post("/api/retry-escalated/{uid}", retry_escalated);
 	app.get("/api/filing-escalated/{uid}", filing_escalated);
@@ -1072,7 +1003,7 @@ pub async fn main(app) {
 }
 
 pub async fn vies(ctx, req) {
-	invoices::vies(ctx, req.body.id).await?
+	invoice::vies(ctx, req.body.id).await?
 }
 
 pub async fn retry(ctx, req) {
@@ -1088,24 +1019,24 @@ pub async fn filing_escalated(ctx, req) {
 }
 
 pub async fn parties(ctx, req) {
-	invoices::list_parties_page(ctx, #{ q: "Vevo", limit: 10 }).await?
+	invoice::list_parties_page(ctx, #{ q: "Vevo", limit: 10 }).await?
 }
 
 pub async fn org_currency(ctx, req) {
-	invoices::set_org_currency(ctx, "EUR", #{ convert: true, feeBp: 200 }).await?;
-	invoices::set_org_currency(ctx, "EUR", #{ convert: false }).await?
+	invoice::set_org_currency(ctx, "EUR", #{ convert: true, feeBp: 200 }).await?;
+	invoice::set_org_currency(ctx, "EUR", #{ convert: false }).await?
 }
 
 pub async fn document(ctx, req) {
-	invoices::document(ctx, req.path.uid).await?
+	invoice::document(ctx, req.path.uid).await?
 }
 
 pub async fn link(ctx, req) {
-	#{ url: invoices::download_link(ctx, req.path.uid).await? }
+	#{ url: invoice::download_link(ctx, req.path.uid).await? }
 }
 
 pub async fn link_escalated(ctx, req) {
-	#{ url: invoices::download_link(sys::escalate(ctx)?, req.path.uid).await? }
+	#{ url: invoice::download_link(sys::escalate(ctx)?, req.path.uid).await? }
 }
 
 pub async fn cc(ctx, req) {
@@ -1123,6 +1054,12 @@ async fn serve_billing(name: &str) -> (TmpDb, Router, SqliteStore, String) {
 
 /// [`serve_billing`]'s rows under another script source.
 async fn serve_billing_src(name: &str, src: &str) -> (TmpDb, Router, SqliteStore, String) {
+	let (db, router, store, tok, _) = serve_billing_both(name, src).await;
+	(db, router, store, tok)
+}
+
+/// [`serve_billing_src`] plus an org B token, for the cross-org negatives.
+async fn serve_billing_both(name: &str, src: &str) -> (TmpDb, Router, SqliteStore, String, String) {
 	let (db, app, router, store) =
 		serve_src(name, mintworks_auth::routes::consent_gate(), true, src, false).await;
 	let pool = store.write_pool();
@@ -1166,19 +1103,28 @@ async fn serve_billing_src(name: &str, src: &str) -> (TmpDb, Router, SqliteStore
 	.await
 	.unwrap();
 	sqlx::query(
-		"INSERT INTO invoice_documents (invoice_id, kind, sha256, bytes, template_version, rendered_at)
-		 VALUES (1, 'PDF', ?, 1, 't', 0)",
+		"INSERT INTO blobs (id, uid, org_id, sha256, mime, size, created_at)
+		 VALUES (1, 'blb_01JCZ5X8K9N7QW3M6R2T4V8Y0P', ?, ?, 'application/pdf', 1, 0)",
 	)
+	.bind(org)
 	.bind("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")
+	.execute(pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO invoice_documents (invoice_id, kind, blob_id, template_version, rendered_at)
+		 VALUES (1, 'PDF', 1, 't', 0)",
+	)
 	.execute(pool)
 	.await
 	.unwrap();
 	store.currency_enable("EUR").await.unwrap();
 	let tok = token(&app, ORG_A).await;
-	(db, router, store, tok)
+	let tok_b = token(&app, ORG_B).await;
+	(db, router, store, tok, tok_b)
 }
 
-/// `invoice.org_manage` mounts beside a script route, and `invoices::timeline` reads the seeded
+/// `invoice.org_manage` mounts beside a script route, and `invoice::timeline` reads the seeded
 /// invoice: created and issued, and stornoable with no filing probe installed.
 const MANAGE: &str = r#"
 pub async fn main(app) {
@@ -1187,7 +1133,7 @@ pub async fn main(app) {
 }
 
 pub async fn timeline(ctx, req) {
-	invoices::timeline(ctx, req.path.uid).await?
+	invoice::timeline(ctx, req.path.uid).await?
 }
 "#;
 
@@ -1207,12 +1153,12 @@ async fn org_manage_mounts_and_the_timeline_binding_reads() {
 	assert_eq!(codes, ["CREATED", "ISSUED"], "{body}");
 	assert_eq!(body["canStorno"]["ok"], true, "{body}");
 
-	let (status, body) = call(&router, "GET", "/api/invoice-counts", Some(&tok), None).await;
+	let (status, body) = call(&router, "GET", "/api/invoices/counts", Some(&tok), None).await;
 	assert_eq!(status, StatusCode::OK, "{body}");
 	assert_eq!(body["drafts"], 0, "{body}");
 }
 
-/// `invoices::tax_limits` over org A's seller: `()` is this year, a number that year. `org_read`
+/// `invoice::tax_limits` over org A's seller: `()` is this year, a number that year. `org_read`
 /// owns `GET /api/invoices/tax-limits`, so the script routes sit under `/api/app`.
 const TAX_LIMITS: &str = r#"
 pub async fn main(app) {
@@ -1222,11 +1168,11 @@ pub async fn main(app) {
 }
 
 pub async fn this_year(ctx, req) {
-	invoices::tax_limits(ctx, ()).await?
+	invoice::tax_limits(ctx, ()).await?
 }
 
 pub async fn in_2026(ctx, req) {
-	invoices::tax_limits(ctx, 2026).await?
+	invoice::tax_limits(ctx, 2026).await?
 }
 "#;
 
@@ -1276,11 +1222,11 @@ async fn invoices_vies_answers_an_org_and_refuses_public() {
 		.unwrap();
 	let id = r#"{"id":"DE811907980"}"#;
 
-	let (status, body) = call(&router, "POST", "/api/vies", Some(&tok), Some(id)).await;
+	let (status, body) = call(&router, "POST", "/api/app/vies", Some(&tok), Some(id)).await;
 	assert_eq!(status, StatusCode::OK, "{body}");
 	assert_eq!((&body["valid"], &body["name"]), (&Json::Bool(true), &"Kaufer GmbH".into()));
 
-	let (status, body) = call(&router, "POST", "/api/vies-public", None, Some(id)).await;
+	let (status, body) = call(&router, "POST", "/api/app/vies-public", None, Some(id)).await;
 	assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 	assert_eq!(err_code(&body), "E-AUTH-FORBIDDEN");
 }
@@ -1333,19 +1279,25 @@ async fn invoices_set_org_currency_keeps_the_fee_when_feebp_is_absent_on_opt_out
 	assert_eq!(body, serde_json::json!({ "code": "EUR", "convert": false, "feeBp": 200 }));
 }
 
-/// An escalated ctx holding no org, as on a public route, would reach any tenant's invoice.
+/// An escalated ctx reads and retries its own org's filing; from another org the invoice is
+/// `E-CORE-NOTFOUND`.
 #[tokio::test]
-async fn an_escalated_ctx_cannot_read_or_retry_a_filing() {
-	let (_db, router, _store, tok) = serve_billing("rune-nav-escalated").await;
+async fn an_escalated_ctx_reaches_only_its_own_orgs_filing() {
+	let (_db, router, _store, tok, other) = serve_billing_both("rune-nav-escalated", BILLING).await;
 	for (method, route) in [("POST", "retry-escalated"), ("GET", "filing-escalated")] {
 		let path = format!("/api/{route}/{INVOICE}");
 		let (status, body) = call(&router, method, &path, Some(&tok), Some("{}")).await;
-		assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {body}");
-		assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY", "{route}");
+		assert_eq!(status, StatusCode::OK, "{route}: {body}");
+	}
+	for (method, route) in [("POST", "retry-escalated"), ("GET", "filing-escalated")] {
+		let path = format!("/api/{route}/{INVOICE}");
+		let (status, body) = call(&router, method, &path, Some(&other), Some("{}")).await;
+		assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {body}");
+		assert_eq!(err_code(&body), "E-CORE-NOTFOUND", "{route}");
 	}
 }
 
-/// A read must not write: only `invoices::download_link` adds a `refs` row.
+/// A read must not write: only `invoice::download_link` adds a `refs` row.
 #[tokio::test]
 async fn invoices_document_reads_and_download_link_mints_one_ref() {
 	let (_db, router, store, tok) = serve_billing("rune-document").await;
@@ -1393,19 +1345,25 @@ async fn invoices_download_link_needs_an_org_admin() {
 	assert_eq!(minted, 0);
 }
 
-/// `System` passes `document_link`'s org-admin check, so the guard is all that stops a member.
+/// An escalated ctx mints a link only for its own org's invoice.
 #[tokio::test]
-async fn invoices_download_link_refuses_an_escalated_ctx() {
-	let (_db, router, store, tok) = serve_billing("rune-link-escalated").await;
+async fn invoices_download_link_confines_an_escalated_ctx_to_its_org() {
+	let (_db, router, store, tok, other) = serve_billing_both("rune-link-escalated", BILLING).await;
+	let minted = async || -> i64 {
+		sqlx::query_scalar("SELECT COUNT(*) FROM refs")
+			.fetch_one(store.read_pool())
+			.await
+			.unwrap()
+	};
 	let path = format!("/api/link-escalated/{INVOICE}");
+	let (status, body) = call(&router, "POST", &path, Some(&other), Some("{}")).await;
+	assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+	assert_eq!(err_code(&body), "E-CORE-NOTFOUND");
+	assert_eq!(minted().await, 0);
+
 	let (status, body) = call(&router, "POST", &path, Some(&tok), Some("{}")).await;
-	assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-	assert_eq!(err_code(&body), "E-SCRIPT-INIT-ONLY");
-	let minted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM refs")
-		.fetch_one(store.read_pool())
-		.await
-		.unwrap();
-	assert_eq!(minted, 0);
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(minted().await, 1);
 }
 
 /// A link can be revoked, so the file must not outlive it in a cache; the app's own URL can.
@@ -1530,31 +1488,6 @@ pub async fn once(ctx, payload) {
 	assert!(!store.job_has_live("ONE_SHOT", None).await.unwrap(), "the reboot revived the chain");
 }
 
-/// Another org's row is `E-CORE-NOTFOUND`, never a 403 — a 403 confirms the uid exists.
-#[tokio::test]
-async fn another_orgs_object_is_not_found_never_forbidden() {
-	let (_db, app, router, store) =
-		serve("org-boundary", mintworks_auth::routes::consent_gate(), true).await;
-	let org_a: i64 = sqlx::query_scalar("SELECT id FROM orgs WHERE uid = ?")
-		.bind(ORG_A)
-		.fetch_one(store.read_pool())
-		.await
-		.unwrap();
-	store
-		.object_put(org_a, "note", "nte_1", &serde_json::json!({ "a": 1 }), &[])
-		.await
-		.unwrap();
-
-	let a = token(&app, ORG_A).await;
-	let (status, body) = call(&router, "GET", "/api/notes/nte_1", Some(&a), None).await;
-	assert_eq!(status, StatusCode::OK, "{body}");
-
-	let b = token(&app, ORG_B).await;
-	let (status, body) = call(&router, "GET", "/api/notes/nte_1", Some(&b), None).await;
-	assert_eq!(status, StatusCode::NOT_FOUND);
-	assert_eq!(err_code(&body), "E-CORE-NOTFOUND");
-}
-
 /// `ScriptApp::gate(RouteGate::none())` is the opt-out for a deployment that publishes no legal
 /// documents: it drops the consent check, never authentication.
 #[tokio::test]
@@ -1585,21 +1518,33 @@ async fn db_cannot_reach_the_framework_db() {
 	assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
 }
 
-/// Lock order is script first: a `db::` write inside `tx::with` is refused, not queued.
 #[tokio::test]
-async fn a_script_write_inside_tx_with_is_refused() {
-	let (_db, app, router, _store) =
+async fn a_tx_writing_both_databases_rolls_both_back_on_error() {
+	let (_db, app, router, store) =
 		serve("db-crossing", mintworks_auth::routes::consent_gate(), true).await;
+	// `set_org_currency` needs org A's seller and an enabled non-base currency to succeed.
+	sqlx::query(
+		"INSERT INTO sellers (uid, org_id, nav_base_url, created_at)
+		 VALUES (?, (SELECT id FROM orgs WHERE uid = ?), '', 0)",
+	)
+	.bind(mintworks_invoice::ids::SellerId::generate().as_str())
+	.bind(ORG_A)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	store.currency_enable("EUR").await.unwrap();
 	let tok = token(&app, ORG_A).await;
 	let (status, body) = call(&router, "POST", "/api/crossing", Some(&tok), None).await;
-	assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-	assert_eq!(err_code(&body), "E-SCRIPT-DB");
+	assert_eq!(status, StatusCode::CONFLICT, "{body}");
 	assert_ledger_empty(&router, &tok).await;
+	let (status, body) = call(&router, "GET", "/api/org-currencies", Some(&tok), None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(body["items"], serde_json::json!([]), "core-DB write survived the rollback");
 }
 
 /// The settings cache is invalidated before commit, so a rollback would leave a phantom value.
 #[tokio::test]
-async fn settings_set_inside_tx_with_is_refused() {
+async fn settings_set_inside_tx_run_is_refused() {
 	let (_db, app, router, _store) =
 		serve("settings-in-tx", mintworks_auth::routes::consent_gate(), true).await;
 	let tok = token(&app, ORG_A).await;
@@ -1608,7 +1553,7 @@ async fn settings_set_inside_tx_with_is_refused() {
 }
 
 #[tokio::test]
-async fn a_framework_rollback_inside_db_tx_rolls_both_back() {
+async fn a_nested_tx_rollback_rolls_the_outer_back() {
 	let (_db, app, router, _store) =
 		serve("db-nested", mintworks_auth::routes::consent_gate(), true).await;
 	let tok = token(&app, ORG_A).await;
@@ -1618,7 +1563,7 @@ async fn a_framework_rollback_inside_db_tx_rolls_both_back() {
 }
 
 #[tokio::test]
-async fn db_tx_rolls_back() {
+async fn tx_run_rolls_back() {
 	let (_db, app, router, _store) =
 		serve("db-rollback", mintworks_auth::routes::consent_gate(), true).await;
 	let tok = token(&app, ORG_A).await;
@@ -1755,10 +1700,6 @@ async fn dispatch_hands_the_handler_path_query_and_body() {
 	let (status, body) = call(&router, "POST", "/api/echo", Some(&tok), Some("{not json")).await;
 	assert_eq!(status, StatusCode::BAD_REQUEST);
 	assert_eq!(err_code(&body), "E-CORE-VALIDATION");
-
-	// A path parameter reaches `req.path`, which the `note` route reads its key from.
-	let (status, body) = call(&router, "GET", "/api/notes/nte_missing", Some(&tok), None).await;
-	assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
 /// `IoProfile::app` confines `fs` to the application directory — for a `mintworks` bundle, where
@@ -1791,7 +1732,7 @@ async fn a_declared_app_code_reaches_the_wire_with_its_status() {
 	assert_eq!(body.pointer("/error/errStr").and_then(Json::as_str), Some("no coffee here"));
 }
 
-/// A script reads a caught error's `code()` and `status()`, for a declared app code and a core one.
+/// A script reads a caught error's `code()`, `status()` and `field()`, for an app code and a core one.
 #[tokio::test]
 async fn a_script_reads_a_caught_errors_code_and_status() {
 	let (_db, app, router, _store) =
@@ -1804,11 +1745,12 @@ async fn a_script_reads_a_caught_errors_code_and_status() {
 	assert_eq!(body["app"]["status"], 418);
 	assert_eq!(body["core"]["code"], "E-CORE-NOTFOUND");
 	assert_eq!(body["core"]["status"], 404);
+	assert_eq!(body["field"], json!({"code": "E-APP-EMAIL", "status": 400, "field": "email"}));
 }
 
-/// An `err::app` raised inside `tx::with` keeps its code and status across the boundary.
+/// An `err::app` raised inside `tx::run` keeps its code and status across the boundary.
 #[tokio::test]
-async fn an_app_code_raised_inside_tx_with_keeps_its_code_and_status() {
+async fn an_app_code_raised_inside_tx_run_keeps_its_code_and_status() {
 	let (_db, app, router, _store) =
 		serve("app-code-tx", mintworks_auth::routes::consent_gate(), true).await;
 	let tok = token(&app, ORG_A).await;
@@ -1993,23 +1935,15 @@ pub async fn main(app) {
 }
 
 #[tokio::test]
-async fn a_test_env_outside_app_or_declared_twice_fails_the_install() {
-	for (name, body, want) in [
-		(
-			"test-env-twice",
-			r#"app.test_env("APP_X", "1"); app.test_env("APP_X", "2");"#,
-			"declared twice",
-		),
-		("test-env-not-app", r#"app.test_env("SELLER_NAME", "x");"#, "APP_"),
-	] {
-		let src = format!("pub async fn main(app) {{ {body} }}");
-		let (_db, builder, _store) =
-			install(name, mintworks_auth::routes::consent_gate(), true, &src, true).await;
-		let Err(e) = builder else {
-			panic!("{name} installed");
-		};
-		assert!(e.to_string().contains(want), "{e}");
-	}
+async fn a_test_setting_declared_twice_fails_the_install() {
+	let src = r#"pub async fn main(app) { app.test_setting("app.x", "1"); app.test_setting("app.x", "2"); }"#;
+	let (_db, builder, _store) =
+		install("test-setting-twice", mintworks_auth::routes::consent_gate(), true, src, true)
+			.await;
+	let Err(e) = builder else {
+		panic!("a repeated test_setting installed");
+	};
+	assert!(e.to_string().contains("declared twice"), "{e}");
 }
 
 #[tokio::test]
@@ -2033,29 +1967,57 @@ async fn a_bad_or_duplicate_account_role_fails_the_install() {
 }
 
 #[tokio::test]
-async fn a_test_env_value_reaches_env_get_only_under_the_suite() {
+async fn a_test_setting_reaches_a_secret_only_under_the_suite() {
 	let src = r#"
 pub async fn main(app) {
-	app.test_env("APP_MW_TEST_ENV_PROBE", "from-suite");
+	app.secret("app.mw_test_setting_probe");
+	app.test_setting("app.mw_test_setting_probe", "from-suite");
 	app.get("/api/probe", probe).public().tier("public");
 }
 
 pub async fn probe(ctx, req) {
-	#{ value: env::get("APP_MW_TEST_ENV_PROBE")? }
+	#{ value: secret::get(ctx, "app.mw_test_setting_probe").await? }
 }
 "#;
-	// The probe name is unique to this test and never set in the process, so `Null` means the
-	// served app did not consult test_env.
+	// The probe's env name is unique to this test and never set in the process, so `Null` means
+	// the served app did not consult the test value.
 	let gate = mintworks_auth::routes::consent_gate;
-	let (_db, _app, router, _store) = serve_src("test-env-served", gate(), true, src, false).await;
+	let (_db, _app, router, _store) =
+		serve_src("test-setting-served", gate(), true, src, false).await;
 	let (status, body) = call(&router, "GET", "/api/probe", None, None).await;
 	assert_eq!(status, StatusCode::OK, "{body}");
 	assert_eq!(body["value"], Json::Null);
 
-	let (_db, _app, router, _store) = serve_src("test-env-suite", gate(), true, src, true).await;
+	let (_db, _app, router, _store) =
+		serve_src("test-setting-suite", gate(), true, src, true).await;
 	let (status, body) = call(&router, "GET", "/api/probe", None, None).await;
 	assert_eq!(status, StatusCode::OK, "{body}");
 	assert_eq!(body["value"], "from-suite");
+}
+
+#[tokio::test]
+async fn settings_get_reads_framework_keys_and_base_url_but_set_stays_app_only() {
+	let src = r#"
+pub async fn main(app) {
+	app.get("/api/probe", probe).public().tier("public");
+}
+
+pub async fn probe(ctx, req) {
+	#{
+		base: settings::get(ctx, "base_url", #{}).await?,
+		mode: settings::get(ctx, "auth.registration", #{}).await?,
+		set_refused: settings::set(ctx, "auth.registration", "closed", #{}).await.is_err(),
+	}
+}
+"#;
+	let gate = mintworks_auth::routes::consent_gate;
+	let (_db, app, router, _store) =
+		serve_src("settings-framework", gate(), true, src, false).await;
+	let (status, body) = call(&router, "GET", "/api/probe", None, None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(body["base"], app.config.base_url.as_str());
+	assert_eq!(body["mode"], "open");
+	assert_eq!(body["set_refused"], true);
 }
 
 #[tokio::test]
@@ -2134,9 +2096,9 @@ const MECH: &[(&str, &str, Option<&str>)] = &[
 	("POST /api/m/raw", "session", None),
 	("POST /api/m/raw", "tampered", Some("E-AUTH-TOKEN")),
 	("POST /api/m/raw", "key_xw", Some("E-AUTH-SCOPE")),
-	("/api/m/escalated", "session", Some("E-SCRIPT-INIT-ONLY")),
-	("/api/m/escalated-members", "session", Some("E-SCRIPT-INIT-ONLY")),
-	("/api/m/escalated-role", "session", Some("E-SCRIPT-INIT-ONLY")),
+	("/api/m/escalated", "session", Some("E-CORE-NOTFOUND")),
+	("/api/m/escalated-members", "session", None),
+	("/api/m/escalated-role", "session", Some("E-AUTH-FORBIDDEN")),
 ];
 
 /// The intended policy where the server is known to disagree: `consent::gate` reads `Claims`,
@@ -2194,7 +2156,7 @@ const OAUTH_KEYS: &str = r#"
 
 #[tokio::test]
 async fn an_oidc_and_an_oauth2_provider_install_oauth_providers() {
-	use mintworks_auth::oauth::{OauthProviders, ProviderKind, Verified};
+	use mintworks_auth::{OauthProviders, ProviderKind, Verified};
 	let src = format!(
 		r#"pub async fn main(app) {{ {OAUTH_KEYS}
 	app.oauth_provider("oidp", #{{ issuer: "https://id.example.test", clientId: "app.idp_id", clientSecret: "app.idp_secret" }});
@@ -2286,6 +2248,122 @@ async fn app_hook_on_an_account_hook_name_fails_the_install() {
 		),
 		"{e}"
 	);
+}
+
+/// The stdlib primitives over one app: IANA conversion across a DST switch, the id minter,
+/// and the request helpers (`req.require`/`req.int`/`req.patch`).
+const STDLIB: &str = r#"
+pub async fn main(app) {
+	app.get("/api/tz", tz).public().tier("public");
+	app.get("/api/id", id).public().tier("public");
+	app.post("/api/req/{n}", reqs).public().tier("public");
+}
+
+pub async fn tz(ctx, req) {
+	let bad = match time::to_local(0, "Mars/Olympus") { Ok(_) => "", Err(e) => e.code() };
+	#{
+		summer: time::to_local(1782907200, "Europe/Budapest")?,
+		after: time::from_local("2026-03-29T06:00:00", "Europe/Budapest")?,
+		before: time::from_local("2026-03-28T06:00:00", "Europe/Budapest")?,
+		bad,
+	}
+}
+
+pub async fn id(ctx, req) {
+	let bad = match ids::new("org_") { Ok(_) => "", Err(e) => e.code() };
+	#{ id: ids::new("sub_")?, bad }
+}
+
+pub async fn reqs(ctx, req) {
+	#{ name: req.require("name")?, n: req.int("n")?, limit: req.int("limit")?,
+	   patch: req.patch(["name", "note", "gone"])? }
+}
+"#;
+
+#[tokio::test]
+async fn time_to_local_and_from_local_cross_budapest_dst() {
+	let (_db, _app, router, _store) =
+		serve_src("stdlib-tz", mintworks_auth::routes::consent_gate(), true, STDLIB, false).await;
+	let (status, body) = call(&router, "GET", "/api/tz", None, None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(body["summer"], "2026-07-01T14:00:00");
+	assert_eq!(body["after"], 1_774_756_800, "06:00 CEST is 04:00Z");
+	assert_eq!(body["before"], 1_774_674_000, "06:00 CET is 05:00Z");
+	assert_eq!(body["bad"], "E-CORE-VALIDATION");
+}
+
+#[tokio::test]
+async fn ids_new_mints_an_app_prefix_and_refuses_a_core_one() {
+	let (_db, _app, router, _store) =
+		serve_src("stdlib-ids", mintworks_auth::routes::consent_gate(), true, STDLIB, false).await;
+	let (status, body) = call(&router, "GET", "/api/id", None, None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	let id = body["id"].as_str().unwrap();
+	assert!(id.starts_with("sub_") && id.len() == 30, "{id}");
+	assert_eq!(body["bad"], "E-CORE-VALIDATION");
+}
+
+#[tokio::test]
+async fn req_helpers_require_parse_ints_and_keep_patch_three_state() {
+	let (_db, _app, router, _store) =
+		serve_src("stdlib-req", mintworks_auth::routes::consent_gate(), true, STDLIB, false).await;
+	let ok = r#"{"name":"x","note":null,"other":1}"#;
+	let (status, body) = call(&router, "POST", "/api/req/7?limit=20", None, Some(ok)).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(
+		(body["name"].clone(), body["n"].clone(), body["limit"].clone()),
+		("x".into(), 7.into(), 20.into())
+	);
+	assert_eq!(body["patch"], serde_json::json!({ "name": "x", "note": null }));
+
+	for (path, body) in [
+		("/api/req/7?limit=20", Some(r#"{"note":1}"#)),
+		("/api/req/7?limit=20", None),
+		("/api/req/x?limit=20", Some(ok)),
+		("/api/req/7", Some(ok)),
+	] {
+		let (status, json) = call(&router, "POST", path, None, body).await;
+		assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body:?}: {json}");
+		assert_eq!(err_code(&json), "E-CORE-VALIDATION");
+	}
+}
+
+/// `sys::each_org` runs its closure in each active org with that org's system ctx; ORG_A's
+/// failure is collected and ORG_B still runs after it; an unknown uid in `Some([..])` is skipped.
+#[tokio::test]
+async fn each_org_isolates_one_orgs_error_and_skips_an_unknown_one() {
+	const SRC: &str = r#"
+pub async fn main(app) {
+	app.on_init(init);
+}
+
+pub async fn init(ctx) {
+	let failed = sys::each_org(ctx, None, async |t| {
+		if auth::org(t).await?.uid == "org_01JCZ5X8K9N7QW3M6R2T4V8Y0C" {
+			return Err(err::app(500, "E-APP-A", "a fails"));
+		}
+		invoice::put_seller(t, #{ seriesCode: "EB", navBaseUrl: "" }).await?;
+		Ok(())
+	}).await?;
+	if failed.len() != 1 || failed[0].0 != "org_01JCZ5X8K9N7QW3M6R2T4V8Y0C"
+		|| failed[0].1.code() != "E-APP-A" {
+		return Err(err::app(500, "E-APP-FAILED", "each_org did not collect ORG_A alone"));
+	}
+	let only = ["org_01JCZ5X8K9N7QW3M6R2T4V8Y0Z", "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D"];
+	if sys::each_org(ctx, Some(only), async |t| Ok(())).await?.len() != 0 {
+		return Err(err::app(500, "E-APP-ONLY", "an unknown org was not skipped"));
+	}
+}
+"#;
+	let (_db, _app, _router, store) =
+		serve_src("each-org", mintworks_auth::routes::consent_gate(), true, SRC, false).await;
+	let org = sqlx::query_scalar::<_, String>(
+		"SELECT o.uid FROM sellers s JOIN orgs o ON o.id = s.org_id WHERE s.series_code = 'EB'",
+	)
+	.fetch_optional(store.read_pool())
+	.await
+	.unwrap();
+	assert_eq!(org.as_deref(), Some(ORG_B), "ORG_B did not run after ORG_A failed");
 }
 
 // vim: ts=4

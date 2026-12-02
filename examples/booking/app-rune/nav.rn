@@ -8,7 +8,7 @@
 //! browser needs.
 
 /// 204 means nothing has been filed — which, with no NAV credentials configured, is the state
-/// the demo stays in. Not inside `tx::with`: `nav::` refuses that with `E-SCRIPT-TX-REMOTE`.
+/// the demo stays in. Not inside `tx::run`: `nav::` refuses that with `E-SCRIPT-TX-REMOTE`.
 pub async fn nav_filing(ctx, req) {
 	match nav::filing(ctx, `${req.path.uid}`).await? {
 		() => resp::no_content(),

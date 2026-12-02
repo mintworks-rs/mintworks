@@ -120,18 +120,18 @@ export const ERRORS_HU: ErrorDict = {
 	'E-INV-CASH-DATES': 'A készpénzes számla a kiállítás napján teljesül és fizetendő.',
 	'E-INV-METHOD-UNSUPPORTED': 'Válasszon átutalást vagy készpénzt.',
 
-	// --- E-PAY-* ---
-	'E-PAY-PROVIDER': 'Ismeretlen vagy letiltott fizetési szolgáltató.',
-	'E-PAY-PROVIDER-DOWN': 'A fizetési szolgáltató nem érhető el. Kérjük, próbálja újra.',
-	'E-PAY-CAPABILITY': 'A fizetési szolgáltató ezt nem támogatja.',
-	'E-PAY-STATE': 'A fizetés jelenlegi állapotában ez nem lehetséges.',
-	'E-PAY-AMOUNT': 'Érvénytelen összeg.',
-	'E-PAY-CURRENCY': 'A fizetés pénzneme meg kell egyezzen a számláéval.',
-	'E-PAY-ROUNDING': 'Ez a pénznem csak egész egységeket fogad el.',
-	'E-PAY-ALLOC-EXCEEDS': 'Ez többet osztana ki, mint amennyit a fizetés fedez.',
-	'E-PAY-ALREADY-ALLOCATED': 'Ez a fizetés már hozzá van rendelve ehhez a számlához.',
-	'E-PAY-NOT-PAYABLE': 'Ez a számla nem fizethető.',
-	'E-PAY-RETURN-URL': 'Érvénytelen visszatérési cím.',
+	// --- E-BILLING-* ---
+	'E-BILLING-PROVIDER': 'Ismeretlen vagy letiltott fizetési szolgáltató.',
+	'E-BILLING-PROVIDER-DOWN': 'A fizetési szolgáltató nem érhető el. Kérjük, próbálja újra.',
+	'E-BILLING-CAPABILITY': 'A fizetési szolgáltató ezt nem támogatja.',
+	'E-BILLING-STATE': 'A fizetés jelenlegi állapotában ez nem lehetséges.',
+	'E-BILLING-AMOUNT': 'Érvénytelen összeg.',
+	'E-BILLING-CURRENCY': 'A fizetés pénzneme meg kell egyezzen a számláéval.',
+	'E-BILLING-ROUNDING': 'Ez a pénznem csak egész egységeket fogad el.',
+	'E-BILLING-ALLOC-EXCEEDS': 'Ez többet osztana ki, mint amennyit a fizetés fedez.',
+	'E-BILLING-ALREADY-ALLOCATED': 'Ez a fizetés már hozzá van rendelve ehhez a számlához.',
+	'E-BILLING-NOT-PAYABLE': 'Ez a számla nem fizethető.',
+	'E-BILLING-RETURN-URL': 'Érvénytelen visszatérési cím.',
 
 	// --- E-NAV-* ---
 	'E-NAV-CREDENTIALS': 'A NAV elutasította a hozzáférési adatainkat.',
@@ -171,29 +171,28 @@ export const ERRORS_HU: ErrorDict = {
 		'Nem sikerült megállapítani, mit tárol a NAV. Az üzemeltetőnek kell lezárnia.',
 	'E-NAV-UNKNOWN-STATUS': 'A NAV ismeretlen állapotot jelzett.',
 
-	// --- E-ENT-* ---
-	'E-ENT-UNKNOWN': 'Ismeretlen jogosultság.',
-	'E-ENT-DENIED': 'A csomagja ezt nem tartalmazza. Váltson nagyobb csomagra.',
-	'E-ENT-EXHAUSTED': 'Elfogyott a kerete. Váltson nagyobb csomagra vagy töltse fel.',
-	'E-ENT-IDEM': 'Ezt a kérést már más adatokkal elküldték.',
+	// --- E-ENTITLE-* ---
+	'E-ENTITLE-UNKNOWN': 'Ismeretlen jogosultság.',
+	'E-ENTITLE-DENIED': 'A csomagja ezt nem tartalmazza. Váltson nagyobb csomagra.',
+	'E-ENTITLE-EXHAUSTED': 'Elfogyott a kerete. Váltson nagyobb csomagra vagy töltse fel.',
+	'E-ENTITLE-IDEM': 'Ezt a kérést már más adatokkal elküldték.',
 
-	// --- E-PLAN-* ---
-	'E-PLAN-NO-PRICE': 'Ennek a csomagnak nincs ára ebben a pénznemben.',
-	'E-PLAN-QUOTE-EXPIRED': 'Az ajánlat lejárt. Kérjük, nézze át újra az árat.',
-	'E-PLAN-QUOTE-STALE': 'Az előfizetése az ajánlat óta megváltozott. Kérjük, nézze át újra az árat.',
-	'E-PLAN-COUPON-INVALID': 'A kupon érvénytelen.',
-	'E-PLAN-FAMILY-MISMATCH': 'Ez a csomag nem válthatja ki a jelenlegit; fizessen elő rá külön.',
-	'E-PLAN-CHANGE-INVALID': 'Ez az előfizetés így nem módosítható.',
-	'E-PLAN-FAMILY-LIVE': 'Erre a csomagra már van előfizetése.',
-	'E-PLAN-TRIAL-USED': 'Az ingyenes próbaidőszakot már felhasználta.',
-	'E-PLAN-PAYMENT-OPEN': 'Fizetés van folyamatban ennél az előfizetésnél.',
+	// --- E-PLANS-* ---
+	'E-PLANS-NO-PRICE': 'Ennek a csomagnak nincs ára ebben a pénznemben.',
+	'E-PLANS-QUOTE-EXPIRED': 'Az ajánlat lejárt. Kérjük, nézze át újra az árat.',
+	'E-PLANS-QUOTE-STALE': 'Az előfizetése az ajánlat óta megváltozott. Kérjük, nézze át újra az árat.',
+	'E-PLANS-COUPON-INVALID': 'A kupon érvénytelen.',
+	'E-PLANS-FAMILY-MISMATCH': 'Ez a csomag nem válthatja ki a jelenlegit; fizessen elő rá külön.',
+	'E-PLANS-CHANGE-INVALID': 'Ez az előfizetés így nem módosítható.',
+	'E-PLANS-FAMILY-LIVE': 'Erre a csomagra már van előfizetése.',
+	'E-PLANS-TRIAL-USED': 'Az ingyenes próbaidőszakot már felhasználta.',
+	'E-PLANS-PAYMENT-OPEN': 'Fizetés van folyamatban ennél az előfizetésnél.',
 
 	// --- E-SCRIPT-* ---
 	'E-SCRIPT-COMPILE': 'Az alkalmazás szkriptje nem fordult le.',
 	'E-SCRIPT-BUDGET': 'Az alkalmazás szkriptje kifutott a keretéből.',
 	'E-SCRIPT-TIMEOUT': 'Az alkalmazás szkriptje időtúllépés miatt megszakadt.',
 	'E-SCRIPT-RUNTIME': 'Az alkalmazás szkriptje hibára futott.',
-	'E-SCRIPT-INIT-ONLY': 'Ez csak az alkalmazás indulása közben megengedett.',
 	'E-SCRIPT-TX-TIMEOUT': 'Az adatbázis-tranzakció időtúllépés miatt megszakadt.',
 	'E-SCRIPT-TX-REMOTE': 'Az alkalmazás szkriptje hibára futott.',
 	'E-SCRIPT-TOOLARGE': 'A feltöltés túl nagy.',

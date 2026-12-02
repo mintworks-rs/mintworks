@@ -28,7 +28,7 @@ pub async fn consume_until_exhausted() {
 
 	let r = spend(s, "c").await?;
 	assert_eq!(r.status, 402);
-	assert_eq!(r.body.error.errCode, "E-ENT-EXHAUSTED");
+	assert_eq!(r.body.error.errCode, "E-ENTITLE-EXHAUSTED");
 }
 
 #[test]
@@ -366,24 +366,24 @@ pub async fn a_card_trial_paid_ahead_becomes_active() {
 	assert_eq!(sub.periodStart, trial.periodEnd, "the trial days are kept");
 }
 
-/// `entitle::has_in`/`summary_in` read any org from an init or job handler, never escalated.
+/// `sys::in_org` takes an init or job handler into any org, never an escalated ctx.
 #[test]
-pub async fn entitle_in_serves_jobs_never_escalated() {
+pub async fn in_org_serves_jobs_never_escalated() {
 	let s = test::session()?;
-	let job = test::system().await?;
-	assert_eq!(entitle::has_in(job, `${s.orgUid}`, "export").await?, false);
-	let summary = entitle::summary_in(test::system().await?, `${s.orgUid}`).await?;
+	let job = sys::in_org(test::system().await?, `${s.orgUid}`).await?;
+	assert_eq!(entitle::has(job, "export").await?, false);
+	let summary = entitle::summary(sys::in_org(test::system().await?, `${s.orgUid}`).await?).await?;
 	assert_eq!(summary.meters["ai_credits"].balance, 0);
 	let r = test::request("POST", "/api/demo/has-in", Some(`${s.token}`),
 		#{ org: `${s.orgUid}` }).await?;
 	assert_eq!(r.status, 403);
-	assert_eq!(r.body.error.errCode, "E-SCRIPT-INIT-ONLY");
+	assert_eq!(r.body.error.errCode, "E-AUTH-FORBIDDEN");
 }
 
-/// A request reads `entitle::has_in` with its own ctx for an org its user belongs to only.
+/// A request switches with `sys::in_org` into an org its user belongs to only.
 #[test]
-pub async fn entitle_in_serves_a_member() {
-	// Two signups: the root admin `test::session()` inherits every tenant org.
+pub async fn in_org_serves_a_member() {
+	// Two signups: the root admin `test::session()` inherits every org.
 	let s = test::signup(#{ email: "own-org@subscription.test" }).await?;
 	let other = test::signup(#{ email: "other-org@subscription.test" }).await?;
 	let r = test::request("POST", "/api/demo/has-in-own", Some(`${s.token}`),
@@ -461,7 +461,7 @@ pub async fn coupon_halves_one_period() {
 	let r = test::request("POST", "/api/plans/quote", Some(`${s.token}`),
 		#{ offer: "storage", coupon: "HALFTEAM" }).await?;
 	assert_eq!(r.status, 422);
-	assert_eq!(r.body.error.errCode, "E-PLAN-COUPON-INVALID");
+	assert_eq!(r.body.error.errCode, "E-PLANS-COUPON-INVALID");
 }
 
 #[test]
@@ -1039,7 +1039,7 @@ pub async fn seats_fill_to_the_grant_then_refuse_and_free_on_release() {
 	assert!(!seat(a, "assign", on(b)).await?.body.seated, "a re-assign is already seated");
 	assert!(seat(a, "assign", on(c)).await?.body.seated);
 	let r = seat(a, "assign", on(d)).await?;
-	assert_eq!((r.status, r.body.error.errCode), (409, "E-ENT-SEATS-FULL"));
+	assert_eq!((r.status, r.body.error.errCode), (409, "E-ENTITLE-SEATS-FULL"));
 	let r = seat(a, "list", #{ org: school, key: "seats" }).await?;
 	let seated = r.body.items.iter().map(|x| x.account).collect::<Vec>();
 	assert_eq!(seated, [b.accountUid, c.accountUid]);

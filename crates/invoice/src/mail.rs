@@ -31,7 +31,7 @@ const PDF_RETRY_SECS: i64 = 30;
 /// A `QUEUED` row this old with no send job and no live `invmail:` job lost its job.
 const STALE_SECS: i64 = 3600;
 const SETTLE_BATCH: i64 = 500;
-/// `mintworks_email::job::MAX_CC`; this crate does not depend on `mintworks-email`.
+/// `mintworks_email::MAX_CC`; this crate does not depend on `mintworks-email`.
 const MAX_CC: usize = 10;
 const INTRO_MAX: usize = 1000;
 
@@ -346,7 +346,7 @@ pub async fn deliver(app: &App, store: &dyn InvoiceStore, job: &Job) -> ClResult
 	};
 	// Minted last before the enqueue: each link is a `refs` row the org admin can revoke.
 	let ctx = Ctx::system("invoice.mail").with_org(row.org_id);
-	let (_, doc, url, link) = crate::service_api::Invoices::new(app.clone())
+	let (_, doc, url, link) = crate::service_api::Invoices::from_app(app)?
 		.mint_link(&ctx, inv.uid.as_str())
 		.await?;
 	let wire = inv.gross.to_wire(&inv.currency);

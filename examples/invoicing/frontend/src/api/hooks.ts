@@ -80,7 +80,7 @@ export function useMarkPaid() {
 	const qc = useQueryClient()
 	return useMutation({
 		mutationFn: (d: { uid: string; paidOn: string }) =>
-			api.post<InvoiceView>(urls.invoicePaymentManual(d.uid), { paidOn: d.paidOn }),
+			api.post<InvoiceView>(urls.invoicePaymentManual, { invoiceUid: d.uid, paidOn: d.paidOn }),
 		onSuccess: () =>
 			Promise.all([
 				qc.invalidateQueries({ queryKey: keys.invoices }),
@@ -100,8 +100,8 @@ export function useSummary(months = 12) {
 
 // ---------------------------------------------------------------- projects
 //
-// A project is a script-declared object type, so the wire shape is the object store's
-// envelope (`crates/script/src/objects.rs::object_json`), not a framework view.
+// A project is a script-declared `app.table` row, so the wire shape is `projects.rn`'s
+// `project_view` (`{ uid, body }`), not a framework view.
 
 export type ProjectStatus = 'OPEN' | 'CLOSED'
 
@@ -166,7 +166,7 @@ export const useSaveProject = (uid: string | null) =>
 export const useDeleteProject = () =>
 	useProjectWrite((uid: string) => api.delete<null>(appUrls.project(uid)))
 
-/** A 404 is "not assigned", not a failure: the `invoice.ext` row exists only once something
+/** A 404 is "not assigned", not a failure: the `invoice_project` row exists only once something
  *  writes it, and `projects.rn::inv_get_project` has nothing else to answer with. */
 export function useInvoiceProject(uid: string) {
 	return useQuery({

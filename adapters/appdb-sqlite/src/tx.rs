@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! One ambient transaction on the script database — what `db::tx` opens.
+//! One ambient transaction on the script database — what `tx::run` opens.
 //!
 //! Far smaller than the framework store's `tx.rs`, because there is exactly one entry point: no
 //! audit buffering, and no second binding mode for a Rust consumer calling `begin()` by hand.
@@ -61,7 +61,7 @@ pub(crate) async fn run(
 		// One level only. Nesting would need savepoints, the way
 		// `adapters/store-sqlite/src/tx.rs` does it; the fix in the script is to drop the inner
 		// block, which covers the same rows anyway.
-		return Err(mintworks_script::error::db("a db::tx block is already open"));
+		return Err(mintworks_script::error::db("a tx::run block is already open"));
 	}
 	let mut conn = writer.acquire().await.db()?;
 	// `BEGIN IMMEDIATE`, not a deferred `BEGIN`: a deferred one that reads first cannot upgrade
@@ -90,7 +90,7 @@ pub(crate) async fn run(
 		// secondary fault turns a 409 the client handles into an opaque 500.
 		Err(e) => {
 			if let Err(fault) = done {
-				tracing::error!(error = %fault, "rolling back a db::tx block failed");
+				tracing::error!(error = %fault, "rolling back a tx::run block failed");
 			}
 			Err(e)
 		}

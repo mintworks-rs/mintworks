@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! One ambient transaction on the script database — what `db::tx` opens.
+//! One ambient transaction on the script database — what `tx::run` opens.
 //!
 //! Plain `READ COMMITTED`, no global lock and no automatic re-run: the block may have side
 //! effects (`http::`), so a serialization failure or deadlock surfaces as a retryable
@@ -78,7 +78,7 @@ pub(crate) async fn run(
 ) -> ClResult<serde_json::Value> {
 	if ambient().is_some() {
 		// One level only; the fix in the script is to drop the inner block.
-		return Err(mintworks_script::error::db("a db::tx block is already open"));
+		return Err(mintworks_script::error::db("a tx::run block is already open"));
 	}
 	let mut conn = writer.acquire().await.db()?;
 	// Spelled out: the server's `default_transaction_isolation` may say otherwise.
@@ -108,7 +108,7 @@ pub(crate) async fn run(
 		// secondary fault turns a 409 the client handles into an opaque 500.
 		Err(e) => {
 			if let Err(fault) = done {
-				tracing::error!(error = %fault, "rolling back a db::tx block failed");
+				tracing::error!(error = %fault, "rolling back a tx::run block failed");
 			}
 			Err(e)
 		}

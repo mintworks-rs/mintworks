@@ -524,28 +524,25 @@ mod declaration_tests {
 	/// Every case re-runs `main` on one shared cell, so a `main` that saw the value after the
 	/// first case would declare it twice here and fail that case's boot.
 	#[tokio::test]
-	async fn main_never_sees_a_test_env_value() {
+	async fn every_case_sees_a_test_secret() {
 		const MAIN: &str = r#"
 pub fn main(app) {
-	app.test_default("email.from", "noreply@decl.test");
-	app.test_default("email.smtp.host", "localhost");
-	app.test_env("APP_SEEN", "x");
-	match env::get("APP_SEEN")? {
-		() => (),
-		_ => app.test_env("APP_SEEN", "declared twice"),
-	}
+	app.test_setting("email.from", "noreply@decl.test");
+	app.test_setting("email.smtp.host", "localhost");
+	app.secret("app.seen");
+	app.test_setting("app.seen", "x");
 }
 "#;
 		const TESTS: &str = r#"
 #[test]
 pub async fn first() {
-	assert_eq!(env::get("APP_SEEN")?, "x");
+	assert_eq!(secret::get(test::system().await?, "app.seen").await?, "x");
 	Ok(())
 }
 
 #[test]
 pub async fn second() {
-	assert_eq!(env::get("APP_SEEN")?, "x");
+	assert_eq!(secret::get(test::system().await?, "app.seen").await?, "x");
 	Ok(())
 }
 "#;

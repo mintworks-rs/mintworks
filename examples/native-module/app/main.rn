@@ -4,16 +4,16 @@
 
 pub fn main(app) {
 	// `email.*` is `.required()`; a suite has no `.env`, and the harness sends no mail.
-	app.test_default("email.from", "noreply@native-module.test");
-	app.test_default("email.smtp.host", "localhost");
+	app.test_setting("email.from", "noreply@native-module.test");
+	app.test_setting("email.smtp.host", "localhost");
 	// Above the 5 s compiled default, so `a_test_case_runs_under_the_configured_timeout` passes.
-	app.test_default("script.timeout_ms", "10000");
+	app.test_setting("script.timeout_ms", "10000");
 
 	app.get("/api/greet/{name}", greet);
 
 	// Host I/O: a private file streamed back, and a script-declared secret.
 	app.secret("app.demo_token");
-	app.test_env("APP_DEMO_TOKEN", "s3cret");
+	app.test_setting("app.demo_token", "s3cret");
 	app.get("/api/demo/file", serve_file);
 	app.get("/api/demo/secret", read_secret);
 
@@ -61,18 +61,22 @@ pub async fn now(ctx, req) {
 }
 
 /// One `DEMO_PING` under `dedup_key`, then the same key again, then the refused shapes: an
-/// undeclared kind, a reserved key, and an enqueue inside `db::tx` that a rollback cannot undo.
+/// undeclared kind, a reserved key — and an enqueue inside a rolled-back `tx::run`, which the
+/// rollback undoes, so its `dedup_key` is free again.
 pub async fn enqueue(ctx, req) {
 	let first = jobs::enqueue(ctx, "DEMO_PING", #{ n: 1 }, #{ dedup_key: req.body.key }).await?;
 	let again = jobs::enqueue(ctx, "DEMO_PING", #{ n: 2 }, #{ dedup_key: req.body.key }).await?;
 	let undeclared_refused = jobs::enqueue(ctx, "NOT_DECLARED", #{}, ()).await.is_err();
 	let periodic_refused =
 		jobs::enqueue(ctx, "DEMO_PING", #{}, #{ dedup_key: "PERIODIC:x" }).await.is_err();
-	let in_db_tx_refused = db::tx(ctx, async |ctx| {
-		jobs::enqueue(ctx, "DEMO_PING", #{}, ()).await?;
-		Ok(#{})
+	let rb_key = `${req.body.key}-rb`;
+	let rolled_back = tx::run(ctx, async |ctx| {
+		jobs::enqueue(ctx, "DEMO_PING", #{}, #{ dedup_key: rb_key.clone() }).await?;
+		Err(err::conflict("rollback"))
 	}).await.is_err();
-	Ok(#{ first, again, undeclared_refused, periodic_refused, in_db_tx_refused })
+	let after = jobs::enqueue(ctx, "DEMO_PING", #{}, #{ dedup_key: rb_key }).await?;
+	let rolled_back_enqueue_undone = rolled_back && match after { () => false, _ => true };
+	Ok(#{ first, again, undeclared_refused, periodic_refused, rolled_back_enqueue_undone })
 }
 
 pub async fn me(ctx, req) {

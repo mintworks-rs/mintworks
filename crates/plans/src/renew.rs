@@ -14,6 +14,7 @@ use mintworks_core::prelude::*;
 use mintworks_core::refs::Refs;
 use mintworks_core::store::CoreStore;
 use mintworks_invoice::ids::InvoiceId;
+use mintworks_invoice::service_api::{E_LOCKED, E_NOT_DRAFT};
 use mintworks_invoice::store::InvoiceStatus;
 use mintworks_invoice::{Invoice, Invoices, NewDraft, PaymentMethod, invoice_store};
 use serde::Serialize;
@@ -45,7 +46,7 @@ const PAYMENT_DUE_TEMPLATE: &str = "subscription_payment_due";
 /// A CARD trial's end is near: [`remind_trials`].
 const TRIAL_ENDING_TEMPLATE: &str = "subscription_trial_ending";
 
-pub const E_PAYMENT_OPEN: &str = "E-PLAN-PAYMENT-OPEN";
+pub const E_PAYMENT_OPEN: &str = "E-PLANS-PAYMENT-OPEN";
 
 pub(crate) fn payment_open() -> Error {
 	Error::coded(StatusCode::CONFLICT, E_PAYMENT_OPEN, "a payment of this period is open")
@@ -273,7 +274,7 @@ async fn renew_one(plans: &Plans, sub: &Subscription) -> ClResult<()> {
 	}
 	// An unpaid CARD upgrade of the closed period can no longer apply; paid late it would take
 	// the money for nothing. A PENDING one refuses the delete and `events::upgrade_paid` warns.
-	let invoices = Invoices::new(plans.app.clone());
+	let invoices = Invoices::from_app(&plans.app)?;
 	let closed = plans.store.plan_invoice_upgrades(sub.id, old_start).await?;
 	for up in closed.iter().filter(|u| u.period_start < Some(period.0)) {
 		let draft = invoice_store(&plans.app)?.invoice_by_uid(None, &up.invoice_uid).await?;
@@ -366,11 +367,11 @@ pub(crate) async fn drop_pay_ahead(plans: &Plans, sub: &Subscription) -> ClResul
 		return Ok(false);
 	}
 	let sys = Ctx::system("plans").with_org(sub.org_id);
-	match Invoices::new(plans.app.clone()).delete_draft(&sys, inv.uid.as_str()).await {
+	match Invoices::from_app(&plans.app)?.delete_draft(&sys, inv.uid.as_str()).await {
 		// Deleted concurrently counts as dropped.
 		Ok(()) | Err(Error::NotFound) => Ok(true),
 		// A payment locked the draft after the read above.
-		Err(e) if matches!(e.parts().1, "E-INV-LOCKED" | "E-INV-NOT-DRAFT") => Ok(false),
+		Err(e) if [E_LOCKED, E_NOT_DRAFT].contains(&e.parts().1) => Ok(false),
 		Err(e) => Err(e),
 	}
 }
@@ -516,7 +517,7 @@ async fn renewal_invoice(
 		currency: Some(sub.currency.clone()),
 		..NewDraft::default()
 	};
-	let invoices = Invoices::new(plans.app.clone());
+	let invoices = Invoices::from_app(&plans.app)?;
 	let inv = match sub.pay_method {
 		PayMethod::Transfer => return invoices.issue_now(&sys, &req).await,
 		PayMethod::Card => invoices.draft(&sys, &req).await?,
@@ -538,16 +539,11 @@ async fn charged(plans: &Plans, sub: &Subscription, inv: &Invoice, start: Timest
 	};
 	let sys = Ctx::system("plans").with_org(sub.org_id);
 	let request_id = format!("rec:{}", period_ref(&sub.uid, start));
-	match mintworks_billing::allocate::charge_recurring(
-		&plans.app,
-		&sys,
-		&inv.uid,
-		provider,
-		token,
-		&request_id,
-	)
-	.await
-	{
+	let charge = match mintworks_billing::Billing::from_app(&plans.app) {
+		Ok(b) => b.charge_recurring(&sys, &inv.uid, provider, token, &request_id).await,
+		Err(e) => Err(e),
+	};
+	match charge {
 		// A PENDING charge still gets the mail: deduped per period, a later success sends none.
 		Ok(p)
 			if matches!(
@@ -733,7 +729,7 @@ async fn trial_owed(
 	let service = quote::service_of(plans, &sys, offer).await?;
 	let coupon = renewal_coupon(plans, sub, offer).await?;
 	let line = quote::offer_line(&service, qty, price, coupon.as_ref());
-	let step = Invoices::new(plans.app.clone())
+	let step = Invoices::from_app(&plans.app)?
 		.currency(&sys, Some(&sub.currency))
 		.await?
 		.price_round_step;
@@ -760,7 +756,7 @@ async fn sweep_status(plans: &Plans, now: Timestamp) -> ClResult<()> {
 			// The delete refuses while a payment is pending: that checkout may still complete.
 			let sys = Ctx::system("plans").with_org(sub.org_id);
 			if let Err(e) =
-				Invoices::new(plans.app.clone()).delete_draft(&sys, inv.uid.as_str()).await
+				Invoices::from_app(&plans.app)?.delete_draft(&sys, inv.uid.as_str()).await
 			{
 				tracing::warn!(subscription = %sub.uid, error = %e, "abandoned checkout kept");
 				continue;

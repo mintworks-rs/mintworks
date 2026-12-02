@@ -49,7 +49,7 @@ pub(crate) fn tool(
 	if !valid_name(&name) {
 		return this.fail(format!("tool '{name}': a name is 1-64 of [A-Za-z0-9_-]"));
 	}
-	if name == mintworks_agent::tools::SKILL_READ {
+	if name == mintworks_agent::SKILL_READ {
 		return this.fail(format!("tool '{name}': the name is reserved for skills"));
 	}
 	let schema = match to_json(&schema) {
@@ -128,7 +128,7 @@ impl Tool for RuneTool {
 		let ctx = ScriptCtx::new(app.clone(), run.ctx.clone());
 		let out = self.script.invoke::<Json>(self.entry, (ctx, Arg(args))).await;
 		out.and_then(|j| j.0)
-			.map_err(|e| mintworks_agent::tool::shown(&e, &self.name, run.run))
+			.map_err(|e| mintworks_agent::shown(&e, &self.name, run.run))
 	}
 }
 
@@ -147,7 +147,7 @@ async fn create_thread(c: Ref<ScriptCtx>, args: Value) -> R<String> {
 	drop(c);
 	let args: ThreadArgs = serde_json::from_value(to_json(&args)?)
 		.map_err(|e| bad(format!("agent::create_thread: {e}")))?;
-	let thread = Agent::new(app)
+	let thread = Agent::from_app(&app)?
 		.create_thread(&ctx, args.subject.as_deref(), args.title.as_deref())
 		.await
 		.map_err(ScriptError)?;
@@ -160,7 +160,7 @@ async fn threads(c: Ref<ScriptCtx>) -> R<Value> {
 	tx::outside_tx("agent::")?;
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let list = Agent::new(app).threads(&ctx).await.map_err(ScriptError)?;
+	let list = Agent::from_app(&app)?.threads(&ctx).await.map_err(ScriptError)?;
 	let list: Vec<_> = list
 		.iter()
 		.map(|t| {
@@ -182,7 +182,7 @@ async fn messages(c: Ref<ScriptCtx>, thread: String) -> R<Value> {
 	tx::outside_tx("agent::")?;
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let list = Agent::new(app).messages(&ctx, &thread).await.map_err(ScriptError)?;
+	let list = Agent::from_app(&app)?.messages(&ctx, &thread).await.map_err(ScriptError)?;
 	let list: Vec<_> = list
 		.iter()
 		.map(|m| {
@@ -211,7 +211,7 @@ async fn start(c: Ref<ScriptCtx>, thread: String, spec: Value) -> R<String> {
 	drop(c);
 	let spec: RunSpec =
 		serde_json::from_value(to_json(&spec)?).map_err(|e| bad(format!("agent::start: {e}")))?;
-	let run = Agent::new(app).start(&ctx, &thread, &spec).await.map_err(ScriptError)?;
+	let run = Agent::from_app(&app)?.start(&ctx, &thread, &spec).await.map_err(ScriptError)?;
 	Ok(run.into_string())
 }
 
@@ -220,7 +220,7 @@ async fn start(c: Ref<ScriptCtx>, thread: String, spec: Value) -> R<String> {
 async fn cancel(c: Ref<ScriptCtx>, run: String) -> R<()> {
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	Agent::new(app).cancel(&ctx, &run).await.map_err(ScriptError)
+	Agent::from_app(&app)?.cancel(&ctx, &run).await.map_err(ScriptError)
 }
 
 /// Registers `agent::`. Compiled into every `ai` build; without `app.feature("agent")` a call

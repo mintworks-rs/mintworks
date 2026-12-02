@@ -24,33 +24,6 @@ use mintworks_core::error::ClResult;
 use crate::util::DbExt;
 
 pub(crate) async fn upgrade(conn: &mut SqliteConnection, from: i64) -> ClResult<()> {
-	// The object store. New tables, nothing to backfill, and the DDL spelled out rather than
-	// taken from `schema::OBJECTS`: a later version must not change what an upgrading database got.
-	if from < 13 {
-		sqlx::raw_sql(
-			"CREATE TABLE objects (
-				id		INTEGER NOT NULL PRIMARY KEY,
-				org_id		INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-				type		TEXT NOT NULL,
-				uid		TEXT NOT NULL,
-				body		TEXT NOT NULL DEFAULT '{}',
-				created_at	INTEGER NOT NULL,
-				updated_at	INTEGER NOT NULL,
-				UNIQUE (org_id, type, uid)
-			 );
-			 CREATE INDEX idx_object_page ON objects(org_id, type, id DESC);
-			 CREATE TABLE object_index (
-				object_id	INTEGER NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
-				path		TEXT NOT NULL,
-				value		TEXT,
-				PRIMARY KEY (object_id, path)
-			 ) WITHOUT ROWID;
-			 CREATE INDEX idx_object_index_lookup ON object_index (path, value, object_id);",
-		)
-		.execute(&mut *conn)
-		.await
-		.db()?;
-	}
 	// The settlement period of a periodic invoice (Áfa tv. 58. §); NULL on every existing row.
 	if from < 14 {
 		sqlx::raw_sql(
@@ -1041,6 +1014,51 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 				);
 
 				CREATE INDEX idx_oauth_identities_account ON oauth_identities(account_id);",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
+	if from < 58 {
+		// The object store is gone; nothing reads its rows.
+		sqlx::raw_sql("DROP TABLE IF EXISTS object_index; DROP TABLE IF EXISTS objects;")
+			.execute(&mut *conn)
+			.await
+			.db()?;
+	}
+	if from < 59 {
+		// The PDF moves into `blobs`; no deployment holds documents, so the table is rebuilt.
+		sqlx::raw_sql(
+			"DROP TABLE documents;
+			CREATE TABLE documents (
+				id		INTEGER NOT NULL PRIMARY KEY,
+				uid		TEXT NOT NULL UNIQUE,
+				org_id		INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+				template	TEXT NOT NULL,
+				job_key		TEXT NOT NULL,
+				blob_id		INTEGER REFERENCES blobs(id) ON DELETE CASCADE,
+				created_at	INTEGER NOT NULL
+			);
+			CREATE INDEX idx_documents_blob ON documents(blob_id);",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
+	if from < 60 {
+		// The invoice PDF row points at its blob; no deployment holds invoices, so it is rebuilt.
+		sqlx::raw_sql(
+			"DROP TABLE invoice_documents;
+			CREATE TABLE invoice_documents (
+				invoice_id		INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+				kind			TEXT NOT NULL DEFAULT 'PDF' CHECK (kind IN ('PDF')),
+				blob_id			INTEGER NOT NULL REFERENCES blobs(id),
+				template_version	TEXT NOT NULL,
+				rendered_at		INTEGER NOT NULL,
+				PRIMARY KEY (invoice_id, kind)
+			) WITHOUT ROWID;
+			CREATE INDEX idx_invoice_documents_blob ON invoice_documents(blob_id);
+			CREATE INDEX IF NOT EXISTS idx_blob_refs_ref ON blob_refs(ref);",
 		)
 		.execute(&mut *conn)
 		.await

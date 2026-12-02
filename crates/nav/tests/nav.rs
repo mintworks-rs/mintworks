@@ -316,17 +316,33 @@ fn issue_input(invoice_id: i64, net: i64, issued_at: i64) -> IssueInvoice {
 	}
 }
 
-/// A stand-in `invoice_documents.sha256`, stored lowercase as `pdf::run` writes it.
+/// A stand-in rendered PDF's `blobs.sha256`, stored lowercase as `pdf::run` writes it.
 const PDF_SHA256: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
 /// The `invoice_documents` row `job::report` now requires: it files the PDF's hash, so an
 /// invoice whose `RENDER_PDF` has not landed is not filable yet.
 async fn put_pdf(store: &SqliteStore, invoice: &Invoice) {
+	use mintworks_core::store::{Blob, CoreStore};
+	let blob = mintworks_core::ids::BlobId::generate();
+	let row = Blob {
+		id: 0,
+		uid: blob.clone(),
+		org_id: invoice.org_id,
+		sha256: PDF_SHA256.into(),
+		mime: "application/pdf".into(),
+		size: 1024,
+		name: None,
+		created_by: None,
+		created_at: Timestamp(0),
+		unref_at: None,
+	};
+	store.blob_insert(&row, i64::MAX).await.unwrap().unwrap();
 	let doc = InvoiceDocument {
 		invoice_id: invoice.id,
 		kind: "PDF".into(),
-		sha256: PDF_SHA256.into(),
-		bytes: 1024,
+		blob,
+		sha256: String::new(),
+		bytes: 0,
 		template_version: "test".into(),
 		rendered_at: Timestamp::now(),
 	};
@@ -616,7 +632,8 @@ async fn export_wraps_every_selected_invoice() {
 
 	let ctx = Ctx::system("test").with_org(ORG);
 	let mut out = Vec::new();
-	let count = Nav::new(app.clone())
+	let count = Nav::from_app(&app)
+		.unwrap()
 		.audit_export(&ctx, SELLER, Selection::IssueDate { from: FROM, to: TO }, &mut out)
 		.await
 		.unwrap();
@@ -639,6 +656,21 @@ async fn export_wraps_every_selected_invoice() {
 	assert_eq!(logged, 1);
 }
 
+/// `force_verdict` ships in the production binary; only the `mintworks test` runner's
+/// `TestHarness` extension unlocks it, even for the framework itself.
+#[tokio::test]
+async fn force_verdict_is_refused_outside_the_test_runner() {
+	let db = TmpDb::new("force-verdict");
+	let (app, store) = setup(&db).await;
+	let inv = issue_at(&store, FEB10).await;
+	let err = Nav::from_app(&app)
+		.unwrap()
+		.force_verdict(&Ctx::system("test"), &inv.uid.to_string(), NavVerdict::Done)
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+}
+
 /// The export spans every invoice of the seller across all orgs, and `export` took a
 /// `&Ctx`, wrote an audit row, and never looked at `ctx.actor`. `mintworks-invoice` gates its
 /// operator entry points; `mintworks-nav` had no equivalent.
@@ -648,7 +680,7 @@ async fn the_export_is_operator_only() {
 	let (app, store) = setup(&db).await;
 	issue_at(&store, FEB10).await;
 	let range = Selection::IssueDate { from: FROM, to: TO };
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 
 	let mut user = Ctx::system("test").with_org(ORG);
 	user.actor = mintworks_core::ctx::Actor::User { account_id: 1 };
@@ -1142,7 +1174,7 @@ async fn a_storno_files_no_discount_rate_that_contradicts_its_discount_value() {
 	async fn filed(db: &TmpDb, invoice_discount: Option<Discount>) -> String {
 		let (app, _store) = setup(db).await;
 		let ctx = Ctx::system("test").with_org(ORG);
-		let invoices = Invoices::new(app.clone());
+		let invoices = Invoices::from_app(&app).unwrap();
 
 		let issued = invoices
 			.issue_now(
@@ -1177,7 +1209,8 @@ async fn a_storno_files_no_discount_rate_that_contradicts_its_discount_value() {
 		invoices.storno(&ctx, issued.uid.as_str(), "teszt").await.unwrap();
 
 		let mut out = Vec::new();
-		Nav::new(app.clone())
+		Nav::from_app(&app)
+			.unwrap()
 			.audit_export(
 				&ctx,
 				SELLER,
@@ -1313,7 +1346,7 @@ async fn a_public_ctx_has_no_unscoped_invoice_read() {
 	let db = TmpDb::new("public-scope");
 	let (app, store) = setup(&db).await;
 	let invoice = issue_at(&store, JAN15).await;
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 
 	// `E-AUTH-FORBIDDEN` is `Ctx::org`'s "no org selected", not a disclosure: it says nothing
 	// about whether that uid exists.
@@ -1332,7 +1365,7 @@ async fn filing_reads_the_submission_and_stays_org_scoped() {
 	let db = TmpDb::new("filing-read");
 	let (app, store) = setup(&db).await;
 	let invoice = issue_at(&store, JAN15).await;
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 
 	assert!(
 		nav.filing(&Ctx::system("test").with_org(ORG), invoice.uid.as_str())
@@ -1387,7 +1420,7 @@ async fn a_printed_tax_number_reaches_nav_as_its_eight_digit_core() {
 	)
 	.await;
 
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	let ctx = Ctx::system("test").with_org(ORG);
 	assert!(nav.lookup_tax_number(&ctx, "12345678-2-41").await.unwrap().valid);
 
@@ -1426,7 +1459,7 @@ async fn a_child_org_admin_cannot_spend_the_ancestor_sellers_credentials() {
 	] {
 		sqlx::query(sql).execute(store.write_pool()).await.unwrap();
 	}
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	let mut ctx = Ctx::system("test").with_org(2);
 	ctx.actor = mintworks_core::ctx::Actor::User { account_id: 2 };
 
@@ -1485,10 +1518,10 @@ async fn report_jobs(store: &SqliteStore, invoice_id: i64) -> Vec<(i64, String, 
 
 /// `retry` is the seller org's Admin's, and a test-mode invoice never reaches NAV.
 #[tokio::test]
-async fn a_tenant_retry_refuses_a_non_admin_and_a_test_mode_invoice() {
-	let db = TmpDb::new("tenant-retry");
+async fn an_org_retry_refuses_a_non_admin_and_a_test_mode_invoice() {
+	let db = TmpDb::new("org-retry");
 	let (app, store) = setup(&db).await;
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	let invoice = issue_at(&store, JAN15).await;
 
 	// Account 1 is no member of the seller's org.
@@ -1514,7 +1547,7 @@ async fn filing_a_statutory_return_needs_a_freshly_presented_credential() {
 	let db = TmpDb::new("submit-stepup");
 	let (app, store) = setup(&db).await;
 	let invoice = issue_at(&store, JAN15).await;
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	let mut ctx = Ctx::system("test").with_org(ORG);
 	ctx.actor = mintworks_core::ctx::Actor::User { account_id: 1 };
 
@@ -1662,11 +1695,11 @@ async fn the_root_seller_files_with_the_setting_not_the_row() {
 	let err = mintworks_nav::auth::NavAuth::load(&app, &seller, &current).await.err().unwrap();
 	assert_eq!(err.parts().1, "E-NAV-CREDENTIALS");
 	let root = Ctx::system("test").with_org(ROOT);
-	let status = Nav::new(app.clone()).credentials_status(&root).await.unwrap();
+	let status = Nav::from_app(&app).unwrap().credentials_status(&root).await.unwrap();
 	assert!(!status.connected && status.login.is_none(), "{status:?}");
 
 	app.settings.set("nav.login", "settinguser", None).await.unwrap();
-	let status = Nav::new(app).credentials_status(&root).await.unwrap();
+	let status = Nav::from_app(&app).unwrap().credentials_status(&root).await.unwrap();
 	assert!(status.connected, "{status:?}");
 	assert_eq!(status.login.as_deref(), Some("settinguser"));
 }
@@ -2315,7 +2348,8 @@ async fn the_export_keeps_the_filed_appearance_after_the_setting_flips() {
 	app.settings.set("nav.electronic_invoice", "0", None).await.unwrap();
 	let mut out = Vec::new();
 	let ctx = Ctx::system("test").with_org(ORG);
-	Nav::new(app.clone())
+	Nav::from_app(&app)
+		.unwrap()
 		.audit_export(&ctx, SELLER, Selection::IssueDate { from: FROM, to: TO }, &mut out)
 		.await
 		.unwrap();
@@ -2408,7 +2442,7 @@ async fn a_user_never_reads_the_batch_envelope() {
 	file(&app, &store, &store, first.id).await.unwrap();
 	assert_eq!(operations(&requests(&server, "manageInvoice").await[0]), 2);
 
-	let handle = Nav::new(app.clone());
+	let handle = Nav::from_app(&app).unwrap();
 	let mut user = Ctx::system("test").with_org(ORG);
 	user.actor = mintworks_core::ctx::Actor::User { account_id: 1 };
 	let row = handle.filing(&user, first.uid.as_str()).await.unwrap().unwrap().row;
@@ -2761,19 +2795,19 @@ async fn request_id_not_unique_with_no_matching_transaction_holds_and_never_rese
 	assert_eq!(requests(&server, "manageInvoice").await.len(), sent, "nothing was re-sent");
 }
 
-/// A tenant rotating the password at NAV must not kill its invoices: the refusal is retried with
+/// An org rotating the password at NAV must not kill its invoices: the refusal is retried with
 /// the reason on the batch, nothing went on the wire, and reconnecting files them.
 #[tokio::test]
-async fn a_refused_token_exchange_keeps_the_filing_alive_until_the_tenant_reconnects() {
+async fn a_refused_token_exchange_keeps_the_filing_alive_until_the_org_reconnects() {
 	let server = MockServer::builder().start().await;
 	mock(&server, "tokenExchange", 200, token_reply()).await;
 	let db = TmpDb::new("creds-refused");
 	let (app, store) = setup(&db).await;
 	point_at_nav(&app, &server.uri()).await;
-	let (_, ver) = tenant(&store).await;
-	let handle = Nav::new(app.clone());
-	handle.set_credentials(&tenant_admin(), &tenant_creds()).await.unwrap();
-	let invoice = issue_as(&store, TENANT, FEB10, ver).await;
+	let (_, ver) = org_seller(&store).await;
+	let handle = Nav::from_app(&app).unwrap();
+	handle.set_credentials(&org_admin(), &org_creds()).await.unwrap();
+	let invoice = issue_as(&store, ORG_SELLER, FEB10, ver).await;
 	put_pdf(&store, &invoice).await;
 	enqueue_report(&app, invoice.id).await;
 
@@ -2786,13 +2820,13 @@ async fn a_refused_token_exchange_keeps_the_filing_alive_until_the_tenant_reconn
 	assert_eq!(err.retry(), mintworks_core::Retry::Backoff, "{err:?}");
 	assert_eq!(batch_of(&store, invoice.id).await.state, BatchState::Claimed);
 
-	let status = handle.credentials_status(&tenant_admin()).await.unwrap();
+	let status = handle.credentials_status(&org_admin()).await.unwrap();
 	assert!(status.connected && status.credentials_refused, "{status:?}");
 
 	server.reset().await;
 	mock(&server, "tokenExchange", 200, token_reply()).await;
 	mock(&server, "manageInvoice", 200, manage_ok_reply()).await;
-	let status = handle.set_credentials(&tenant_admin(), &tenant_creds()).await.unwrap();
+	let status = handle.set_credentials(&org_admin(), &org_creds()).await.unwrap();
 	assert!(!status.credentials_refused, "NAV just took them");
 
 	file(&app, &store, &store, invoice.id).await.unwrap();
@@ -2802,17 +2836,18 @@ async fn a_refused_token_exchange_keeps_the_filing_alive_until_the_tenant_reconn
 	);
 }
 
-/// This product's sellers are tenants and its root org owns none, so the count spans every seller.
+/// This product's sellers belong to non-root orgs and its root org owns none, so the count spans
+/// every seller.
 #[tokio::test]
-async fn a_tenants_stuck_filing_raises_the_deployment_wide_alert() {
-	let db = TmpDb::new("alert-tenant");
+async fn an_orgs_stuck_filing_raises_the_deployment_wide_alert() {
+	let db = TmpDb::new("alert-org");
 	let (app, store) = setup(&db).await;
-	let (_, ver) = tenant(&store).await;
-	let invoice = issue_as(&store, TENANT, FEB10, ver).await;
+	let (_, ver) = org_seller(&store).await;
+	let invoice = issue_as(&store, ORG_SELLER, FEB10, ver).await;
 	fail_submission(&store, invoice.id).await;
 
 	assert_eq!(waiting(&store, Some(SELLER)).await, 0);
-	assert_eq!(waiting(&store, Some(TENANT)).await, 1);
+	assert_eq!(waiting(&store, Some(ORG_SELLER)).await, 1);
 	assert_eq!(waiting(&store, None).await, 1);
 	let alerts = mintworks_nav::alerts(app).await.unwrap();
 	assert_eq!(
@@ -3004,7 +3039,8 @@ async fn an_export_spanning_a_seller_edit_gives_each_invoice_its_own_supplier() 
 
 	let ctx = Ctx::system("test").with_org(ORG);
 	let mut out = Vec::new();
-	Nav::new(app)
+	Nav::from_app(&app)
+		.unwrap()
 		.audit_export(&ctx, SELLER, Selection::IssueDate { from: FROM, to: TO }, &mut out)
 		.await
 		.unwrap();
@@ -3131,14 +3167,14 @@ fn seller_version_row() -> SellerVersion {
 	}
 }
 
-// ---- tenant sellers: org-scoped NAV credentials ------------------------------------------
+// ---- org sellers: org-scoped NAV credentials ------------------------------------------
 
 /// A seller minted on the SHARED org [`ORG`] rather than on root.
-const TENANT: i64 = 2;
+const ORG_SELLER: i64 = 2;
 
-/// Seeds [`TENANT`] with no NAV connection, account 1 its org's Admin, and returns it with the
+/// Seeds [`ORG_SELLER`] with no NAV connection, account 1 its org's Admin, and returns it with the
 /// version it published.
-async fn tenant(store: &SqliteStore) -> (Seller, i64) {
+async fn org_seller(store: &SqliteStore) -> (Seller, i64) {
 	sqlx::query(
 		"INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
 		 VALUES (?, 1, 'ADMIN', 0, 0)",
@@ -3147,26 +3183,31 @@ async fn tenant(store: &SqliteStore) -> (Seller, i64) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
-	let seller =
-		Seller { id: TENANT, org_id: ORG, nav_login: None, series_code: "T".into(), ..seller() };
+	let seller = Seller {
+		id: ORG_SELLER,
+		org_id: ORG,
+		nav_login: None,
+		series_code: "T".into(),
+		..seller()
+	};
 	seed_seller(store, &seller, &seller_version()).await;
-	let ver = store.current_seller_version(TENANT).await.unwrap().unwrap().seller_ver;
-	(store.seller_by_id(TENANT).await.unwrap().unwrap(), ver)
+	let ver = store.current_seller_version(ORG_SELLER).await.unwrap().unwrap().seller_ver;
+	(store.seller_by_id(ORG_SELLER).await.unwrap().unwrap(), ver)
 }
 
 /// Account 1 acting in [`ORG`] with a freshly presented credential.
-fn tenant_admin() -> Ctx {
+fn org_admin() -> Ctx {
 	let mut ctx = Ctx::system("test").with_org(ORG);
 	ctx.actor = mintworks_core::ctx::Actor::User { account_id: 1 };
 	ctx.auth_at = Some(Timestamp::now().0);
 	ctx
 }
 
-fn tenant_creds() -> mintworks_nav::NavCredentials {
+fn org_creds() -> mintworks_nav::NavCredentials {
 	mintworks_nav::NavCredentials {
-		login: " tenantuser ".into(),
-		tech_password: "tenant-pw".into(),
-		sign_key: "tenant-sign".into(),
+		login: " orguser ".into(),
+		tech_password: "org-pw".into(),
+		sign_key: "org-sign".into(),
 		exchange_key: String::from_utf8(EXCHANGE_KEY.to_vec()).unwrap(),
 	}
 }
@@ -3191,24 +3232,25 @@ async fn set_credentials_verifies_with_nav_before_storing() {
 	let db = TmpDb::new("creds-set");
 	let (app, store) = setup(&db).await;
 	point_at_nav(&app, &server.uri()).await;
-	tenant(&store).await;
+	org_seller(&store).await;
 
-	let status = Nav::new(app.clone())
-		.set_credentials(&tenant_admin(), &tenant_creds())
+	let status = Nav::from_app(&app)
+		.unwrap()
+		.set_credentials(&org_admin(), &org_creds())
 		.await
 		.unwrap();
 	assert!(status.connected);
-	assert_eq!(status.login.as_deref(), Some("tenantuser"));
+	assert_eq!(status.login.as_deref(), Some("orguser"));
 
 	let rows = nav_secret_rows(&store).await;
 	let at_org: Vec<_> = rows.iter().filter(|(o, _)| *o == ORG).map(|(_, k)| k.as_str()).collect();
 	assert_eq!(at_org, ["nav.exchange_key", "nav.sign_key", "nav.tech_password"]);
 	assert_eq!(rows.iter().filter(|(o, _)| *o == ROOT).count(), 3, "the global rows are untouched");
-	assert_eq!(app.secrets.get_at(ORG, "nav.sign_key").await.unwrap().unwrap(), b"tenant-sign");
+	assert_eq!(app.secrets.get_at(ORG, "nav.sign_key").await.unwrap().unwrap(), b"org-sign");
 	assert_eq!(app.secrets.get("nav.sign_key").await.unwrap().unwrap(), b"sign-key");
 	assert_eq!(
-		store.seller_by_id(TENANT).await.unwrap().unwrap().nav_login.as_deref(),
-		Some("tenantuser")
+		store.seller_by_id(ORG_SELLER).await.unwrap().unwrap().nav_login.as_deref(),
+		Some("orguser")
 	);
 }
 
@@ -3219,10 +3261,11 @@ async fn rejected_credentials_store_nothing() {
 	let db = TmpDb::new("creds-rejected");
 	let (app, store) = setup(&db).await;
 	point_at_nav(&app, &server.uri()).await;
-	tenant(&store).await;
+	org_seller(&store).await;
 
-	let err = Nav::new(app.clone())
-		.set_credentials(&tenant_admin(), &tenant_creds())
+	let err = Nav::from_app(&app)
+		.unwrap()
+		.set_credentials(&org_admin(), &org_creds())
 		.await
 		.unwrap_err();
 	assert_eq!(
@@ -3231,7 +3274,7 @@ async fn rejected_credentials_store_nothing() {
 	);
 	assert!(err.to_string().contains("INVALID_SECURITY_USER"), "{err}");
 	assert!(nav_secret_rows(&store).await.iter().all(|(o, _)| *o != ORG));
-	assert!(store.seller_by_id(TENANT).await.unwrap().unwrap().nav_login.is_none());
+	assert!(store.seller_by_id(ORG_SELLER).await.unwrap().unwrap().nav_login.is_none());
 }
 
 #[tokio::test]
@@ -3247,10 +3290,11 @@ async fn unregistered_taxpayer_is_named() {
 	let db = TmpDb::new("creds-unregistered");
 	let (app, store) = setup(&db).await;
 	point_at_nav(&app, &server.uri()).await;
-	tenant(&store).await;
+	org_seller(&store).await;
 
-	let err = Nav::new(app.clone())
-		.set_credentials(&tenant_admin(), &tenant_creds())
+	let err = Nav::from_app(&app)
+		.unwrap()
+		.set_credentials(&org_admin(), &org_creds())
 		.await
 		.unwrap_err();
 	assert_eq!(
@@ -3258,7 +3302,7 @@ async fn unregistered_taxpayer_is_named() {
 		(mintworks_core::error::StatusCode::BAD_REQUEST, "E-NAV-TAXPAYER-UNKNOWN")
 	);
 	assert!(nav_secret_rows(&store).await.iter().all(|(o, _)| *o != ORG));
-	assert!(store.seller_by_id(TENANT).await.unwrap().unwrap().nav_login.is_none());
+	assert!(store.seller_by_id(ORG_SELLER).await.unwrap().unwrap().nav_login.is_none());
 }
 
 #[tokio::test]
@@ -3272,15 +3316,19 @@ async fn malformed_credentials_are_refused_before_dialling() {
 	let db = TmpDb::new("creds-malformed");
 	let (app, store) = setup(&db).await;
 	point_at_nav(&app, &server.uri()).await;
-	tenant(&store).await;
+	org_seller(&store).await;
 
 	let bad = mintworks_nav::NavCredentials {
 		login: "ab".into(),
 		tech_password: "  ".into(),
 		exchange_key: "short".into(),
-		..tenant_creds()
+		..org_creds()
 	};
-	let err = Nav::new(app).set_credentials(&tenant_admin(), &bad).await.unwrap_err();
+	let err = Nav::from_app(&app)
+		.unwrap()
+		.set_credentials(&org_admin(), &bad)
+		.await
+		.unwrap_err();
 	let Error::ValidationFields(_, fields) = err else { panic!("{err:?}") };
 	assert_eq!(
 		fields.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -3293,32 +3341,36 @@ async fn malformed_credentials_are_refused_before_dialling() {
 async fn set_credentials_needs_stepup() {
 	let db = TmpDb::new("creds-stepup");
 	let (app, store) = setup(&db).await;
-	tenant(&store).await;
-	let mut ctx = tenant_admin();
+	org_seller(&store).await;
+	let mut ctx = org_admin();
 	ctx.auth_at = Some(Timestamp::now().0 - 600);
 
-	let err = Nav::new(app).set_credentials(&ctx, &tenant_creds()).await.unwrap_err();
+	let err = Nav::from_app(&app)
+		.unwrap()
+		.set_credentials(&ctx, &org_creds())
+		.await
+		.unwrap_err();
 	assert_eq!(err.parts().1, "E-AUTH-STEPUP");
 	assert!(nav_secret_rows(&store).await.is_empty());
 }
 
 #[tokio::test]
-async fn a_tenant_seller_never_falls_back_to_the_global_credentials() {
+async fn an_org_seller_never_falls_back_to_the_global_credentials() {
 	let db = TmpDb::new("creds-no-fallback");
 	let (app, store) = setup(&db).await;
 	point_at_nav(&app, "https://nav.invalid").await;
-	let (mut seller, ver) = tenant(&store).await;
+	let (mut seller, ver) = org_seller(&store).await;
 	// A login alone is not a connection: the secrets must be the org's own.
-	seller.nav_login = Some("tenantuser".into());
+	seller.nav_login = Some("orguser".into());
 	store.put_seller(&seller).await.unwrap();
-	let current = store.current_seller_version(TENANT).await.unwrap().unwrap();
+	let current = store.current_seller_version(ORG_SELLER).await.unwrap().unwrap();
 
 	let err = mintworks_nav::auth::NavAuth::load(&app, &seller, &current).await.err().unwrap();
 	assert_eq!(err.parts().1, "E-NAV-CREDENTIALS");
-	issue_as(&store, TENANT, FEB10, ver).await;
+	issue_as(&store, ORG_SELLER, FEB10, ver).await;
 	assert!(mintworks_nav::job::deferral(&app, &store, &seller).await.unwrap().is_some());
 
-	let status = Nav::new(app).credentials_status(&tenant_admin()).await.unwrap();
+	let status = Nav::from_app(&app).unwrap().credentials_status(&org_admin()).await.unwrap();
 	assert!(!status.connected && !status.sign_key.set, "the global rows leaked into the status");
 	assert_eq!(status.unreported, 1);
 }
@@ -3337,8 +3389,9 @@ async fn the_deployment_sellers_credentials_are_not_settable_here() {
 	.unwrap();
 
 	// `ORG` owns no seller, so it resolves root's.
-	let err = Nav::new(app)
-		.set_credentials(&tenant_admin(), &tenant_creds())
+	let err = Nav::from_app(&app)
+		.unwrap()
+		.set_credentials(&org_admin(), &org_creds())
 		.await
 		.unwrap_err();
 	assert_eq!(
@@ -3349,11 +3402,11 @@ async fn the_deployment_sellers_credentials_are_not_settable_here() {
 }
 
 #[tokio::test]
-async fn an_unconnected_tenant_defers_its_report_without_failing() {
+async fn an_unconnected_org_defers_its_report_without_failing() {
 	let db = TmpDb::new("creds-defer");
 	let (app, store) = setup(&db).await;
-	let (seller, ver) = tenant(&store).await;
-	let invoice = issue_as(&store, TENANT, FEB10, ver).await;
+	let (seller, ver) = org_seller(&store).await;
+	let invoice = issue_as(&store, ORG_SELLER, FEB10, ver).await;
 
 	let at = mintworks_nav::job::deferral(&app, &store, &seller).await.unwrap().unwrap();
 	assert!(at.0 >= Timestamp::now().0 + mintworks_nav::job::NOT_CONNECTED_RECHECK_SECS - 5);
@@ -3371,8 +3424,8 @@ async fn connecting_wakes_the_deferred_backlog() {
 	let db = TmpDb::new("creds-wake");
 	let (app, store) = setup(&db).await;
 	point_at_nav(&app, &server.uri()).await;
-	let (_, ver) = tenant(&store).await;
-	let invoice = issue_as(&store, TENANT, FEB10, ver).await;
+	let (_, ver) = org_seller(&store).await;
+	let invoice = issue_as(&store, ORG_SELLER, FEB10, ver).await;
 	let later = Timestamp(Timestamp::now().0 + 86_400);
 	mintworks_core::job::enqueue(
 		&app.store,
@@ -3385,8 +3438,9 @@ async fn connecting_wakes_the_deferred_backlog() {
 	.unwrap()
 	.unwrap();
 
-	let status = Nav::new(app.clone())
-		.set_credentials(&tenant_admin(), &tenant_creds())
+	let status = Nav::from_app(&app)
+		.unwrap()
+		.set_credentials(&org_admin(), &org_creds())
 		.await
 		.unwrap();
 	assert_eq!(status.unreported, 1);
@@ -3395,7 +3449,7 @@ async fn connecting_wakes_the_deferred_backlog() {
 		.await
 		.unwrap();
 	assert!(run_at <= Timestamp::now().0, "the deferred filing was not pulled forward");
-	let seller = store.seller_by_id(TENANT).await.unwrap().unwrap();
+	let seller = store.seller_by_id(ORG_SELLER).await.unwrap().unwrap();
 	assert!(mintworks_nav::job::deferral(&app, &store, &seller).await.unwrap().is_none());
 }
 
@@ -3416,9 +3470,9 @@ async fn a_deployment_with_no_root_seller_boots() {
 
 // ---------------------------------------------------------------- go-live
 
-/// [`tenant`] in test mode, with account 1 promoted to its org's Owner.
-async fn test_tenant(store: &SqliteStore, owner: bool) {
-	tenant(store).await;
+/// [`org_seller`] in test mode, with account 1 promoted to its org's Owner.
+async fn test_org_seller(store: &SqliteStore, owner: bool) {
+	org_seller(store).await;
 	if owner {
 		sqlx::query("UPDATE memberships SET role = 'OWNER' WHERE org_id = ? AND account_id = 1")
 			.bind(ORG)
@@ -3426,20 +3480,20 @@ async fn test_tenant(store: &SqliteStore, owner: bool) {
 			.await
 			.unwrap();
 	}
-	assert!(store.set_seller_test_mode(TENANT, true).await.unwrap());
+	assert!(store.set_seller_test_mode(ORG_SELLER, true).await.unwrap());
 }
 
 async fn test_mode_of(store: &SqliteStore) -> bool {
-	store.seller_by_id(TENANT).await.unwrap().unwrap().test_mode
+	store.seller_by_id(ORG_SELLER).await.unwrap().unwrap().test_mode
 }
 
 #[tokio::test]
 async fn go_live_is_refused_without_credentials() {
 	let db = TmpDb::new("live-no-creds");
 	let (app, store) = setup(&db).await;
-	test_tenant(&store, true).await;
+	test_org_seller(&store, true).await;
 
-	let err = Nav::new(app).go_live(&tenant_admin()).await.unwrap_err();
+	let err = Nav::from_app(&app).unwrap().go_live(&org_admin()).await.unwrap_err();
 	assert_eq!(err.parts().1, "E-NAV-NOT-CONNECTED");
 	assert!(test_mode_of(&store).await);
 }
@@ -3448,9 +3502,9 @@ async fn go_live_is_refused_without_credentials() {
 async fn go_live_is_refused_for_an_admin_who_is_not_the_owner() {
 	let db = TmpDb::new("live-not-owner");
 	let (app, store) = setup(&db).await;
-	test_tenant(&store, false).await;
+	test_org_seller(&store, false).await;
 
-	assert!(Nav::new(app).go_live(&tenant_admin()).await.is_err());
+	assert!(Nav::from_app(&app).unwrap().go_live(&org_admin()).await.is_err());
 	assert!(test_mode_of(&store).await);
 }
 
@@ -3458,11 +3512,11 @@ async fn go_live_is_refused_for_an_admin_who_is_not_the_owner() {
 async fn go_live_needs_stepup() {
 	let db = TmpDb::new("live-stepup");
 	let (app, store) = setup(&db).await;
-	test_tenant(&store, true).await;
-	let mut ctx = tenant_admin();
+	test_org_seller(&store, true).await;
+	let mut ctx = org_admin();
 	ctx.auth_at = Some(Timestamp::now().0 - 600);
 
-	let err = Nav::new(app).go_live(&ctx).await.unwrap_err();
+	let err = Nav::from_app(&app).unwrap().go_live(&ctx).await.unwrap_err();
 	assert_eq!(err.parts().1, "E-AUTH-STEPUP");
 	assert!(test_mode_of(&store).await);
 }
@@ -3472,11 +3526,11 @@ async fn go_live_needs_stepup() {
 async fn retry_needs_stepup() {
 	let db = TmpDb::new("retry-stepup");
 	let (app, store) = setup(&db).await;
-	let (_, ver) = tenant(&store).await;
-	let invoice = issue_mode(&store, TENANT, JAN15, ver, false).await;
+	let (_, ver) = org_seller(&store).await;
+	let invoice = issue_mode(&store, ORG_SELLER, JAN15, ver, false).await;
 	let uid = invoice.uid.as_str();
-	let nav = Nav::new(app);
-	let mut ctx = tenant_admin();
+	let nav = Nav::from_app(&app).unwrap();
+	let mut ctx = org_admin();
 
 	ctx.auth_at = Some(Timestamp::now().0 - 600);
 	assert_eq!(nav.retry(&ctx, uid).await.unwrap_err().parts().1, "E-AUTH-STEPUP");
@@ -3484,7 +3538,7 @@ async fn retry_needs_stepup() {
 	assert_eq!(nav.retry(&ctx, uid).await.unwrap_err().parts().1, "E-AUTH-STEPUP-IMPOSSIBLE");
 
 	// Past the gate nothing is filed yet, so it queues the invoice's `NAV_REPORT`.
-	for ctx in [tenant_admin(), Ctx::system("test").with_org(ORG)] {
+	for ctx in [org_admin(), Ctx::system("test").with_org(ORG)] {
 		assert!(nav.retry(&ctx, uid).await.unwrap().is_none());
 	}
 }
@@ -3493,10 +3547,10 @@ async fn retry_needs_stepup() {
 async fn go_live_flips_test_mode_once_connected_and_is_idempotent() {
 	let db = TmpDb::new("live-flip");
 	let (app, store) = setup(&db).await;
-	test_tenant(&store, true).await;
+	test_org_seller(&store, true).await;
 	// Connected as `auth::connected` reads it: a login and all three secrets at the org.
-	sqlx::query("UPDATE sellers SET nav_login = 'tenantuser' WHERE id = ?")
-		.bind(TENANT)
+	sqlx::query("UPDATE sellers SET nav_login = 'orguser' WHERE id = ?")
+		.bind(ORG_SELLER)
 		.execute(store.write_pool())
 		.await
 		.unwrap();
@@ -3504,10 +3558,10 @@ async fn go_live_flips_test_mode_once_connected_and_is_idempotent() {
 		app.secrets.set_at(ORG, key, b"x", None).await.unwrap();
 	}
 
-	let nav = Nav::new(app);
-	nav.go_live(&tenant_admin()).await.unwrap();
+	let nav = Nav::from_app(&app).unwrap();
+	nav.go_live(&org_admin()).await.unwrap();
 	assert!(!test_mode_of(&store).await);
-	nav.go_live(&tenant_admin()).await.unwrap();
+	nav.go_live(&org_admin()).await.unwrap();
 	assert!(!test_mode_of(&store).await);
 }
 
@@ -3535,7 +3589,7 @@ async fn a_rejected_row_refiles_solo_and_an_unsettled_one_keeps_its_poll() {
 		.await
 		.unwrap();
 
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	let ctx = Ctx::system("test").with_org(ORG);
 	nav.retry(&ctx, unsettled.uid.as_str()).await.unwrap();
 	assert_eq!(enqueued(&store, "NAV_POLL").await, 1, "its batch's poll, not a refile");
@@ -3580,7 +3634,7 @@ async fn filing_archives_keeps_the_rejected_exchange_after_a_retry() {
 	server.reset().await;
 	mock(&server, "tokenExchange", 200, token_reply()).await;
 	mock(&server, "manageInvoice", 200, manage_ok_reply().replace("TX-VERDICT", "TX-2")).await;
-	let nav = Nav::new(app.clone());
+	let nav = Nav::from_app(&app).unwrap();
 	let ctx = Ctx::system("test").with_org(ORG);
 	nav.retry(&ctx, uid).await.unwrap();
 	file(&app, &store, &store, invoice.id).await.unwrap();

@@ -78,7 +78,7 @@ pub async fn create(
 	ctx: Ctx,
 	Json(req): Json<Mint>,
 ) -> ClResult<(StatusCode, Json<MintedKey>)> {
-	let key = Auth::new(app)
+	let key = Auth::from_app(&app)?
 		.create_api_key(&ctx, &req.name, &req.scopes, req.expires_at)
 		.await?;
 	Ok((StatusCode::CREATED, Json(key)))
@@ -86,12 +86,12 @@ pub async fn create(
 
 /// `GET /api/api-keys` — the organisation's live keys.
 pub async fn list(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Items<ApiKeyView>>> {
-	Ok(Json(Items { items: Auth::new(app).list_api_keys(&ctx).await? }))
+	Ok(Json(Items { items: Auth::from_app(&app)?.list_api_keys(&ctx).await? }))
 }
 
 /// `GET /api/api-keys/scopes`
 pub async fn scopes(State(app): State<App>, ctx: Ctx) -> ClResult<Json<RegisteredScopes>> {
-	Ok(Json(RegisteredScopes { prefixes: Auth::new(app).api_key_scopes(&ctx).await? }))
+	Ok(Json(RegisteredScopes { prefixes: Auth::from_app(&app)?.api_key_scopes(&ctx).await? }))
 }
 
 /// `PATCH /api/api-keys/{uid}` — rename. No step-up: it grants nothing.
@@ -101,7 +101,7 @@ pub async fn rename(
 	UriPath(uid): UriPath<String>,
 	Json(req): Json<Rename>,
 ) -> ClResult<StatusCode> {
-	Auth::new(app).rename_api_key(&ctx, &uid, &req.name).await?;
+	Auth::from_app(&app)?.rename_api_key(&ctx, &uid, &req.name).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -112,7 +112,7 @@ pub async fn revoke(
 	ctx: Ctx,
 	UriPath(uid): UriPath<String>,
 ) -> ClResult<StatusCode> {
-	Auth::new(app).revoke_api_key(&ctx, &uid).await?;
+	Auth::from_app(&app)?.revoke_api_key(&ctx, &uid).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 

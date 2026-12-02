@@ -165,7 +165,7 @@ impl Bookings {
 		};
 		let booked = store.by_checkout(org_id, &claim).await?;
 
-		let drafted = Invoices::new(self.app.clone())
+		let drafted = Invoices::from_app(&self.app)?
 			.draft(
 				&sys,
 				&NewDraft {
@@ -207,7 +207,7 @@ impl Bookings {
 		let redirect_url = self.start_payment(ctx, &invoice, &claim, provider).await;
 		// Re-read: a started payment locks the draft to `PENDING`, so the copy above is a status
 		// behind and the page it lands on would offer to edit a frozen invoice.
-		let invoice = Invoices::new(self.app.clone()).invoice(ctx, invoice.uid.as_str()).await?;
+		let invoice = Invoices::from_app(&self.app)?.invoice(ctx, invoice.uid.as_str()).await?;
 		Ok(Some(Checkout { invoice, redirect_url }))
 	}
 
@@ -216,7 +216,7 @@ impl Bookings {
 		let unknown = || {
 			Error::coded(
 				mintworks_core::error::StatusCode::BAD_REQUEST,
-				"E-PAY-PROVIDER",
+				mintworks_billing::E_PROVIDER,
 				"unknown payment provider",
 			)
 		};
@@ -230,7 +230,7 @@ impl Bookings {
 	/// `require_stepup` exempts `Actor::System`, which is what keeps a password prompt off the
 	/// customer's path.
 	async fn issue_as_system(&self, ctx: &Ctx, uid: &str) -> ClResult<Invoice> {
-		Invoices::new(self.app.clone())
+		Invoices::from_app(&self.app)?
 			.issue(&ctx.clone().as_system("checkout"), uid)
 			.await
 	}
@@ -248,20 +248,27 @@ impl Bookings {
 		provider: Option<String>,
 	) -> Option<String> {
 		let provider = provider?;
-		let started = mintworks_billing::allocate::start(
-			&self.app,
-			ctx,
-			&invoice.uid,
-			StartRequest {
-				provider,
-				// The checkout claim again: `payments.request_id` is UNIQUE, so a retried
-				// checkout reuses its payment rather than opening a second one at the gateway.
-				request_id: Some(claim.to_owned()),
-				return_url: format!("{}/invoices/{}", self.app.config.base_url, invoice.uid),
-				locale: None,
-			},
-		)
-		.await;
+		let billing = match mintworks_billing::Billing::from_app(&self.app) {
+			Ok(b) => b,
+			Err(e) => {
+				tracing::warn!(error = %e, "the gateway payment could not be started");
+				return None;
+			}
+		};
+		let started = billing
+			.start(
+				ctx,
+				&invoice.uid,
+				StartRequest {
+					provider,
+					// The checkout claim again: `payments.request_id` is UNIQUE, so a retried
+					// checkout reuses its payment rather than opening a second one at the gateway.
+					request_id: Some(claim.to_owned()),
+					return_url: format!("{}/invoices/{}", self.app.config.base_url, invoice.uid),
+					locale: None,
+				},
+			)
+			.await;
 		match started {
 			Ok((_, redirect_url)) => redirect_url,
 			Err(e) => {
@@ -288,8 +295,11 @@ impl Bookings {
 		let invoice_uid = InvoiceId::parse(uid)?;
 		// `refresh_invoice` re-asks the gateway about every live row, so these statuses are
 		// fresh: this read *is* the "has it really finished?" check.
-		for p in mintworks_billing::allocate::refresh_invoice(&self.app, ctx, &invoice_uid).await? {
-			if mintworks_billing::allocate::LIVE.contains(&p.status) {
+		for p in mintworks_billing::Billing::from_app(&self.app)?
+			.refresh_invoice(ctx, &invoice_uid)
+			.await?
+		{
+			if mintworks_billing::LIVE.contains(&p.status) {
 				return Err(Error::coded(
 					mintworks_core::error::StatusCode::CONFLICT,
 					"E-BOOK-PAYMENT-LIVE",
@@ -297,7 +307,7 @@ impl Bookings {
 				));
 			}
 		}
-		let invoices = Invoices::new(self.app.clone());
+		let invoices = Invoices::from_app(&self.app)?;
 		invoices
 			.patch(
 				// Escalated: `patch`'s gate is the seller's org, which the customer is not in.
@@ -327,9 +337,12 @@ impl Bookings {
 		let bstore = mintworks_billing::store::store(&self.app)?;
 		// `refresh_invoice` rather than the store: it re-asks the gateway, so a payment that
 		// settled while nobody was looking is already terminal here.
-		for p in mintworks_billing::allocate::refresh_invoice(&self.app, ctx, &invoice_uid).await? {
+		for p in mintworks_billing::Billing::from_app(&self.app)?
+			.refresh_invoice(ctx, &invoice_uid)
+			.await?
+		{
 			let moved = bstore.allocations(p.id).await?.iter().any(|a| a.amount.0 != 0);
-			if mintworks_billing::allocate::LIVE.contains(&p.status) || moved {
+			if mintworks_billing::LIVE.contains(&p.status) || moved {
 				return Err(Error::coded(
 					mintworks_core::error::StatusCode::CONFLICT,
 					"E-BOOK-PAYMENT-OPEN",
@@ -338,7 +351,7 @@ impl Bookings {
 			}
 		}
 		// Escalated: `delete_draft`'s gate is the seller's org, which the customer is not in.
-		Invoices::new(self.app.clone())
+		Invoices::from_app(&self.app)?
 			.delete_draft(&ctx.clone().as_system("checkout"), uid)
 			.await?;
 		self.store()?.release(org_id, uid).await?;

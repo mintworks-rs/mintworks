@@ -18,9 +18,9 @@ use mintworks_core::ids::AccountId;
 use serde_json::{Value, json};
 
 pub mod ids;
-pub mod routes;
-pub mod service;
-pub mod store;
+mod routes;
+mod service;
+mod store;
 
 pub use routes::routes;
 pub use service::{
@@ -63,7 +63,7 @@ impl EntitlementDef {
 }
 
 /// The declared keys, read back from `app.extensions`. Absent means nothing is declared, so
-/// every key is `E-ENT-UNKNOWN`.
+/// every key is `E-ENTITLE-UNKNOWN`.
 #[derive(Clone, Debug, Default)]
 pub struct EntitlementRegistry(Arc<BTreeMap<String, Kind>>);
 
@@ -81,12 +81,20 @@ impl EntitlementRegistry {
 	}
 }
 
+/// What [`install`] takes: the declared entitlements.
+#[derive(Default)]
+pub struct EntitleConfig {
+	pub defs: Vec<EntitlementDef>,
+}
+
 /// Registers the declarations, the seat export hook and the `MembershipRemoved` seat release.
 /// The store is registered separately, as
 /// `.extension(Arc::new(store) as Arc<dyn EntitleStore>)`, like every other feature crate's.
-pub fn install(builder: AppBuilder, defs: impl IntoIterator<Item = EntitlementDef>) -> AppBuilder {
+pub fn install(builder: AppBuilder, cfg: EntitleConfig) -> AppBuilder {
 	builder
-		.extension(EntitlementRegistry::new(defs))
+		// Scoped inside: `/api/entitlements` as `entitlements`, the operator routes not at all.
+		.bundle("entitle", routes::routes)
+		.extension(EntitlementRegistry::new(cfg.defs))
 		.id_prefix(ids::GrantId::PREFIX, "mintworks-entitle")
 		.hook::<AccountExport, _, _>(|app, _, input: ExportInput| async move {
 			input.section("seats", export_seats(&app, &input.account).await?)

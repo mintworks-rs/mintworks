@@ -6,10 +6,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use mintworks_agent::{
-	Agent,
-	store::{NewMessage, ThreadStore},
-};
+use mintworks_agent::{Agent, NewMessage, ThreadStore};
 use mintworks_appdb_sqlite::{AGENT, SqliteAppDb};
 use mintworks_auth::store::{Account, AuthStore, NewAccount, Org};
 use mintworks_core::{App, Ctx, Error, config::Config};
@@ -53,6 +50,8 @@ async fn app(db: &TmpDb) -> (App, Arc<SqliteStore>, Arc<dyn ThreadStore>) {
 		.store(core.clone() as Arc<dyn mintworks_core::store::CoreStore>)
 		.extension(core.clone() as Arc<dyn AuthStore>)
 		.extension(threads.clone())
+		.extension(mintworks_agent::RunPool::default())
+		.extension(core.clone() as Arc<dyn mintworks_agent::AgentRunStore>)
 		.build()
 		.await
 		.unwrap();
@@ -76,7 +75,7 @@ async fn threads_are_newest_first_and_confined_to_the_org() {
 	let db = TmpDb::new("threads");
 	let (app, core, _) = app(&db).await;
 	let (a, b) = (account(&core, "a@e.st").await, account(&core, "b@e.st").await);
-	let agent = Agent::new(app);
+	let agent = Agent::from_app(&app).unwrap();
 
 	let first = agent.create_thread(&a, Some("s"), Some("first")).await.unwrap();
 	let second = agent.create_thread(&a, None, None).await.unwrap();
@@ -91,7 +90,7 @@ async fn another_orgs_messages_are_notfound() {
 	let db = TmpDb::new("messages");
 	let (app, core, threads) = app(&db).await;
 	let (a, b) = (account(&core, "a@e.st").await, account(&core, "b@e.st").await);
-	let agent = Agent::new(app);
+	let agent = Agent::from_app(&app).unwrap();
 
 	let t = agent.create_thread(&a, None, None).await.unwrap();
 	let msg = NewMessage { role: "user", content: "hi", tool_calls: None, tool_call_id: None };
@@ -103,6 +102,18 @@ async fn another_orgs_messages_are_notfound() {
 	assert!(matches!(err, Error::NotFound), "{err:?}");
 	let err = agent.messages(&a, "thr_nope").await.unwrap_err();
 	assert!(matches!(err, Error::NotFound), "{err:?}");
+}
+
+#[tokio::test]
+async fn an_escalated_orgless_ctx_is_not_unconfined() {
+	let db = TmpDb::new("escalated");
+	let (app, core, _) = app(&db).await;
+	let a = account(&core, "a@e.st").await;
+	let agent = Agent::from_app(&app).unwrap();
+
+	let t = agent.create_thread(&a, None, None).await.unwrap();
+	let esc = Ctx::public("x").as_system("s");
+	assert!(agent.messages(&esc, t.uid.as_str()).await.is_err());
 }
 
 // vim: ts=4

@@ -77,7 +77,7 @@ pub async fn register(
 	Json(req): Json<Request>,
 ) -> ClResult<StatusCode> {
 	let ctx = Ctx::public("auth.register").with_ip(ip);
-	Auth::new(app)
+	Auth::from_app(&app)?
 		.register(
 			&ctx,
 			&Registration {
@@ -212,7 +212,7 @@ pub async fn hash_password(password: String) -> ClResult<String> {
 }
 
 /// A BCP-47-shaped tag we are willing to put in a filename: two ASCII letters, optionally
-/// `-` plus two more. Nothing here can traverse out of `email.template_dir`.
+/// `-` plus two more. Nothing here can traverse out of a template dir.
 pub fn is_locale(s: &str) -> bool {
 	let (lang, region) = s.split_once('-').map_or((s, None), |(l, r)| (l, Some(r)));
 	let two_alpha = |v: &str| v.len() == 2 && v.bytes().all(|b| b.is_ascii_alphabetic());

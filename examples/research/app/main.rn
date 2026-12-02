@@ -17,8 +17,8 @@ const TOOLS = ["web_search", "fetch", "memory_search", "memory_read", "memory_li
 
 pub fn main(app) {
 	// `email.*` is `.required()`; a suite has no `.env`, and the harness sends no mail.
-	app.test_default("email.from", "noreply@research.test");
-	app.test_default("email.smtp.host", "localhost");
+	app.test_setting("email.from", "noreply@research.test");
+	app.test_setting("email.smtp.host", "localhost");
 
 	app.feature("llm");
 	app.setting_default("llm.base_url.deepseek", "https://api.deepseek.com");
@@ -28,8 +28,8 @@ pub fn main(app) {
 	// $0.006 cache-hit in per 1M at the peak rate, which is also the ceiling; at 0.8807 EUR/USD,
 	// rounded up.
 	app.setting_default("llm.price.deepseek:deepseek-flash", "265000,1060000,5300");
-	app.test_default("llm.kind.fake", "fake");
-	app.test_default("llm.profile.research", "fake:demo");
+	app.test_setting("llm.kind.fake", "fake");
+	app.test_setting("llm.profile.research", "fake:demo");
 
 	app.feature("memory");
 	app.feature("agent");
@@ -38,15 +38,29 @@ pub fn main(app) {
 	// `search.provider`/`search.fetcher` already have mintworks defaults, so a second plain
 	// default would fail the boot: the live provider is `.env`'s `SEARCH_PROVIDER=jina`.
 	app.feature("search");
-	app.test_default("search.provider", "fake");
-	app.test_default("search.fetcher", "fake");
+	app.test_setting("search.provider", "fake");
+	app.test_setting("search.fetcher", "fake");
 
 	app.feature("pdf");
 	app.mount("pdf.documents");
 
-	// The prefix carries no underscore — `objects::create` appends one.
-	app.object_type("project", #{ prefix: "prj" });
-	app.object_type("thread.project", #{ paths: ["$.project"] }); // keyed by thread uid
+	// The wire uid of a project is `prj_<id>`. SQL is SQLite's dialect (`?` placeholders).
+	app.table("project", #{
+		cols: #{
+			id:     "INTEGER PRIMARY KEY",
+			org_id: "INTEGER NOT NULL",
+			name:   "TEXT NOT NULL",
+		},
+		indexes: [["org_id"]],
+	});
+	app.table("thread_project", #{
+		cols: #{
+			thread_uid: "TEXT PRIMARY KEY",
+			org_id:     "INTEGER NOT NULL",
+			project_id: "INTEGER NOT NULL",
+		},
+		indexes: [["org_id"]],
+	});
 
 	app.post("/api/app/projects", project_create);
 	app.get("/api/app/projects", projects_list);
@@ -101,11 +115,11 @@ fn run_spec(input, project) {
 		p => {
 			spaces.push(#{
 				key: `project:${p.uid}`,
-				about: `Working notes for the project "${p.body.name}": findings, sources, open questions. The default place to save.`,
+				about: `Working notes for the project "${p.name}": findings, sources, open questions. The default place to save.`,
 			});
 			spaces.push(#{
 				key: `reports:${p.uid}`,
-				about: `Finished reports for the project "${p.body.name}", built from its notes. Write here only when the user asks for a report or summary document.`,
+				about: `Finished reports for the project "${p.name}", built from its notes. Write here only when the user asks for a report or summary document.`,
 			});
 		}
 	}
@@ -126,26 +140,66 @@ pub async fn project_create(ctx, req) {
 	if name == "" {
 		return Err(err::validation("name must not be blank"));
 	}
-	let p = objects::create(ctx, "project", #{ name }).await?;
-	resp::created(#{ uid: p.uid, name: p.body.name })
+	let args = [db::org(ctx)?, name];
+	// `RETURNING` through `db::query` needs `tx::run`.
+	let p = tx::run(ctx, async |ctx| {
+		let rows = db::query(ctx, "INSERT INTO project (org_id, name) VALUES (?, ?) RETURNING id, name",
+			args).await?;
+		project_view(rows[0])
+	}).await?;
+	resp::created(p)
 }
 
 pub async fn projects_list(ctx, req) {
-	// No paging past 100 projects; pass `nextCursor` through if an org outgrows it.
+	// No paging past 100 projects; page on `id` if an org outgrows it.
 	let out = [];
-	for p in objects::list(ctx, "project", (), 100).await?.items {
-		out.push(#{ uid: p.uid, name: p.body.name });
+	for r in db::query(ctx, "SELECT id, name FROM project WHERE org_id = ? ORDER BY id DESC LIMIT 100",
+		[db::org(ctx)?]).await? {
+		out.push(project_view(r));
 	}
 	Ok(out)
 }
 
-/// The project object a thread belongs to, or `()`. `objects::get` answers `()` for a key this
-/// org does not have.
-async fn thread_project(ctx, thread) {
-	match objects::get(ctx, "thread.project", `${thread}`).await? {
-		() => Ok(()),
-		o => objects::get(ctx, "project", `${o.body.project}`).await,
+/// `{uid, name}` for a `project` row.
+fn project_view(r) {
+	#{ uid: `prj_${r.id}`, name: r.name }
+}
+
+/// `prj_<id>` → the id, or `()` for anything else.
+fn project_id(uid) {
+	let s = `${uid}`;
+	if !s.starts_with("prj_") {
+		return ();
 	}
+	match s[4..].parse::<i64>() {
+		Ok(n) => n,
+		Err(_) => (),
+	}
+}
+
+/// `{uid, name}` of this org's project `uid`, or `()` — another org's included.
+async fn project_get(ctx, uid) {
+	let id = match project_id(uid) {
+		() => return Ok(()),
+		id => id,
+	};
+	let rows = db::query(ctx, "SELECT id, name FROM project WHERE org_id = ? AND id = ?",
+		[db::org(ctx)?, id]).await?;
+	if rows.is_empty() {
+		return Ok(());
+	}
+	Ok(project_view(rows[0]))
+}
+
+/// The project a thread belongs to, or `()`.
+async fn thread_project(ctx, thread) {
+	let rows = db::query(ctx, "SELECT p.id, p.name FROM thread_project t
+		JOIN project p ON p.id = t.project_id AND p.org_id = t.org_id
+		WHERE t.org_id = ? AND t.thread_uid = ?", [db::org(ctx)?, `${thread}`]).await?;
+	if rows.is_empty() {
+		return Ok(());
+	}
+	Ok(project_view(rows[0]))
 }
 
 /// `global`, a `prj_…` uid (its notes) or `reports-prj_…` (its reports) → the space key. Another
@@ -160,7 +214,7 @@ async fn space_key(ctx, id) {
 	} else {
 		("project", id)
 	};
-	match objects::get(ctx, "project", `${uid}`).await? {
+	match project_get(ctx, `${uid}`).await? {
 		() => Err(err::not_found()),
 		_ => Ok(`${kind}:${uid}`),
 	}
@@ -179,7 +233,7 @@ pub async fn thread_create(ctx, req) {
 	};
 	let project = match uid {
 		() => (),
-		uid => match objects::get(ctx, "project", `${uid}`).await? {
+		uid => match project_get(ctx, `${uid}`).await? {
 			() => return Err(err::not_found()),
 			p => p,
 		},
@@ -193,7 +247,8 @@ pub async fn thread_create(ctx, req) {
 	match project {
 		() => {}
 		p => {
-			objects::put(ctx, "thread.project", `${thread}`, #{ project: `${p.uid}` }).await?;
+			db::exec(ctx, "INSERT INTO thread_project (thread_uid, org_id, project_id) VALUES (?, ?, ?)",
+				[`${thread}`, db::org(ctx)?, project_id(p.uid)]).await?;
 		}
 	}
 	let run = agent::start(ctx, `${thread}`, run_spec(question, project)).await?;
@@ -210,12 +265,16 @@ pub async fn run_start(ctx, req) {
 
 /// Each thread carries its `project` uid, or null.
 pub async fn threads_list(ctx, req) {
+	let links = #{};
+	for r in db::query(ctx, "SELECT thread_uid, project_id FROM thread_project WHERE org_id = ?",
+		[db::org(ctx)?]).await? {
+		links.insert(`${r.thread_uid}`, `prj_${r.project_id}`);
+	}
 	let out = [];
-	// One lookup per thread; `objects::query` on `$.project` if lists grow long.
 	for t in agent::threads(ctx).await? {
-		let project = match objects::get(ctx, "thread.project", `${t.uid}`).await? {
-			() => (),
-			o => o.body.project,
+		let project = match links.get(`${t.uid}`) {
+			Some(p) => p,
+			None => (),
 		};
 		t.insert("project", project);
 		out.push(t);

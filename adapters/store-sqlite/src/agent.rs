@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use mintworks_agent::ids::{RunId, ThreadId};
-use mintworks_agent::store::{AgentRunStore, EventKind, NewRun, Run, RunEvent, RunStatus};
+use mintworks_agent::{AgentRunStore, EventKind, NewRun, Run, RunEvent, RunStatus};
 use mintworks_core::prelude::*;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;

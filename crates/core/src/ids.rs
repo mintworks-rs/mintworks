@@ -125,9 +125,39 @@ pub(crate) const CORE_PREFIXES: &[&str] = &[
 	BlobId::PREFIX,
 ];
 
+/// Mint `<prefix><ULID>` for an id type no crate declares — an application's own table.
+///
+/// The prefix is 1–8 lowercase ASCII letters or digits, starting with a letter, then `_`, and
+/// not one of core's own. `App` keeps no prefix registry after `build`, so a clash with a feature
+/// crate's prefix is not detected here.
+///
+/// # Errors
+/// `E-CORE-VALIDATION` for a prefix outside that rule.
+pub fn new(prefix: &str) -> Result<String, crate::error::Error> {
+	let body = prefix.strip_suffix('_').unwrap_or_default();
+	let well_formed = (1..=8).contains(&body.len())
+		&& body.starts_with(|c: char| c.is_ascii_lowercase())
+		&& body.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+	if !well_formed || CORE_PREFIXES.contains(&prefix) {
+		return Err(crate::error::Error::validation(format!(
+			"'{prefix}' is not an application id prefix (1-8 lowercase letters or digits, then '_')"
+		)));
+	}
+	Ok(format!("{prefix}{}", __private::ulid::Ulid::generate()))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn new_mints_an_app_prefix_and_refuses_core_and_malformed_ones() {
+		let id = new("sub_").unwrap();
+		assert!(id.starts_with("sub_") && id.len() == 4 + 26);
+		for bad in ["org_", "sub", "_", "Sub_", "1x_", "toolongpfx_", "a-b_"] {
+			assert!(new(bad).is_err(), "{bad}");
+		}
+	}
 
 	#[test]
 	fn parse_checks_prefix_and_body() {

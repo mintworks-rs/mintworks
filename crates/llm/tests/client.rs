@@ -298,7 +298,7 @@ async fn falls_back_on_5xx_and_honours_prefer() {
 		],
 	)
 	.await;
-	let llm = Llm::new(app.clone());
+	let llm = Llm::from_app(&app).unwrap();
 	let ctx = mintworks_core::Ctx::system("test");
 	let spec = CallSpec { role: "writer".into(), request: ask("hello"), ..Default::default() };
 
@@ -318,7 +318,8 @@ async fn fake_kind_uses_the_shared_queue() {
 	set(&app, &[("llm.kind.f", "fake"), ("llm.profile.extract", "f:any")]).await;
 	app.extensions.get::<LlmState>().unwrap().fake_queue().push(Canned::text("ok"));
 	let spec = CallSpec { role: "extract".into(), request: ask("x"), ..Default::default() };
-	let done = Llm::new(app.clone())
+	let done = Llm::from_app(&app)
+		.unwrap()
 		.complete(&mintworks_core::Ctx::system("test"), &spec)
 		.await
 		.unwrap();
@@ -351,13 +352,13 @@ async fn ledger_records_each_attempt_and_budget_refuses() {
 	mintworks_spend::set_budget(&app, "project:p1", 1).await.unwrap();
 
 	q.push(Canned::text("abcd"));
-	Llm::new(app.clone()).complete(&ctx, &spec).await.unwrap();
+	Llm::from_app(&app).unwrap().complete(&ctx, &spec).await.unwrap();
 	// Fake usage is chars/4 rounded up; 1 EUR in and 2 EUR out per 1M tokens.
 	let spent = store.usage_cost_for_subject("project:p1").await.unwrap();
 	assert!(spent >= 1, "the completed call was recorded: {spent}");
 
 	q.push(Canned::text("never"));
-	let err = Llm::new(app.clone()).complete(&ctx, &spec).await.unwrap_err();
+	let err = Llm::from_app(&app).unwrap().complete(&ctx, &spec).await.unwrap_err();
 	assert_eq!(err.parts().1, mintworks_spend::E_BUDGET);
 	assert_eq!(q.len(), 1, "the refused call reached no provider");
 }
@@ -392,7 +393,8 @@ async fn dropped_stream_is_billed_by_estimate() {
 		subject: Some("s".into()),
 		..Default::default()
 	};
-	let mut stream = Llm::new(app.clone())
+	let mut stream = Llm::from_app(&app)
+		.unwrap()
 		.stream(&mintworks_core::Ctx::system("test"), &spec)
 		.await
 		.unwrap();
@@ -426,7 +428,8 @@ async fn stream_without_usage_reports_estimated_used() {
 	)
 	.await;
 	let spec = CallSpec { role: "writer".into(), request: ask("hello"), ..Default::default() };
-	let mut stream = Llm::new(app.clone())
+	let mut stream = Llm::from_app(&app)
+		.unwrap()
 		.stream(&mintworks_core::Ctx::system("test"), &spec)
 		.await
 		.unwrap();
@@ -440,11 +443,12 @@ async fn unconfigured_role_is_config_error() {
 	let db = TmpDb::new("noprofile");
 	let app = app(&db).await;
 	let spec = CallSpec { role: "writer".into(), request: ask("x"), ..Default::default() };
-	let err = Llm::new(app)
+	let err = Llm::from_app(&app)
+		.unwrap()
 		.complete(&mintworks_core::Ctx::system("test"), &spec)
 		.await
 		.unwrap_err();
-	assert_eq!(err.parts().1, mintworks_llm::service::E_CONFIG);
+	assert_eq!(err.parts().1, mintworks_llm::E_CONFIG);
 }
 
 // vim: ts=4

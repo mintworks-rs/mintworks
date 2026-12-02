@@ -8,49 +8,49 @@
 //! and its number is allocated inside the issue transaction, so `issue` is the last write.
 
 pub async fn inv_draft(ctx, req) {
-	resp::created(invoices::draft(ctx, new_draft(req.body)?).await?)
+	resp::created(invoice::draft(ctx, new_draft(req.body)?).await?)
 }
 
 /// The binding picks `partyUid`, `currency`, `paymentMethod`, `fulfilmentDate`, `dueDate`,
 /// `seriesCode` and `notes` out of the body itself, so there is nothing to reshape here.
 pub async fn inv_patch(ctx, req) {
-	invoices::patch(ctx, req.path.uid, req.body).await?
+	invoice::patch(ctx, req.path.uid, req.body).await?
 }
 
 pub async fn inv_series(ctx, req) {
-	invoices::series(ctx).await?
+	invoice::series(ctx).await?
 }
 
 /// The expected number and dates; nothing is reserved.
 pub async fn inv_plan(ctx, req) {
-	invoices::issue_plan(ctx, req.path.uid).await?
+	invoice::issue_plan(ctx, req.path.uid).await?
 }
 
 pub async fn inv_delete(ctx, req) {
-	invoices::delete_draft(ctx, req.path.uid).await?;
+	invoice::delete_draft(ctx, req.path.uid).await?;
 	resp::no_content()
 }
 
 /// `invoice.on_delete`: a draft flagged `keepDraft` is refused until the flag is cleared.
 pub async fn inv_on_delete(ctx, input) {
-	let inv = invoices::invoice(ctx, input.invoice).await?;
+	let inv = invoice::invoice(ctx, input.invoice).await?;
 	if inv.keepDraft {
-		return Err(err::app(409, "E-APP-DRAFT-KEPT", "clear keepDraft before deleting")?);
+		return Err(err::app(409, "E-APP-DRAFT-KEPT", "clear keepDraft before deleting"));
 	}
 	Ok(())
 }
 
 pub async fn inv_add_line(ctx, req) {
-	invoices::add_line(ctx, req.path.uid, to_line(req.body)?).await?
+	invoice::add_line(ctx, req.path.uid, to_line(req.body)?).await?
 }
 
 pub async fn inv_edit_line(ctx, req) {
 	let patch = line_patch(req.body)?;
-	invoices::edit_line(ctx, req.path.uid, line_no(req.path.lineNo)?, patch).await?
+	invoice::edit_line(ctx, req.path.uid, line_no(req.path.lineNo)?, patch).await?
 }
 
 pub async fn inv_remove_line(ctx, req) {
-	invoices::remove_line(ctx, req.path.uid, line_no(req.path.lineNo)?).await?
+	invoice::remove_line(ctx, req.path.uid, line_no(req.path.lineNo)?).await?
 }
 
 pub async fn inv_summary(ctx, req) {
@@ -62,20 +62,20 @@ pub async fn inv_summary(ctx, req) {
 		// The binding reads `()` as its own default of 12.
 		None => (),
 	};
-	invoices::summary(ctx, months).await?
+	invoice::summary(ctx, months).await?
 }
 
 pub async fn inv_issue(ctx, req) {
-	invoices::issue(ctx, req.path.uid).await?
+	invoice::issue(ctx, req.path.uid).await?
 }
 
-/// Draft, then issue. Not in `tx::with`: an EU buyer's VIES check is an outbound call, refused
+/// Draft, then issue. Not in `tx::run`: an EU buyer's VIES check is an outbound call, refused
 /// with `E-CORE-REMOTE-IN-TX` while the block holds the writer. A failed issue leaves a visible
 /// draft, as `Invoices::issue_now` does.
 pub async fn inv_issue_now(ctx, req) {
 	let d = new_draft(req.body)?;
-	let inv = invoices::draft(ctx, d).await?;
-	resp::created(invoices::issue(ctx, inv.uid).await?)
+	let inv = invoice::draft(ctx, d).await?;
+	resp::created(invoice::issue(ctx, inv.uid).await?)
 }
 
 /// The wire shape of a draft, with the two host types minted: `qty` and `unitPrice` have to

@@ -2,7 +2,7 @@
 //! The framework error type and the single HTTP error envelope.
 //!
 //! Every non-2xx response is `{"error": {"errCode": "…", "errStr": "…"}}`, with an optional
-//! `fields` member on field-level validation failures. `errCode` is stable and machine-readable;
+//! `fields` member (field -> code) on field-level failures. `errCode` is stable and machine-readable;
 //! `errStr` is prose in the request's locale and may change freely.
 //!
 //! 5xx errors log their detail and never expose it: the response carries a generic `errStr`
@@ -87,22 +87,29 @@ pub enum Error {
 	#[error("{0}")]
 	Internal(String),
 	/// An `errCode` outside the `E-CORE-*` namespace, raised by a feature crate.
-	/// `mintworks-core` cannot enumerate `E-AUTH-*`, `E-INV-*`, `E-PAY-*` or `E-NAV-*` without
+	/// `mintworks-core` cannot enumerate `E-AUTH-*`, `E-INV-*`, `E-BILLING-*` or `E-NAV-*` without
 	/// depending on the crates that own them, and dependencies point inward only.
+	/// `field` names the offending input; it reaches the envelope as `fields: {field: code}`.
 	#[error("{msg}")]
-	Coded { status: StatusCode, code: &'static str, msg: String, retry: Retry },
+	Coded {
+		status: StatusCode,
+		code: &'static str,
+		msg: String,
+		retry: Retry,
+		field: Option<String>,
+	},
 }
 
 impl Error {
 	/// Raise a feature crate's own `errCode`.
 	pub fn coded(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
-		Self::Coded { status, code, msg: msg.into(), retry: Retry::Never }
+		Self::Coded { status, code, msg: msg.into(), retry: Retry::Never, field: None }
 	}
 
 	/// Raise a feature crate's own `errCode` for a transport-shaped failure: the upstream was
 	/// momentarily not there, and sending the same request again is worth doing.
 	pub fn coded_retry(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
-		Self::Coded { status, code, msg: msg.into(), retry: Retry::Backoff }
+		Self::Coded { status, code, msg: msg.into(), retry: Retry::Backoff, field: None }
 	}
 
 	pub fn validation(msg: impl Into<String>) -> Self {
@@ -251,7 +258,11 @@ impl IntoResponse for Error {
 		let (status, err_code) = self.parts();
 		let retry_after = self.retry_after();
 		let fields = match &self {
+			_ if status.is_server_error() => None,
 			Self::ValidationFields(_, f) => Some(f.clone()),
+			Self::Coded { code, field: Some(f), .. } => {
+				Some(FieldErrors::from([(f.clone(), *code)]))
+			}
 			_ => None,
 		};
 		// 5xx detail is logged, never returned, with no exemption: `Unavailable` and `Timeout`
@@ -383,6 +394,21 @@ mod tests {
 		let res =
 			Error::coded(StatusCode::UNAUTHORIZED, "E-AUTH-CREDENTIALS", "nope").into_response();
 		assert_eq!(res.extensions().get::<ErrCode>().unwrap().0, "E-AUTH-CREDENTIALS");
+	}
+
+	#[tokio::test]
+	async fn a_coded_field_reaches_the_envelope_but_not_on_5xx() {
+		let field = |status| Error::Coded {
+			status,
+			code: "E-APP-EMAIL",
+			msg: "bad email".into(),
+			retry: Retry::Never,
+			field: Some("email".into()),
+		};
+		let (_, body) = rendered(field(StatusCode::BAD_REQUEST)).await;
+		assert_eq!(body["error"]["fields"], serde_json::json!({"email": "E-APP-EMAIL"}));
+		let (_, body) = rendered(field(StatusCode::INTERNAL_SERVER_ERROR)).await;
+		assert!(body["error"].get("fields").is_none());
 	}
 
 	/// The rendered envelope of one error.

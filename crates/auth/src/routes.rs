@@ -10,7 +10,9 @@ use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::Response;
 use axum::routing::{delete, get, patch, post};
 use mintworks_core::app::App;
-use mintworks_core::auth_mw::{RouteGate, optional_auth, require_auth};
+use mintworks_core::auth_mw::{
+	AppRoles, AuthMode, Requirement, RouteGate, RoutePolicy, require_auth,
+};
 use mintworks_core::prelude::*;
 use mintworks_core::ratelimit::{AUTHENTICATED, scoped_account_mw, scoped_ip_mw};
 use serde_json::{Value, json};
@@ -35,7 +37,7 @@ use crate::{
 /// the request body or behind a ticket, neither of which a layer can read. The per-account half
 /// on login is the `login.email` scope `Auth::login` charges itself.
 pub fn public() -> Router<App> {
-	Router::new()
+	let router = Router::new()
 		.route("/api/auth/logout", post(login::logout))
 		.route(
 			"/api/pow/challenge",
@@ -102,8 +104,8 @@ pub fn public() -> Router<App> {
 		.route(
 			"/api/legal/{kind}",
 			get(consent::legal).layer(from_fn_with_state("legal", scoped_ip_mw)),
-		)
-		.layer(from_fn(optional_auth))
+		);
+	RoutePolicy::new(AuthMode::Optional).apply(router)
 }
 
 /// The routes that need a valid access token.
@@ -128,10 +130,10 @@ pub fn public() -> Router<App> {
 pub fn authenticated() -> Router<App> {
 	// Applied to the gated half only, so a route added to `consent_gated` later is gated by
 	// construction. A path allowlist inside one middleware would have to be kept in step.
-	consent_exempt()
+	let router = consent_exempt()
 		.merge(consent_gated().layer(from_fn(consent::gate)))
-		.layer(from_fn_with_state(AUTHENTICATED, scoped_account_mw))
-		.layer(from_fn(require_auth))
+		.layer(from_fn_with_state(AUTHENTICATED, scoped_account_mw));
+	RoutePolicy::new(AuthMode::Required).apply(router)
 }
 
 /// Applies the consent gate to a router the consumer assembled from another crate's bundles.
@@ -292,12 +294,16 @@ fn consent_gated() -> Router<App> {
 /// Not merged into [`authenticated`]: like `mintworks_invoice::routes::org_services` it is a
 /// separate bundle a deployment chooses to expose, and it is deliberately *not* consent-gated — an
 /// operator suspending a compromised account must not be blocked by an unaccepted ToS.
+///
+/// The `Operator` requirement is a checkpoint in front of the handle's own `require_operator`.
 pub fn operator() -> Router<App> {
-	Router::new()
+	let router = Router::new()
 		.route("/api/admin/accounts/{uid}/status", post(admin_set_status))
 		.route("/api/admin/accounts/{uid}/revoke", post(admin_revoke))
-		.layer(from_fn_with_state(AUTHENTICATED, scoped_account_mw))
-		.layer(from_fn(require_auth))
+		.layer(from_fn_with_state(AUTHENTICATED, scoped_account_mw));
+	RoutePolicy::new(AuthMode::Required)
+		.require(Requirement::Operator)
+		.apply(router)
 }
 
 #[derive(serde::Deserialize)]
@@ -313,7 +319,7 @@ async fn admin_set_status(
 	UriPath(uid): UriPath<String>,
 	Json(body): Json<StatusBody>,
 ) -> ClResult<StatusCode> {
-	crate::service_api::Auth::new(app)
+	crate::service_api::Auth::from_app(&app)?
 		.set_account_status(&ctx, &uid, body.status)
 		.await?;
 	Ok(StatusCode::NO_CONTENT)
@@ -325,7 +331,7 @@ async fn admin_revoke(
 	ctx: mintworks_core::ctx::Ctx,
 	UriPath(uid): UriPath<String>,
 ) -> ClResult<StatusCode> {
-	crate::service_api::Auth::new(app).revoke_tokens(&ctx, &uid).await?;
+	crate::service_api::Auth::from_app(&app)?.revoke_tokens(&ctx, &uid).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -337,7 +343,8 @@ async fn wa_login_challenge(
 	ctx: Option<mintworks_core::ctx::Ctx>,
 ) -> ClResult<Json<Value>> {
 	let ctx = ctx.unwrap_or_else(|| mintworks_core::ctx::Ctx::public("wa.login.challenge"));
-	let (options, blob) = crate::service_api::Auth::new(app).begin_passkey_login(&ctx).await?;
+	let (options, blob) =
+		crate::service_api::Auth::from_app(&app)?.begin_passkey_login(&ctx).await?;
 	Ok(Json(json!({ "options": options, "blob": blob })))
 }
 
@@ -348,7 +355,7 @@ async fn wa_login(
 	Json(body): Json<webauthn::LoginBody>,
 ) -> ClResult<Response> {
 	let ctx = ctx.unwrap_or_else(|| mintworks_core::ctx::Ctx::public("wa.login"));
-	let tokens = crate::service_api::Auth::new(app).passkey_login(&ctx, body).await?;
+	let tokens = crate::service_api::Auth::from_app(&app)?.passkey_login(&ctx, body).await?;
 	token::respond(tokens)
 }
 
@@ -357,8 +364,9 @@ async fn wa_register_challenge(
 	State(app): State<App>,
 	ctx: mintworks_core::ctx::Ctx,
 ) -> ClResult<Json<Value>> {
-	let (options, blob) =
-		crate::service_api::Auth::new(app).begin_passkey_registration(&ctx).await?;
+	let (options, blob) = crate::service_api::Auth::from_app(&app)?
+		.begin_passkey_registration(&ctx)
+		.await?;
 	Ok(Json(json!({ "options": options, "blob": blob })))
 }
 
@@ -370,7 +378,7 @@ async fn wa_register(
 	Json(body): Json<webauthn::RegisterBody>,
 ) -> ClResult<(StatusCode, Json<webauthn::PasskeyView>)> {
 	let user_agent = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok());
-	let view = crate::service_api::Auth::new(app)
+	let view = crate::service_api::Auth::from_app(&app)?
 		.finish_passkey_registration(&ctx, body, user_agent)
 		.await?;
 	Ok((StatusCode::CREATED, Json(view)))
@@ -381,7 +389,7 @@ async fn wa_credentials(
 	State(app): State<App>,
 	ctx: mintworks_core::ctx::Ctx,
 ) -> ClResult<Json<Items<webauthn::PasskeyView>>> {
-	Ok(Json(Items { items: crate::service_api::Auth::new(app).list_passkeys(&ctx).await? }))
+	Ok(Json(Items { items: crate::service_api::Auth::from_app(&app)?.list_passkeys(&ctx).await? }))
 }
 
 /// `PATCH /api/auth/wa/credentials/{credentialId}`
@@ -391,7 +399,7 @@ async fn wa_rename(
 	UriPath(credential_id): UriPath<String>,
 	Json(body): Json<webauthn::RenameBody>,
 ) -> ClResult<StatusCode> {
-	crate::service_api::Auth::new(app)
+	crate::service_api::Auth::from_app(&app)?
 		.rename_passkey(&ctx, &credential_id, &body.name)
 		.await?;
 	Ok(StatusCode::NO_CONTENT)
@@ -403,7 +411,9 @@ async fn wa_remove(
 	ctx: mintworks_core::ctx::Ctx,
 	UriPath(credential_id): UriPath<String>,
 ) -> ClResult<StatusCode> {
-	crate::service_api::Auth::new(app).remove_passkey(&ctx, &credential_id).await?;
+	crate::service_api::Auth::from_app(&app)?
+		.remove_passkey(&ctx, &credential_id)
+		.await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -418,7 +428,7 @@ async fn qr_init(
 ) -> ClResult<Json<qr::InitResponse>> {
 	let ctx = ctx.unwrap_or_else(|| mintworks_core::ctx::Ctx::public("qr.init"));
 	let user_agent = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok());
-	Ok(Json(crate::service_api::Auth::new(app).qr_init(&ctx, user_agent)?))
+	Ok(Json(crate::service_api::Auth::from_app(&app)?.qr_init(&ctx, user_agent)?))
 }
 
 /// `GET /api/auth/qr/{sessionId}/status` — the desktop's long poll. The secret travels in a
@@ -434,7 +444,7 @@ async fn qr_status(
 ) -> ClResult<Response> {
 	let secret = headers.get("x-qr-secret").and_then(|v| v.to_str().ok()).unwrap_or_default();
 	token::respond_qr(
-		crate::service_api::Auth::new(app)
+		crate::service_api::Auth::from_app(&app)?
 			.qr_status(&session_id, secret, q.wait)
 			.await?,
 	)
@@ -448,7 +458,7 @@ async fn qr_details(
 	ctx: mintworks_core::ctx::Ctx,
 	UriPath(session_id): UriPath<String>,
 ) -> ClResult<Json<qr::QrDetails>> {
-	Ok(Json(crate::service_api::Auth::new(app).qr_details(&ctx, &session_id).await?))
+	Ok(Json(crate::service_api::Auth::from_app(&app)?.qr_details(&ctx, &session_id).await?))
 }
 
 /// `POST /api/auth/qr/{sessionId}/respond`
@@ -458,7 +468,7 @@ async fn qr_respond(
 	UriPath(session_id): UriPath<String>,
 	Json(body): Json<qr::QrRespondBody>,
 ) -> ClResult<StatusCode> {
-	crate::service_api::Auth::new(app)
+	crate::service_api::Auth::from_app(&app)?
 		.qr_respond(&ctx, &session_id, body.approved, &body.match_code)
 		.await?;
 	Ok(StatusCode::NO_CONTENT)
@@ -471,6 +481,40 @@ async fn qr_respond(
 /// crate goes through here rather than being generic over the store.
 pub fn store(app: &App) -> ClResult<Arc<dyn AuthStore>> {
 	app.extensions.get::<Arc<dyn AuthStore>>().cloned().ok_or_else(no_store)
+}
+
+/// [`AppRoles`] over this crate's tables, for a [`RoutePolicy`] naming a member or account role.
+pub struct AppRoleCheck;
+
+#[async_trait::async_trait]
+impl AppRoles for AppRoleCheck {
+	async fn member_role(
+		&self,
+		app: &App,
+		ctx: &mintworks_core::ctx::Ctx,
+		name: &str,
+	) -> ClResult<bool> {
+		let org_id = ctx.org()?;
+		let Some(account_id) = ctx.actor.account_id() else { return Ok(false) };
+		let store = store(app)?;
+		let Some(org) = store.org_by_id(org_id).await? else { return Ok(false) };
+		// Direct and accepted only: `app_role` is never inherited.
+		Ok(store.orgs_for_account(account_id).await?.iter().any(|m| {
+			m.uid == org.uid && m.accepted_at.is_some() && m.app_role.as_deref() == Some(name)
+		}))
+	}
+
+	async fn account_role(
+		&self,
+		app: &App,
+		ctx: &mintworks_core::ctx::Ctx,
+		name: &str,
+	) -> ClResult<bool> {
+		let Some(account_id) = ctx.actor.account_id() else { return Ok(false) };
+		let store = store(app)?;
+		let Some(account) = store.account_by_id(account_id).await? else { return Ok(false) };
+		Ok(store.account_roles(&account.uid).await?.iter().any(|r| r == name))
+	}
 }
 
 pub(crate) fn no_store() -> Error {

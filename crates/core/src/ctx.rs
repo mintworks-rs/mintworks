@@ -79,9 +79,12 @@ pub struct Ctx {
 	pub ses: Option<i64>,
 	/// Ties every audit row to a structured log line. Empty for non-HTTP callers.
 	pub request_id: String,
-	/// The human behind a call that [`Ctx::as_system`] re-actored as the framework. Read only by
-	/// [`crate::audit`], never an authorization input.
+	/// The human behind a call that [`Ctx::as_system`] re-actored as the framework. Audit only:
+	/// [`crate::audit`] falls back to it. Escalation is [`Ctx::escalated`], not this.
 	pub on_behalf_of: Option<i64>,
+	/// Set by [`Ctx::as_system`] on any non-`System` ctx. Not derived from `on_behalf_of`: a
+	/// `Public` actor has no account, so an escalated public ctx came out unconfined.
+	pub escalated: bool,
 	/// Set from the token's `imp` claim. An impersonator may read as the account, never write
 	/// for it: self-service writes and token mints in `mintworks-auth` refuse it
 	/// (`refuse_impersonation`); step-up routes already do, as the token has no `auth_at`.
@@ -98,6 +101,7 @@ impl Ctx {
 			ses: None,
 			request_id: String::new(),
 			on_behalf_of: None,
+			escalated: false,
 			impersonated: false,
 		}
 	}
@@ -138,8 +142,16 @@ impl Ctx {
 	#[must_use]
 	pub fn as_system(mut self, source: &'static str) -> Self {
 		self.on_behalf_of = self.actor.account_id().or(self.on_behalf_of);
+		// Never widens: a job's unconfined `Ctx::system` stays unconfined.
+		self.escalated = self.escalated || !matches!(self.actor, Actor::System { .. });
 		self.actor = Actor::System { source };
 		self
+	}
+
+	/// A [`Ctx::as_system`] ctx: `System` for its own `org_id` only, never another org
+	/// (`auth_mw::member_role_on`) and never a framework-only call (`auth_mw::require_framework`).
+	pub fn is_escalated(&self) -> bool {
+		self.escalated
 	}
 
 	pub fn with_org(mut self, org_id: i64) -> Self {

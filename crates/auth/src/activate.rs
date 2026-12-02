@@ -70,7 +70,7 @@ pub async fn activate(
 	Json(req): Json<ActivateRequest>,
 ) -> ClResult<Response> {
 	let ctx = Ctx::public("auth.activate").with_ip(ip);
-	token::respond(Auth::new(app).activate(&ctx, &req.token, req.password).await?)
+	token::respond(Auth::from_app(&app)?.activate(&ctx, &req.token, req.password).await?)
 }
 
 /// Spend an activation token and return the account it belonged to, now `ACTIVE`.
@@ -161,7 +161,11 @@ pub(crate) async fn activate_pending(
 	// Non-fatal, as in `Auth::register`: the account is already `ACTIVE` and the link's signature
 	// covers `status`, so a 500 here reports failure while the second click answers "invalid or
 	// expired token".
-	if let Err(e) = mintworks_email::job::enqueue(&app.store, &welcome).await {
+	let sent = match mintworks_email::Email::from_app(app) {
+		Ok(email) => email.send(&Ctx::system("auth"), &welcome).await,
+		Err(e) => Err(e),
+	};
+	if let Err(e) = sent {
 		tracing::error!(
 			error = %e,
 			account = account.uid.as_str(),
@@ -421,7 +425,9 @@ pub async fn resend(
 	Json(req): Json<ResendRequest>,
 ) -> ClResult<StatusCode> {
 	let ctx = Ctx::public("auth.resend-activation").with_ip(ip);
-	Auth::new(app).resend_activation(&ctx, &req.email, Some(&req.pow)).await?;
+	Auth::from_app(&app)?
+		.resend_activation(&ctx, &req.email, Some(&req.pow))
+		.await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 

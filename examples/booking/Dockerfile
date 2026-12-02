@@ -61,9 +61,6 @@ COPY --chown=${UID}:${GID} --from=rust-builder /appdata /app/data
 WORKDIR /app
 
 COPY --from=rust-builder /app/target/release-lto/booking /usr/bin/booking
-# Only the mail templates: the typst invoice templates and the legal documents are
-# `include_str!`-ed into the binary.
-COPY --from=rust-builder /app/templates/email /app/templates/email
 COPY --from=rust-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=rust-builder /lib64/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2
 # `libssl`/`libcrypto` come from `webauthn-rs-core` and pull in zlib and zstd, transitively; a
@@ -75,7 +72,6 @@ ENV LD_LIBRARY_PATH=/lib
 ENV DB_PATH=/app/data/booking.db
 ENV DATA_DIR=/app/data
 ENV DIST_DIR=/app/dist
-ENV EMAIL_TEMPLATE_DIR=/app/templates/email
 ENV LISTEN=0.0.0.0:80
 ENV RUST_LOG=info
 # No MASTER_KEY, BASE_URL or SELLER_* default: the app refuses to boot without them, which

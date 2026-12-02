@@ -153,8 +153,8 @@ fn unconfigured(key: &str) -> Error {
 /// through here — it resolves the seller from the invoice row it is filing, which is the only
 /// answer that still holds days later.
 ///
-/// `None` when the root org owns no seller: a multi-tenant deployment whose sellers are all its
-/// tenants' boots and files without one.
+/// `None` when the root org owns no seller: a deployment whose sellers all belong to non-root orgs
+/// boots and files without one.
 pub async fn deployment_seller(app: &App) -> ClResult<Option<Seller>> {
 	let org_id = app.store.root_org_id().await?;
 	mintworks_invoice::invoice_store(app)?.seller_for_org(org_id).await
@@ -162,14 +162,14 @@ pub async fn deployment_seller(app: &App) -> ClResult<Option<Seller>> {
 
 /// The org whose `secrets` rows hold `seller`'s NAV credentials: 0 — the global level, with
 /// the environment in front of it — for the root org's seller, else the seller's own org and
-/// **only** that org. A tenant with no credentials must never file as the deployment.
+/// **only** that org. An org with no credentials must never file as the deployment.
 pub(crate) async fn credential_org(app: &App, seller: &Seller) -> ClResult<i64> {
 	Ok(if seller.org_id == app.store.root_org_id().await? { 0 } else { seller.org_id })
 }
 
 /// The NAV technical-user login `seller` files with. The login lives where the secrets live:
 /// for the deployment seller (credential org 0) that is the global `nav.login` setting
-/// (`NAV_LOGIN`), beside `NAV_SIGN_KEY` & co.; for a tenant, its `sellers.nav_login`, written by
+/// (`NAV_LOGIN`), beside `NAV_SIGN_KEY` & co.; for an org, its `sellers.nav_login`, written by
 /// `set_credentials` together with its own secrets. The root seller's row value is ignored.
 pub(crate) async fn login_of(app: &App, seller: &Seller) -> ClResult<Option<String>> {
 	if credential_org(app, seller).await? == 0 {
@@ -179,7 +179,7 @@ pub(crate) async fn login_of(app: &App, seller: &Seller) -> ClResult<Option<Stri
 	Ok(seller.nav_login.clone())
 }
 
-/// Whether a tenant seller can file at all: a login ([`login_of`]) and all three secrets stored
+/// Whether an org seller can file at all: a login ([`login_of`]) and all three secrets stored
 /// at its org. The deployment's own seller is always `true` — a gap in `nav.login` or the global
 /// secrets is an operator fault the filing must surface, not a state to wait out.
 pub(crate) async fn connected(app: &App, seller: &Seller) -> ClResult<bool> {
@@ -771,7 +771,7 @@ pub(crate) fn push_text(out: &mut String, event: &Event<'_>) {
 /// NAV answered, but not with a token.
 ///
 /// Both failures retry, under different codes. A readable `errorCode` is NAV refusing the
-/// credentials: `E-NAV-CREDENTIALS`, which `Nav::credentials_status` surfaces and which a tenant
+/// credentials: `E-NAV-CREDENTIALS`, which `Nav::credentials_status` surfaces and which an org
 /// fixes by reconnecting, so the job must outlive it — the error stays on the job row, where
 /// `A-JOB-STALE` sees it. No `errorCode` at all means the body was not a NAV reply: a WAF page, a
 /// proxy's HTML, a truncated response.

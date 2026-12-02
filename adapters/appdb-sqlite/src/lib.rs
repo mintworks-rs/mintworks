@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The script's own SQLite database — a **separate file** from the framework store's.
 //!
-//! `mintworks-script`'s `db::query` / `db::exec` / `db::tx` reach this and nothing else, so an
-//! app-profile script cannot read or write `invoices`, `accounts`, `secrets` or any other
-//! framework table: they are in another database, and `ATTACH` is refused. That is what makes
-//! the raw-SQL escape hatch defensible.
+//! `mintworks-script`'s `db::query` / `db::exec` and `tx::run`'s app-DB half reach this and
+//! nothing else, so an app-profile script cannot read or write `invoices`, `accounts`,
+//! `secrets` or any other framework table: they are in another database, and `ATTACH` is
+//! refused. That is what makes the raw-SQL escape hatch defensible.
 //!
 //! A leaf on the `mintworks-payment-barion` model: it names `mintworks-script` (whose trait it
 //! implements) and `mintworks-core`, nothing else. The ~45 lines of driver-error classification it
@@ -90,7 +90,7 @@ impl SqliteAppDb {
 		migrate::run(&self.pools().await?.writer, modules).await
 	}
 
-	/// The connection the statements about to run should use: the open `db::tx` block's, so a
+	/// The connection the statements about to run should use: the open `tx::run` block's, so a
 	/// read inside a block sees its own uncommitted writes, else one leased from a pool.
 	async fn conn(&self, write: bool) -> ClResult<Conn> {
 		if let Some(held) = tx::ambient() {
@@ -155,17 +155,17 @@ impl AppDb for SqliteAppDb {
 	async fn query(&self, sql: &str, args: &[Json], max_rows: usize) -> ClResult<Vec<Json>> {
 		if self::sql::returning_dml(sql) {
 			self::sql::allowed(sql, &["INSERT", "UPDATE", "DELETE"])?;
-			// Only a `db::tx` block holds the writer; outside one `query` stays read-only.
+			// Only a `tx::run` block holds the writer; outside one `query` stays read-only.
 			let Some(held) = tx::ambient() else {
 				return Err(mintworks_script::error::db(
-					"a RETURNING write through db::query needs db::tx",
+					"a RETURNING write through db::query needs tx::run",
 				));
 			};
 			return fetch_capped(&mut **held.lock_owned().await, sql, args, max_rows).await;
 		}
 		self::sql::allowed(sql, &["SELECT", "WITH"])?;
 		let mut conn = self.conn(false).await?;
-		// Inside `db::tx` this is the writer: `query_only` stops a `WITH … DELETE` writing through
+		// Inside `tx::run` this is the writer: `query_only` stops a `WITH … DELETE` writing through
 		// it. Outside, the reader pool is opened `read_only` already.
 		let Conn::Held(held) = &mut conn else {
 			return fetch_capped(conn.get(), sql, args, max_rows).await;

@@ -34,7 +34,6 @@ pub mod job_claim;
 #[cfg(feature = "ai")]
 pub mod memory;
 pub mod nav_fsm;
-pub mod objects;
 pub mod pdf;
 pub mod plans;
 pub mod refs;
@@ -212,7 +211,7 @@ macro_rules! __tests {
 	};
 }
 
-/// The [`tx`] module's tests; the store needs `CoreStore + ObjectStore`.
+/// The [`tx`] module's tests; the store needs `CoreStore`.
 #[macro_export]
 macro_rules! tx_tests {
 	($h:ty) => {
@@ -312,18 +311,16 @@ macro_rules! auth_tests {
 			an_expired_api_key_does_not_count_against_the_live_cap,
 			deleting_an_org_takes_its_settings_and_secrets,
 			an_org_is_found_by_its_slug_in_any_case,
-			active_tenant_org_uids_skips_root_and_suspended,
+			active_org_uids_skips_root_and_suspended,
 		], multi_thread: []);
 	};
 }
 
-/// The [`auth`] tests that also reach objects and refs; the store needs
-/// `AuthStore + CoreStore + ObjectStore + RefStore`.
+/// The [`auth`] tests that also reach refs; the store needs `AuthStore + CoreStore + RefStore`.
 #[macro_export]
 macro_rules! auth_ext_tests {
 	($h:ty) => {
 		$crate::__tests!($h, auth, [
-			erasure_blanks_object_body_to_valid_json,
 			a_non_cascading_reference_keeps_an_org_undeletable,
 			an_org_that_sent_an_invite_is_deletable,
 		], multi_thread: []);
@@ -351,7 +348,9 @@ macro_rules! invoice_tests {
 			two_orgs_can_hold_the_same_request_id,
 			a_custom_series_format_survives_the_year_boundary,
 			the_pdf_sweep_returns_the_least_recently_attempted_first,
-			invoice_document_in_org_is_the_invoice_org,
+			invoice_document_is_written_once_over_its_blob,
+			blob_sweep_keeps_a_held_invoice_document,
+			blob_sweep_skips_a_released_invoice_document,
 			a_currency_refuses_a_markup_or_a_step_that_would_misprice,
 			a_storno_always_has_a_numbered_original_to_name,
 			a_seller_version_keeps_its_cash_accounting_flag,
@@ -521,37 +520,14 @@ macro_rules! billing_tests {
 	};
 }
 
-/// The [`objects`] module's tests; the store needs `ObjectStore + InvoiceStore`.
-#[macro_export]
-macro_rules! objects_tests {
-	($h:ty) => {
-		$crate::__tests!($h, objects, [
-			put_get_list_and_delete_round_trip,
-			one_row_per_org_type_and_uid,
-			a_read_never_crosses_org,
-			query_matches_one_declared_indexed_path,
-			overwrite_reindexes_the_declared_paths,
-			reconcile_adds_and_drops_a_declared_path,
-			a_repeated_indexed_path_is_indexed_once,
-			a_type_declared_twice_is_rejected,
-			an_unchanged_declaration_skips_the_reconcile,
-			deleting_an_org_cascades_its_objects,
-			deleting_a_draft_takes_its_ext_blob,
-			the_stale_draft_sweep_takes_the_ext_blob_with_it,
-			a_party_delete_that_matches_nothing_leaves_the_ext_blob,
-			deleting_a_party_takes_its_ext_blob,
-		], multi_thread: []);
-	};
-}
-
-/// The [`pdf`] module's tests; the store needs `DocumentStore + CoreStore` (one test also `InvoiceStore`).
+/// The [`pdf`] module's tests; the store needs `DocumentStore + CoreStore`.
 #[macro_export]
 macro_rules! pdf_tests {
 	($h:ty) => {
 		$crate::__tests!($h, pdf, [
 			a_document_is_pending_until_rendered_and_confined_to_its_org,
-			deleting_the_org_cascades_to_its_documents,
-			account_erasure_returns_only_unshared_files,
+			deleting_the_org_or_the_blob_deletes_the_document,
+			account_erasure_takes_only_the_personal_orgs_documents,
 			a_job_result_is_read_back_by_its_dedup_key,
 		], multi_thread: []);
 	};
@@ -583,6 +559,7 @@ macro_rules! blob_tests {
 			a_claim_is_idempotent_per_holder,
 			release_then_reclaim_survives_the_sweep,
 			a_two_holder_release_waits_for_the_last,
+			releasing_a_holder_except_one_keeps_only_that,
 			claiming_a_swept_blob_is_not_found,
 			a_release_by_another_account_keeps_the_hold,
 			org_bytes_counts_the_orgs_own,

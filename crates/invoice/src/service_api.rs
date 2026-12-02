@@ -26,11 +26,12 @@ use crate::filing::{FilingProbe, FilingSummary};
 use crate::ids::{InvoiceId, PartyId, ServiceId};
 use crate::issue;
 use crate::mail;
-use crate::money::Discount;
+use crate::money::{Discount, discount_of};
 use crate::numbering::{
 	self, check_dates, check_patch_dates, check_period, check_range, resolved_today,
 };
 use crate::pricing;
+use crate::routes::{InvoicePatchBody, LineBody, LinePatchBody, NewDraftBody, PreviewBody};
 use crate::store::{
 	BillingParty, Buyer, Invoice, InvoiceDocument, InvoiceFilter, InvoiceKind, InvoiceLine,
 	InvoiceMail, InvoicePatch, InvoiceStatus, InvoiceStore, InvoiceSummary, InvoiceVatGroup,
@@ -471,6 +472,11 @@ pub struct OperatorInvoice {
 	pub nav_filing: Option<FilingSummary>,
 }
 
+/// The draft write found a row that is no longer `DRAFT`.
+pub const E_NOT_DRAFT: &str = "E-INV-NOT-DRAFT";
+/// The draft has a `PENDING` gateway payment open; wait for it or abandon it.
+pub const E_LOCKED: &str = "E-INV-LOCKED";
+
 pub(crate) fn conflict(code: &'static str, msg: &'static str) -> Error {
 	Error::coded(StatusCode::CONFLICT, code, msg)
 }
@@ -486,14 +492,14 @@ pub(crate) fn invoice_discount(invoice: &Invoice) -> ClResult<Option<Discount>> 
 /// The store reports a failed draft write as `None`/`false` without deciding why; this is where
 /// that becomes an answer: the row exists, so it is no longer a draft.
 fn not_draft() -> Error {
-	conflict("E-INV-NOT-DRAFT", "the invoice is no longer a draft")
+	conflict(E_NOT_DRAFT, "the invoice is no longer a draft")
 }
 
 /// A `PENDING` draft: a gateway is charging the total this invoice had when the payment opened,
 /// so editing it would bill one figure and invoice another. Its own code rather than
 /// `not_draft`, because the caller's move is to wait or abandon the payment, not to give up.
 fn locked() -> Error {
-	conflict("E-INV-LOCKED", "a payment is open on this invoice")
+	conflict(E_LOCKED, "a payment is open on this invoice")
 }
 
 /// A caller may choose `TRANSFER` or `CASH` (paid at issue). `CARD` means a gateway confirmed
@@ -622,9 +628,7 @@ fn new_invoice(org: i64, seller_id: i64, req: &NewDraft, p: &PreparedDraft) -> N
 #[derive(Clone)]
 pub struct Invoices {
 	pub(crate) app: App,
-	/// Resolved once here rather than on each of the ~30 `self.store()?` calls: `App` is
-	/// immutable after `build()`, so the extension map cannot answer differently later.
-	store: Option<Arc<dyn InvoiceStore>>,
+	store: Arc<dyn InvoiceStore>,
 	/// `mintworks-nav`'s, when the nav feature registered one; `None` skips the NAV checks.
 	pub(crate) probe: Option<Arc<dyn FilingProbe>>,
 }
@@ -671,10 +675,11 @@ fn check_terms(days: Option<i64>, method: Option<PaymentMethod>) -> ClResult<()>
 }
 
 impl Invoices {
-	pub fn new(app: App) -> Self {
-		let store = app.extensions.get::<Arc<dyn InvoiceStore>>().cloned();
+	/// `E-CORE-INTERNAL` when the application registered no `Arc<dyn InvoiceStore>`; the
+	/// `FilingProbe` stays optional.
+	pub fn from_app(app: &App) -> ClResult<Self> {
 		let probe = app.extensions.get::<Arc<dyn FilingProbe>>().cloned();
-		Self { app, store, probe }
+		Ok(Self { app: app.clone(), store: store(app)?, probe })
 	}
 
 	/// The filing of an issued invoice, live or stornoed. `None` when nothing is asked (no
@@ -726,8 +731,8 @@ impl Invoices {
 		(filing, check)
 	}
 
-	pub(crate) fn store(&self) -> ClResult<Arc<dyn InvoiceStore>> {
-		self.store.clone().ok_or_else(no_store)
+	pub(crate) fn store(&self) -> Arc<dyn InvoiceStore> {
+		Arc::clone(&self.store)
 	}
 
 	/// The invoice-currency -> HUF rate every VAT group of a non-HUF invoice has to carry
@@ -752,7 +757,7 @@ impl Invoices {
 		let max_age = self.app.settings.int("currency.max_rate_age_days").await?;
 		Ok(Some(
 			currency::effective_rate_e6(
-				self.store()?.as_ref(),
+				self.store().as_ref(),
 				cur,
 				&CurrencyCode::huf(),
 				&configured,
@@ -795,11 +800,27 @@ impl Invoices {
 		mintworks_core::auth_mw::require_role_on(&self.app, ctx, seller.org_id, min).await
 	}
 
+	/// [`Self::require_seller_role`] for invoice documents (draft, lines, issue, pay, discard,
+	/// storno, mail): an escalated ctx may also act on the seller its own org inherits. The
+	/// invoice itself is still read org-scoped by the caller. Seller configuration
+	/// stays on the strict gate — an escalated org request must not rewrite the parent's seller.
+	pub(crate) async fn require_document_role(
+		&self,
+		ctx: &Ctx,
+		seller: &Seller,
+		min: Role,
+	) -> ClResult<()> {
+		if ctx.is_escalated() && self.seller_of_org(ctx).await.is_ok_and(|s| s.id == seller.id) {
+			return Ok(());
+		}
+		self.require_seller_role(ctx, seller, min).await
+	}
+
 	/// The seller the acting org invoices under: its own `sellers` row, or the nearest
 	/// ancestor's — a business unit inherits its parent company's. [`Error::NotFound`] means no
 	/// org up to and including the root owns one.
 	pub(crate) async fn seller_of_org(&self, ctx: &Ctx) -> ClResult<Seller> {
-		self.store()?.seller_for_org(ctx.org()?).await?.ok_or(Error::NotFound)
+		self.store().seller_for_org(ctx.org()?).await?.ok_or(Error::NotFound)
 	}
 
 	/// [`Self::seller_of_org`] plus the gate, which is every seller and catalogue write.
@@ -812,7 +833,7 @@ impl Invoices {
 	/// The seller an existing invoice carries. **Not** `invoice.org_id`: that is the buyer's
 	/// org, and the org allowed to mutate a document is the one whose taxpayer id is on it.
 	pub(crate) async fn seller_of_invoice(&self, invoice: &Invoice) -> ClResult<Seller> {
-		self.store()?.seller_by_id(invoice.seller_id).await?.ok_or(Error::NotFound)
+		self.store().seller_by_id(invoice.seller_id).await?.ok_or(Error::NotFound)
 	}
 
 	// ------------------------------------------------------------ catalogue
@@ -826,20 +847,20 @@ impl Invoices {
 			check_service_def(def)?;
 			self.check_service_prices(def.prices.as_deref()).await?;
 		}
-		self.store()?.sync_services(seller.org_id, catalogue).await?;
+		self.store().sync_services(seller.org_id, catalogue).await?;
 		self.audit(ctx, "service", None, "SYNC").await;
 		Ok(())
 	}
 
 	pub async fn service_by_code(&self, ctx: &Ctx, code: &str) -> ClResult<Service> {
 		let seller = self.seller_of_org(ctx).await?;
-		self.store()?.service_by_code(seller.org_id, code).await?.ok_or(Error::NotFound)
+		self.store().service_by_code(seller.org_id, code).await?.ok_or(Error::NotFound)
 	}
 
 	pub async fn service(&self, ctx: &Ctx, uid: &str) -> ClResult<Service> {
 		let seller = self.seller_of_org(ctx).await?;
 		let uid = ServiceId::parse(uid)?;
-		self.store()?.service_by_uid(seller.org_id, &uid).await?.ok_or(Error::NotFound)
+		self.store().service_by_uid(seller.org_id, &uid).await?.ok_or(Error::NotFound)
 	}
 
 	pub async fn list_services(
@@ -850,7 +871,7 @@ impl Invoices {
 	) -> ClResult<Vec<Service>> {
 		let seller = self.seller_of_org(ctx).await?;
 		let q = q.map(str::trim).filter(|s| !s.is_empty());
-		self.store()?.list_services(seller.org_id, active_only, q, MAX_PAGE_LIMIT).await
+		self.store().list_services(seller.org_id, active_only, q, MAX_PAGE_LIMIT).await
 	}
 
 	pub async fn create_service(&self, ctx: &Ctx, def: &ServiceDef) -> ClResult<Service> {
@@ -858,7 +879,7 @@ impl Invoices {
 		issue::seller_open(&seller)?;
 		check_service_def(def)?;
 		self.check_service_prices(def.prices.as_deref()).await?;
-		let svc = self.store()?.create_service(seller.org_id, def).await?;
+		let svc = self.store().create_service(seller.org_id, def).await?;
 		self.audit(ctx, "service", Some(svc.uid.as_str()), "CREATE").await;
 		Ok(svc)
 	}
@@ -881,7 +902,7 @@ impl Invoices {
 		)?;
 		self.check_service_prices(patch.prices.as_deref()).await?;
 		let svc = self
-			.store()?
+			.store()
 			.update_service(seller.org_id, &uid, patch)
 			.await?
 			.ok_or(Error::NotFound)?;
@@ -909,7 +930,7 @@ impl Invoices {
 		let today = numbering::date_of(Timestamp::now())?;
 		let mut out = Vec::new();
 		let max_age = self.app.settings.int("currency.max_rate_age_days").await?;
-		let store = self.store()?;
+		let store = self.store();
 		for cur in currency::list(store.as_ref(), all).await? {
 			let rate = currency::effective_rate_e6(
 				store.as_ref(),
@@ -931,7 +952,7 @@ impl Invoices {
 	/// org billing through an ancestor's seller sees `feeBp` blank.
 	pub async fn org_currencies(&self, ctx: &Ctx) -> ClResult<Vec<OrgCurrency>> {
 		let seller = self.seller_of_org(ctx).await?;
-		let mut rows = self.store()?.org_currency_list(seller.org_id).await?;
+		let mut rows = self.store().org_currency_list(seller.org_id).await?;
 		// `seller_of_org` climbs to an ancestor, whose markup a customer org must not read.
 		if seller.org_id != ctx.org()? {
 			for r in &mut rows {
@@ -978,7 +999,7 @@ impl Invoices {
 		if code == currency::base(&self.app).await?.code {
 			return Err(Error::validation(format!("{code} is the base currency")));
 		}
-		let store = self.store()?;
+		let store = self.store();
 		enabled_currency(store.as_ref(), code.as_str()).await?;
 		if fee_bp.is_some_and(|f| !(0..=1_000_000).contains(&f)) {
 			return Err(Error::validation("feeBp must be 0..=1000000"));
@@ -1003,14 +1024,14 @@ impl Invoices {
 		let org = ctx.org()?;
 		// Not `currency_for`: its rate is resolved on *today*, while `draft` resolves on the
 		// fulfilment date and freezes that one, so the rate read here was always discarded.
-		draft::currency_only(&self.app, self.store()?.as_ref(), org, asked).await
+		draft::currency_only(&self.app, self.store().as_ref(), org, asked).await
 	}
 
 	/// The currency an existing invoice's amounts are expressed in — the same question for a
 	/// draft that already has one frozen on it.
 	pub async fn invoice_currency(&self, ctx: &Ctx, uid: &str) -> ClResult<Currency> {
 		let invoice = self.invoice(ctx, uid).await?;
-		currency::get(self.store()?.as_ref(), &invoice.currency).await
+		currency::get(self.store().as_ref(), &invoice.currency).await
 	}
 
 	/// The base currency `services.unit_price` is quoted in, so a caller can render one.
@@ -1028,7 +1049,7 @@ impl Invoices {
 		// The handle is the trust boundary: `SellerView` carries the tax number and bank account,
 		// and a consumer route that forgets `org_read`'s layer must not reach them.
 		let seller = self.seller_of_org(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let version = store.current_seller_version(seller.id).await?.ok_or(Error::NotFound)?;
 		let issued = store.seller_has_issued(seller.id).await?;
 		Ok(catalog::SellerView::of(
@@ -1040,12 +1061,53 @@ impl Invoices {
 		))
 	}
 
+	/// Mints or refreshes the acting org's `sellers` row — the operational half only; the
+	/// statutory data is [`Self::save_seller_draft`] + [`Self::publish_seller`]. `System` only:
+	/// a seller hands an org a taxpayer id, NAV credentials and a numbering counter, a boot-time
+	/// grant. Idempotent; a blank `nav_base_url` falls back to `settings['nav.base_url']`.
+	///
+	/// # Errors
+	/// `E-AUTH-FORBIDDEN` unless the framework (`require_framework`: an escalated ctx is refused);
+	/// `E-CORE-CONFLICT` from the store.
+	pub async fn put_seller(
+		&self,
+		ctx: &Ctx,
+		series_code: String,
+		nav_base_url: String,
+	) -> ClResult<()> {
+		mintworks_core::auth_mw::require_framework(ctx)?;
+		let org_id = ctx.org()?;
+		let store = self.store();
+		// `seller_for_org` climbs to an ancestor's row, and reusing that id would ask
+		// `put_seller` to move a seller between orgs, which it refuses as a conflict.
+		let own = store.seller_for_org(org_id).await?.filter(|s| s.org_id == org_id);
+		store
+			.put_seller(&Seller {
+				// `sellers.id` is not auto-assigned and there is no allocator; one seller per
+				// org makes the org's own id the one choice that cannot collide.
+				id: own.as_ref().map_or(org_id, |s| s.id),
+				uid: own.as_ref().map_or_else(crate::ids::SellerId::generate, |s| s.uid.clone()),
+				org_id,
+				nav_base_url,
+				// Kept: a boot refresh must not wipe the login an org stored through
+				// `set_credentials`.
+				nav_login: own.as_ref().and_then(|s| s.nav_login.clone()),
+				series_code,
+				// Insert-only in the store: a refresh never flips an existing row's mode.
+				test_mode: false,
+				closed_at: None,
+				payment_days: None,
+				created_at: own.as_ref().map_or_else(Timestamp::now, |s| s.created_at),
+			})
+			.await
+	}
+
 	/// The open seller edit, or `None` when there is none. `Admin` on the seller's own org, like
 	/// every method below it: a draft is half-typed master data and is nobody else's business.
 	pub async fn seller_draft(&self, ctx: &Ctx) -> ClResult<Option<catalog::SellerView>> {
 		let seller = self.seller_admin(ctx).await?;
 		let org = ctx.org()?;
-		let store = self.store()?;
+		let store = self.store();
 		let Some(draft) = store.draft_seller_version(seller.id).await? else {
 			return Ok(None);
 		};
@@ -1072,7 +1134,7 @@ impl Invoices {
 		let checked = checked_seller_version(patch)?;
 		self.check_tax_number_change(&seller, checked.tax_number.as_deref()).await?;
 		self.hold_logo(ctx, seller.org_id, &checked.logo_blob).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let base = match store.draft_seller_version(seller.id).await? {
 			Some(v) => Some(v),
 			None => store.current_seller_version(seller.id).await?,
@@ -1101,7 +1163,7 @@ impl Invoices {
 	pub async fn publish_seller(&self, ctx: &Ctx) -> ClResult<catalog::SellerView> {
 		let mut seller = self.seller_admin(ctx).await?;
 		issue::seller_open(&seller)?;
-		let store = self.store()?;
+		let store = self.store();
 		let no_draft =
 			|| bad_seller("E-INV-SELLER-NO-DRAFT", "there is no seller edit to publish".into());
 		let draft = store.draft_seller_version(seller.id).await?.ok_or_else(no_draft)?;
@@ -1139,7 +1201,7 @@ impl Invoices {
 	) -> ClResult<Option<catalog::SellerView>> {
 		let mut seller = self.seller_admin(ctx).await?;
 		issue::seller_open(&seller)?;
-		let store = self.store()?;
+		let store = self.store();
 		let draft_open = || {
 			bad_seller(
 				"E-INV-SELLER-DRAFT-OPEN",
@@ -1218,7 +1280,7 @@ impl Invoices {
 		complete_seller_version(&checked.merged(None))?;
 		self.hold_logo(ctx, org, &checked.logo_blob).await?;
 
-		let store = self.store()?;
+		let store = self.store();
 		let exists = || conflict("E-INV-SELLER-EXISTS", "this org already owns a seller");
 		let own = store.seller_for_org(org).await?.filter(|s| s.org_id == org);
 		let seller = match own {
@@ -1275,7 +1337,7 @@ impl Invoices {
 	/// Throw the open edit away. The live version is untouched.
 	pub async fn discard_seller_draft(&self, ctx: &Ctx) -> ClResult<()> {
 		let seller = self.seller_admin(ctx).await?;
-		if self.store()?.discard_seller_version_draft(seller.id).await? {
+		if self.store().discard_seller_version_draft(seller.id).await? {
 			self.audit(ctx, "seller", None, "DISCARD_DRAFT").await;
 		}
 		Ok(())
@@ -1286,7 +1348,7 @@ impl Invoices {
 	pub async fn seller_history(&self, ctx: &Ctx) -> ClResult<Vec<catalog::SellerView>> {
 		let seller = self.seller_admin(ctx).await?;
 		let org = ctx.org()?;
-		let store = self.store()?;
+		let store = self.store();
 		let history = store.seller_version_history(seller.id).await?;
 		let days = self.default_payment_days().await?;
 		let issued = store.seller_has_issued(seller.id).await?;
@@ -1306,7 +1368,7 @@ impl Invoices {
 		let mut seller = self.seller_of_org(ctx).await?;
 		self.require_seller_role(ctx, &seller, Role::Owner).await?;
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		if seller.org_id == self.app.store.root_org_id().await? {
 			return Err(conflict(
 				"E-INV-SELLER-DEPLOYMENT",
@@ -1345,7 +1407,7 @@ impl Invoices {
 	) -> ClResult<catalog::SellerView> {
 		check_terms(days, None)?;
 		let mut seller = self.seller_admin(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		if !store.set_seller_payment_days(seller.id, days).await? {
 			return Err(Error::NotFound);
 		}
@@ -1374,7 +1436,7 @@ impl Invoices {
 	/// the wrong taxpayer.
 	async fn check_tax_number_change(&self, seller: &Seller, new: Option<&str>) -> ClResult<bool> {
 		let Some(new) = new else { return Ok(false) };
-		let store = self.store()?;
+		let store = self.store();
 		let Some(cur) = store.current_seller_version(seller.id).await? else {
 			return Ok(false);
 		};
@@ -1396,7 +1458,7 @@ impl Invoices {
 	/// `NOT_REGISTERED_CUSTOMER`, so a new tax number starts disconnected.
 	async fn drop_nav_login(&self, seller: &mut Seller) -> ClResult<()> {
 		seller.nav_login = None;
-		self.store()?.put_seller(seller).await
+		self.store().put_seller(seller).await
 	}
 
 	// ------------------------------------------------------------ bulk upsert
@@ -1442,7 +1504,7 @@ impl Invoices {
 		expand_email(&mut patch, None);
 		let patch = checked_party(&patch)?;
 		self.check_party_currency(&patch).await?;
-		let party = self.store()?.create_party(org, &patch).await?;
+		let party = self.store().create_party(org, &patch).await?;
 		self.audit(ctx, "billing_party", Some(party.uid.as_str()), "CREATE").await;
 		Ok(party)
 	}
@@ -1450,11 +1512,11 @@ impl Invoices {
 	pub async fn party(&self, ctx: &Ctx, uid: &str) -> ClResult<BillingParty> {
 		let org = ctx.org()?;
 		let uid = PartyId::parse(uid)?;
-		self.store()?.party_by_uid(org, &uid).await?.ok_or(Error::NotFound)
+		self.store().party_by_uid(org, &uid).await?.ok_or(Error::NotFound)
 	}
 
 	pub async fn list_parties(&self, ctx: &Ctx) -> ClResult<Vec<BillingParty>> {
-		self.store()?.list_parties(ctx.org()?, MAX_PAGE_LIMIT).await
+		self.store().list_parties(ctx.org()?, MAX_PAGE_LIMIT).await
 	}
 
 	/// One page of the org's parties under `filter`, each with its open receivable, and the
@@ -1468,7 +1530,7 @@ impl Invoices {
 			return Err(Error::validation("offset must not be negative"));
 		}
 		let org = ctx.org()?;
-		let store = self.store()?;
+		let store = self.store();
 		let filter = PartyFilter { limit: filter.limit.clamp(1, MAX_PAGE_LIMIT), ..filter.clone() };
 		let (parties, total) = store.list_parties_page(org, &filter).await?;
 		let ids: Vec<i64> = parties.iter().map(|p| p.id).collect();
@@ -1495,7 +1557,7 @@ impl Invoices {
 	) -> ClResult<BillingParty> {
 		let org = ctx.org()?;
 		let uid = PartyId::parse(uid)?;
-		let store = self.store()?;
+		let store = self.store();
 		let mut patch = patch.clone();
 		let old = if patch.emails.value().is_some() || patch.email.value().is_some() {
 			store.party_by_uid(org, &uid).await?.ok_or(Error::NotFound)?.emails
@@ -1527,7 +1589,7 @@ impl Invoices {
 			return Ok(());
 		};
 		let base = currency::base(&self.app).await?.code;
-		let store = self.store()?;
+		let store = self.store();
 		for (i, p) in prices.iter().enumerate() {
 			let code = p.currency.as_str();
 			bounded(p.unit_price.0)?;
@@ -1552,7 +1614,7 @@ impl Invoices {
 
 	async fn check_party_currency(&self, patch: &PartyPatch) -> ClResult<()> {
 		if let Patch::Value(code) = &patch.currency {
-			enabled_currency(self.store()?.as_ref(), code.as_str()).await?;
+			enabled_currency(self.store().as_ref(), code.as_str()).await?;
 		}
 		Ok(())
 	}
@@ -1560,7 +1622,7 @@ impl Invoices {
 	pub async fn delete_party(&self, ctx: &Ctx, uid: &str) -> ClResult<()> {
 		let org = ctx.org()?;
 		let uid = PartyId::parse(uid)?;
-		if !self.store()?.delete_party(org, &uid).await? {
+		if !self.store().delete_party(org, &uid).await? {
 			return Err(Error::NotFound);
 		}
 		self.audit(ctx, "billing_party", Some(uid.as_str()), "DELETE").await;
@@ -1573,7 +1635,7 @@ impl Invoices {
 	pub async fn invoice(&self, ctx: &Ctx, uid: &str) -> ClResult<Invoice> {
 		let org = ctx.org()?;
 		let uid = InvoiceId::parse(uid)?;
-		self.store()?.invoice_by_uid(Some(org), &uid).await?.ok_or(Error::NotFound)
+		self.store().invoice_by_uid(Some(org), &uid).await?.ok_or(Error::NotFound)
 	}
 
 	pub async fn list_invoices(
@@ -1582,7 +1644,7 @@ impl Invoices {
 		before_id: Option<i64>,
 		limit: i64,
 	) -> ClResult<Vec<Invoice>> {
-		self.store()?
+		self.store()
 			.list_invoices(ctx.org()?, before_id, limit.clamp(1, MAX_PAGE_LIMIT))
 			.await
 	}
@@ -1642,7 +1704,7 @@ impl Invoices {
 	/// that was. Seller Admin, like issuing. [`Self::issue`] and [`Self::storno`] call it.
 	pub async fn mail_auto(&self, ctx: &Ctx, uid: &str) -> ClResult<Option<InvoiceMail>> {
 		let inv = self.mailable(ctx, uid).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let follows = inv.original_invoice_id.filter(|_| inv.kind == InvoiceKind::Storno);
 		if store.mail_optout(inv.id).await?
 			|| match follows {
@@ -1669,11 +1731,11 @@ impl Invoices {
 			};
 			if send {
 				if explicit {
-					self.store()?.set_mail_optout(inv.id, false).await?;
+					self.store().set_mail_optout(inv.id, false).await?;
 				}
 				self.mail_auto(ctx, inv.uid.as_str()).await.map(drop)
 			} else {
-				self.store()?.set_mail_optout(inv.id, true).await
+				self.store().set_mail_optout(inv.id, true).await
 			}
 		}
 		.await;
@@ -1719,7 +1781,7 @@ impl Invoices {
 		};
 		// The row and its job are committed, so a failure here must not report the send failed.
 		if row.status == MailStatus::Queued
-			&& let Err(e) = self.store()?.set_mail_optout(inv.id, false).await
+			&& let Err(e) = self.store().set_mail_optout(inv.id, false).await
 		{
 			tracing::error!(invoice = %inv.uid.as_str(), error = %e, "mail opt-out not cleared");
 		}
@@ -1737,13 +1799,13 @@ impl Invoices {
 	/// the invoice nor its storno is mailed automatically. Seller Admin.
 	pub async fn set_mail_optout(&self, ctx: &Ctx, uid: &str, on: bool) -> ClResult<()> {
 		let inv = self.mailable(ctx, uid).await?;
-		self.store()?.set_mail_optout(inv.id, on).await
+		self.store().set_mail_optout(inv.id, on).await
 	}
 
 	/// The invoice's mail rows, newest first. Any member, like the invoice itself.
 	pub async fn mails(&self, ctx: &Ctx, uid: &str) -> ClResult<Vec<InvoiceMail>> {
 		let inv = self.invoice(ctx, uid).await?;
-		self.store()?.mail_rows(inv.org_id, inv.id).await
+		self.store().mail_rows(inv.org_id, inv.id).await
 	}
 
 	/// The `invoice.mail.intro` of the seller the acting org invoices under: the mail of every
@@ -1771,7 +1833,7 @@ impl Invoices {
 	/// An issued invoice of the acting org, behind its seller's Admin gate.
 	async fn mailable(&self, ctx: &Ctx, uid: &str) -> ClResult<Invoice> {
 		let inv = self.invoice(ctx, uid).await?;
-		self.require_seller_role(ctx, &self.seller_of_invoice(&inv).await?, Role::Admin)
+		self.require_document_role(ctx, &self.seller_of_invoice(&inv).await?, Role::Admin)
 			.await?;
 		if matches!(inv.status, InvoiceStatus::Draft | InvoiceStatus::Pending) {
 			return Err(conflict("E-INV-NOT-ISSUED", "a draft cannot be emailed"));
@@ -1781,7 +1843,7 @@ impl Invoices {
 
 	async fn recipients_of(&self, inv: &Invoice) -> ClResult<mail::Recipients> {
 		let party = match inv.billing_party_id {
-			Some(id) => self.store()?.party_by_id(id).await?,
+			Some(id) => self.store().party_by_id(id).await?,
 			None => None,
 		};
 		Ok(party.map_or(mail::Recipients { to: String::new(), cc: Vec::new() }, |p| {
@@ -1822,7 +1884,7 @@ impl Invoices {
 			manual,
 			at: now,
 		};
-		self.store()?.mail_queue(&new, &caps).await
+		self.store().mail_queue(&new, &caps).await
 	}
 
 	/// `filter` with its mail-problem window from `invoice.mail.problem_days`, when it asks for
@@ -1868,7 +1930,7 @@ impl Invoices {
 		}
 		let target = link.target.as_deref().ok_or(Error::NotFound)?;
 		let uid = InvoiceId::parse(target).map_err(|_| Error::NotFound)?;
-		let invoice = self.store()?.invoice_by_uid(None, &uid).await?.ok_or(Error::NotFound)?;
+		let invoice = self.store().invoice_by_uid(None, &uid).await?.ok_or(Error::NotFound)?;
 		if invoice.org_id != link.org_id {
 			return Err(Error::NotFound);
 		}
@@ -1903,18 +1965,10 @@ impl Invoices {
 			return Err(conflict("E-INV-NOT-ISSUED", "a draft has no invoice document"));
 		}
 		let doc =
-			self.store()?.invoice_document(invoice.id).await?.ok_or_else(|| {
+			self.store().invoice_document(invoice.id).await?.ok_or_else(|| {
 				conflict("E-INV-PDF-PENDING", "the document is still being rendered")
 			})?;
-		// Pre-`invoice-5` PDFs sit at the legacy `documents/` path until a one-off job moves
-		// that tree into `blobs/` (with `blobs` rows and `invoice:{id}` claims).
-		let data_dir = &self.app.config.data_dir;
-		let path = mintworks_core::blob::blob_path(data_dir, &doc.sha256)?;
-		let path = if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-			path
-		} else {
-			crate::pdf::doc_path(data_dir, &doc.sha256)?
-		};
+		let path = mintworks_core::blob::blob_path(&self.app.config.data_dir, &doc.sha256)?;
 		Ok((invoice, doc, path))
 	}
 
@@ -1930,7 +1984,7 @@ impl Invoices {
 		invoice: Invoice,
 		with_lines: bool,
 	) -> ClResult<FullInvoice> {
-		let store = self.store()?;
+		let store = self.store();
 		let org_id = ctx.org()?;
 		// `party_by_id` and `invoice_by_id` are not org-scoped (unlike `party_by_uid`), and
 		// this is `pub`, so the confinement check has to happen here. Another org's row
@@ -2033,19 +2087,19 @@ impl Invoices {
 		}
 		let filter = &self.mail_window(ctx, filter).await?;
 		if let (Some(party), Some(org)) = (&filter.party, scope) {
-			self.store()?.party_by_uid(org, party).await?.ok_or(Error::NotFound)?;
+			self.store().party_by_uid(org, party).await?.ok_or(Error::NotFound)?;
 		}
 		let before_id = match cursor {
 			Some(c) => {
 				let bad = || Error::validation("cursor is not a page cursor");
 				let uid = InvoiceId::parse(c).map_err(|_| bad())?;
-				let row = self.store()?.invoice_by_uid(scope, &uid).await?;
+				let row = self.store().invoice_by_uid(scope, &uid).await?;
 				Some(row.ok_or_else(bad)?.id)
 			}
 			None => None,
 		};
 		Ok(self
-			.store()?
+			.store()
 			.list_invoices_page(scope, filter, before_id, limit.clamp(1, MAX_PAGE_LIMIT))
 			.await?
 			.into_iter()
@@ -2138,7 +2192,7 @@ impl Invoices {
 	pub async fn operator_invoice(&self, ctx: &Ctx, uid: &str) -> ClResult<Invoice> {
 		mintworks_core::auth_mw::require_operator(&self.app, ctx).await?;
 		let uid = InvoiceId::parse(uid)?;
-		self.store()?.invoice_by_uid(None, &uid).await?.ok_or(Error::NotFound)
+		self.store().invoice_by_uid(None, &uid).await?.ok_or(Error::NotFound)
 	}
 
 	/// [`Self::download`] of any org's invoice, for the operator.
@@ -2168,7 +2222,7 @@ impl Invoices {
 		if let Some(org) = scope.filter(|_| filter.mail_problem && !items.is_empty()) {
 			let ids: Vec<i64> = items.iter().map(|f| f.invoice.id).collect();
 			let since = filter.mail_since.unwrap_or(Timestamp(0));
-			let rows = self.store()?.mail_problems(org, &ids, since).await?;
+			let rows = self.store().mail_problems(org, &ids, since).await?;
 			// Newest first, so the first row seen per invoice wins.
 			for (id, p) in rows {
 				if let Some(f) =
@@ -2178,7 +2232,7 @@ impl Invoices {
 				}
 			}
 		}
-		let total = self.store()?.count_invoices(scope, filter).await?;
+		let total = self.store().count_invoices(scope, filter).await?;
 		let full_page = filter.sort.is_none()
 			&& filter.offset.is_none()
 			&& i64::try_from(items.len()).unwrap_or(i64::MAX) == limit.clamp(1, MAX_PAGE_LIMIT);
@@ -2207,7 +2261,7 @@ impl Invoices {
 			&format!("{y:04}-{:02}-01", u8::from(m)),
 			&format!("{y:04}-{:02}-{:02}", u8::from(m), m.length(y)),
 		)?;
-		self.store()?.invoice_summary(ctx.org()?, &from_month, &today, this_month).await
+		self.store().invoice_summary(ctx.org()?, &from_month, &today, this_month).await
 	}
 
 	/// The acting org's HUF revenue for the local `year`, month by month, on both the invoiced
@@ -2218,7 +2272,7 @@ impl Invoices {
 			return Err(Error::validation(format!("year {year} is out of range")));
 		}
 		let (start, end) = numbering::utc_span(&format!("{year}-01-01"), &format!("{year}-12-31"))?;
-		self.store()?.invoice_revenue(ctx.org()?, year, start, end).await
+		self.store().invoice_revenue(ctx.org()?, year, start, end).await
 	}
 
 	/// The seller's tax-regime revenue limits for the local `year` (default: this one) and how
@@ -2231,7 +2285,7 @@ impl Invoices {
 		};
 		let months = self.revenue(ctx, year).await?;
 		// No seller yet (or no version): a normal-regime seller, so months only and no limits.
-		let store = self.store()?;
+		let store = self.store();
 		let version = match store.seller_for_org(ctx.org()?).await? {
 			Some(seller) => store.current_seller_version(seller.id).await?,
 			None => None,
@@ -2247,10 +2301,11 @@ impl Invoices {
 	/// HTTP, because a checkout handler is retried by machines.
 	pub async fn draft(&self, ctx: &Ctx, req: &NewDraft) -> ClResult<Invoice> {
 		let org = ctx.org()?;
-		let store = self.store()?;
+		let store = self.store();
 		// The gate is the org that owns the *seller*, never the drafting org: `invoices.org_id`
 		// is the buyer, and the taxpayer id the document carries is the seller's.
-		let seller_row = self.seller_admin(ctx).await?;
+		let seller_row = self.seller_of_org(ctx).await?;
+		self.require_document_role(ctx, &seller_row, Role::Admin).await?;
 		issue::seller_open(&seller_row)?;
 
 		// Before the replay return: a replay with an invalid body must fail, not succeed.
@@ -2325,7 +2380,7 @@ impl Invoices {
 			self.check_series(seller_row.id, code).await?;
 		}
 		let org = ctx.org()?;
-		let store = self.store()?;
+		let store = self.store();
 		let party = match &req.billing_party {
 			Party::OrgDefault => store.default_party(org).await?,
 			Party::Uid(uid) => store.party_by_uid(org, uid).await?,
@@ -2417,7 +2472,7 @@ impl Invoices {
 		patch: Option<&InvoicePatch>,
 		edit: impl FnOnce(&mut Vec<crate::money::DraftLine>) -> ClResult<()>,
 	) -> ClResult<Invoice> {
-		let store = self.store()?;
+		let store = self.store();
 		let stored = store.invoice_lines(invoice.id).await?;
 		let mut lines: Vec<crate::money::DraftLine> =
 			stored.iter().map(draft::to_draft).collect::<ClResult<_>>()?;
@@ -2454,7 +2509,7 @@ impl Invoices {
 			None => invoice_discount(&invoice)?,
 		};
 		let currency = patch.and_then(|p| p.currency.as_ref()).unwrap_or(&invoice.currency);
-		let cur = currency::get(self.store()?.as_ref(), currency).await?;
+		let cur = currency::get(self.store().as_ref(), currency).await?;
 		// `edit_line` writes a caller-supplied `unit_price` straight into the set, which is
 		// the one path that does not pass through `draft::resolve`'s step check. Vacuous for
 		// every other caller of `rewrite`, whose prices are already stepped.
@@ -2506,11 +2561,11 @@ impl Invoices {
 
 	pub async fn add_line(&self, ctx: &Ctx, uid: &str, line: Line) -> ClResult<Invoice> {
 		let invoice = self.invoice(ctx, uid).await?;
-		let store = self.store()?;
+		let store = self.store();
 		// The line resolves against the *seller's* catalogue — the org the price and the VAT
 		// code belong to — not `invoice.org_id`, which is the buyer's.
 		let seller = self.seller_of_invoice(&invoice).await?;
-		self.require_seller_role(ctx, &seller, Role::Admin).await?;
+		self.require_document_role(ctx, &seller, Role::Admin).await?;
 		issue::seller_open(&seller)?;
 		let cur = crate::currency::get(store.as_ref(), &invoice.currency).await?;
 		// A draft's `buyer_country` is only snapshotted at issue: read the party's.
@@ -2546,7 +2601,7 @@ impl Invoices {
 	) -> ClResult<Invoice> {
 		let invoice = self.invoice(ctx, uid).await?;
 		let seller = self.seller_of_invoice(&invoice).await?;
-		self.require_seller_role(ctx, &seller, Role::Admin).await?;
+		self.require_document_role(ctx, &seller, Role::Admin).await?;
 		issue::seller_open(&seller)?;
 		self.rewrite(ctx, invoice, None, move |lines| {
 			let index = usize::try_from(line_no)
@@ -2605,7 +2660,7 @@ impl Invoices {
 	pub async fn remove_line(&self, ctx: &Ctx, uid: &str, line_no: u32) -> ClResult<Invoice> {
 		let invoice = self.invoice(ctx, uid).await?;
 		let seller = self.seller_of_invoice(&invoice).await?;
-		self.require_seller_role(ctx, &seller, Role::Admin).await?;
+		self.require_document_role(ctx, &seller, Role::Admin).await?;
 		issue::seller_open(&seller)?;
 		self.rewrite(ctx, invoice, None, move |lines| {
 			let index = usize::try_from(line_no)
@@ -2625,7 +2680,7 @@ impl Invoices {
 		// answers below say anything about the invoice.
 		let stored = self.invoice(ctx, uid).await?;
 		let seller = self.seller_of_invoice(&stored).await?;
-		self.require_seller_role(ctx, &seller, Role::Admin).await?;
+		self.require_document_role(ctx, &seller, Role::Admin).await?;
 		issue::seller_open(&seller)?;
 		check_patch_dates(patch)?;
 		if stored.status != InvoiceStatus::Draft {
@@ -2654,14 +2709,14 @@ impl Invoices {
 			// `pdf::run` short-circuits on an existing `invoice_documents` row and the PDF is
 			// served `immutable, max-age=31536000`, so a note edit after rendering leaves the
 			// statutory document disagreeing with the API forever.
-			if self.store()?.invoice_document(stored.id).await?.is_some() {
+			if self.store().invoice_document(stored.id).await?.is_some() {
 				return Err(conflict(
 					"E-INV-IMMUTABLE",
 					"this invoice's document is rendered; its note is frozen",
 				));
 			}
 			let updated = self
-				.store()?
+				.store()
 				.update_notes(stored.id, notes.map(String::as_str))
 				.await?
 				.ok_or(Error::NotFound)?;
@@ -2683,7 +2738,7 @@ impl Invoices {
 			&& patch.doc_lang.is_undefined()
 			&& Some(party_id) != stored.billing_party_id
 		{
-			let party = self.store()?.party_by_id(party_id).await?.ok_or(Error::NotFound)?;
+			let party = self.store().party_by_id(party_id).await?.ok_or(Error::NotFound)?;
 			patch.doc_lang = party.doc_lang.map_or(Patch::Null, Patch::Value);
 		}
 		let patch = &patch;
@@ -2745,7 +2800,7 @@ impl Invoices {
 		if patch.billing_party_id.is_some() || !patch.fulfilment_date.is_undefined() {
 			return self.rewrite(ctx, stored, Some(patch), |_| Ok(())).await;
 		}
-		let updated = self.store()?.update_draft(stored.id, patch).await?.ok_or_else(not_draft)?;
+		let updated = self.store().update_draft(stored.id, patch).await?.ok_or_else(not_draft)?;
 		self.audit(ctx, "invoice", Some(updated.uid.as_str()), "PATCH").await;
 		Ok(updated)
 	}
@@ -2768,8 +2823,7 @@ impl Invoices {
 		if let Some(party_uid) = party_uid {
 			let org = ctx.org()?;
 			let party_uid = PartyId::parse(party_uid)?;
-			let party =
-				self.store()?.party_by_uid(org, &party_uid).await?.ok_or(Error::NotFound)?;
+			let party = self.store().party_by_uid(org, &party_uid).await?.ok_or(Error::NotFound)?;
 			patch.billing_party_id = Some(party.id);
 		}
 		if let Some(code) = currency {
@@ -2794,7 +2848,7 @@ impl Invoices {
 		let org = ctx.org()?;
 		let invoice = self.invoice(ctx, uid).await?;
 		let seller = self.seller_of_invoice(&invoice).await?;
-		self.require_seller_role(ctx, &seller, Role::Admin).await?;
+		self.require_document_role(ctx, &seller, Role::Admin).await?;
 		issue::seller_open(&seller)?;
 		// **The fulfilment date prices the change, not today** — as in `draft` and `rewrite`.
 		// Resolving on today wrote a `rate_e6` that `invoices.rate_date` does not describe, and
@@ -2808,7 +2862,7 @@ impl Invoices {
 			None => numbering::date_of(Timestamp::now())?,
 		};
 		let (cur, rate_e6) =
-			draft::currency_for(&self.app, self.store()?.as_ref(), org, Some(code), &priced_on)
+			draft::currency_for(&self.app, self.store().as_ref(), org, Some(code), &priced_on)
 				.await?;
 		let old_rate_e6 = invoice.rate_e6;
 		patch.currency = Some(cur.code.clone());
@@ -2819,14 +2873,14 @@ impl Invoices {
 		// change. An **ad-hoc** line is the mirror image — stored verbatim with no markup, so
 		// unfeeding it lost `fee_bp` each time. Ad-hoc lines and both discounts take the
 		// fee-free pair: money in the invoice currency, never catalogue-priced.
-		let old_cur = currency::get(self.store()?.as_ref(), &invoice.currency).await?;
+		let old_cur = currency::get(self.store().as_ref(), &invoice.currency).await?;
 		// Both sides at the seller org's fee: the old one unfeeds what that fee marked up.
 		let base = currency::base(&self.app).await?.code;
 		let (cur, may_convert) =
-			draft::org_conversion(self.store()?.as_ref(), seller.org_id, &cur, &base).await?;
+			draft::org_conversion(self.store().as_ref(), seller.org_id, &cur, &base).await?;
 		let (old_cur, _) =
-			draft::org_conversion(self.store()?.as_ref(), seller.org_id, &old_cur, &base).await?;
-		let store = self.store()?;
+			draft::org_conversion(self.store().as_ref(), seller.org_id, &old_cur, &base).await?;
+		let store = self.store();
 		let mut ids: Vec<i64> = store
 			.invoice_lines_for(&[invoice.id])
 			.await?
@@ -2874,12 +2928,12 @@ impl Invoices {
 	pub async fn delete_draft(&self, ctx: &Ctx, uid: &str) -> ClResult<()> {
 		let invoice = self.invoice(ctx, uid).await?;
 		let seller = self.seller_of_invoice(&invoice).await?;
-		self.require_seller_role(ctx, &seller, Role::Admin).await?;
+		self.require_document_role(ctx, &seller, Role::Admin).await?;
 		issue::seller_open(&seller)?;
 		if invoice.status == InvoiceStatus::Pending {
 			return Err(locked());
 		}
-		let store = self.store()?;
+		let store = self.store();
 		// Inside the hook's transaction, so a hook's writes roll back when nothing was deleted.
 		let delete =
 			async { if store.delete_draft(invoice.id).await? { Ok(()) } else { Err(not_draft()) } };
@@ -2918,13 +2972,13 @@ impl Invoices {
 	pub async fn begin_card_payment(&self, ctx: &Ctx, uid: &str) -> ClResult<bool> {
 		let invoice = self.invoice(ctx, uid).await?;
 		let seller = self.seller_of_invoice(&invoice).await?;
-		self.require_seller_role(ctx, &seller, Role::Admin).await?;
+		self.require_document_role(ctx, &seller, Role::Admin).await?;
 		issue::seller_open(&seller)?;
 		if invoice.status != InvoiceStatus::Draft {
 			return Ok(false);
 		}
 		check_card_dates(&invoice)?;
-		let store = self.store()?;
+		let store = self.store();
 		let card = InvoicePatch { payment_method: Some(PaymentMethod::Card), ..Default::default() };
 		// Two writes, not one transaction — a crash between them leaves an unlocked CARD draft,
 		// which `issue` refuses until re-paid or patched to TRANSFER.
@@ -2956,12 +3010,12 @@ impl Invoices {
 		// The lock is the seller's, as every other mutation here is: `ctx.org()` above scopes the
 		// invoice to the buyer, which is not the org whose taxpayer id the document carries.
 		let seller = self.seller_of_invoice(&invoice).await?;
-		self.require_seller_role(ctx, &seller, Role::Admin).await?;
+		self.require_document_role(ctx, &seller, Role::Admin).await?;
 		// `unlock` stays open on a closed seller: releasing a dead payment is not a new document.
 		if to == InvoiceStatus::Pending {
 			issue::seller_open(&seller)?;
 		}
-		self.store()?.set_status(invoice.id, from, to).await
+		self.store().set_status(invoice.id, from, to).await
 	}
 
 	/// Issue a draft, locked or not. Idempotent on status: an already-`ISSUED` invoice returns
@@ -2977,7 +3031,7 @@ impl Invoices {
 	/// `FAILED`/`NO_EMAIL` row stays as it is; [`Self::mail_resend`] retries those.
 	pub async fn issue_with(&self, ctx: &Ctx, uid: &str, send: Option<bool>) -> ClResult<Invoice> {
 		let invoice = self.invoice(ctx, uid).await?;
-		self.require_seller_role(ctx, &self.seller_of_invoice(&invoice).await?, Role::Admin)
+		self.require_document_role(ctx, &self.seller_of_invoice(&invoice).await?, Role::Admin)
 			.await?;
 		// A CARD invoice is issued from its payment's own lock; unlocked, nothing has paid it.
 		if invoice.payment_method == PaymentMethod::Card && invoice.status == InvoiceStatus::Draft {
@@ -2987,7 +3041,7 @@ impl Invoices {
 			));
 		}
 		let was_open = matches!(invoice.status, InvoiceStatus::Draft | InvoiceStatus::Pending);
-		let store = self.store()?;
+		let store = self.store();
 		let issued = issue::run(&self.app, ctx, store.as_ref(), invoice).await?;
 		if was_open {
 			self.try_audit(ctx, "invoice", Some(issued.uid.as_str()), "ISSUE").await?;
@@ -3006,13 +3060,13 @@ impl Invoices {
 	/// number is peeked, not reserved. Same gate and the same pre-allocation refusals as issue.
 	pub async fn issue_plan(&self, ctx: &Ctx, uid: &str) -> ClResult<issue::IssuePlan> {
 		let invoice = self.open_draft_as_admin(ctx, uid).await?;
-		issue::preview(&self.app, self.store()?.as_ref(), &invoice).await
+		issue::preview(&self.app, self.store().as_ref(), &invoice).await
 	}
 
 	/// The draft `uid` (or `Pending`), gated on the seller admin role; else `not_draft()`.
 	async fn open_draft_as_admin(&self, ctx: &Ctx, uid: &str) -> ClResult<Invoice> {
 		let invoice = self.invoice(ctx, uid).await?;
-		self.require_seller_role(ctx, &self.seller_of_invoice(&invoice).await?, Role::Admin)
+		self.require_document_role(ctx, &self.seller_of_invoice(&invoice).await?, Role::Admin)
 			.await?;
 		if !matches!(invoice.status, InvoiceStatus::Draft | InvoiceStatus::Pending) {
 			return Err(not_draft());
@@ -3024,7 +3078,7 @@ impl Invoices {
 	/// spot, stored nowhere. Same gate and refusals as [`Self::issue_plan`].
 	pub async fn preview_pdf(&self, ctx: &Ctx, uid: &str) -> ClResult<Vec<u8>> {
 		let invoice = self.open_draft_as_admin(ctx, uid).await?;
-		crate::pdf::preview(&self.app, self.store()?.as_ref(), &invoice, None).await
+		crate::pdf::preview(&self.app, self.store().as_ref(), &invoice, None).await
 	}
 
 	/// The same preview for a draft body that is never persisted (the subscription editor).
@@ -3032,8 +3086,9 @@ impl Invoices {
 	/// then planned as issue would plan it. `request_id` is ignored: nothing is written.
 	pub async fn preview_draft_pdf(&self, ctx: &Ctx, req: &NewDraft) -> ClResult<Vec<u8>> {
 		let org = ctx.org()?;
-		let store = self.store()?;
-		let seller_row = self.seller_admin(ctx).await?;
+		let store = self.store();
+		let seller_row = self.seller_of_org(ctx).await?;
+		self.require_document_role(ctx, &seller_row, Role::Admin).await?;
 		issue::seller_open(&seller_row)?;
 		let prepared = self.prepare_draft(ctx, req, &seller_row).await?;
 		// The row `create_draft_full` would write, held in memory only. `id` 0 is never read:
@@ -3054,7 +3109,7 @@ impl Invoices {
 	/// The seller's series, default first. Read gate as [`Self::seller`].
 	pub async fn list_series(&self, ctx: &Ctx) -> ClResult<Vec<SellerSeries>> {
 		let seller = self.seller_of_org(ctx).await?;
-		self.store()?.list_series(seller.id).await
+		self.store().list_series(seller.id).await
 	}
 
 	/// A new series; `isDefault: true` makes it the default and moves `sellers.series_code`.
@@ -3073,7 +3128,7 @@ impl Invoices {
 			return Err(bad_text("code must not be blank".into()));
 		}
 		self.hold_logo(ctx, seller.org_id, &patch.logo_blob).await?;
-		let series = self.store()?.create_series(seller.id, code, patch).await?;
+		let series = self.store().create_series(seller.id, code, patch).await?;
 		self.audit(ctx, "seller_series", Some(code), "CREATE").await;
 		Ok(series)
 	}
@@ -3090,7 +3145,7 @@ impl Invoices {
 	) -> ClResult<SellerSeries> {
 		let seller = self.seller_admin(ctx).await?;
 		issue::seller_open(&seller)?;
-		let current = crate::store::series_by_code(self.store()?.as_ref(), seller.id, code)
+		let current = crate::store::series_by_code(self.store().as_ref(), seller.id, code)
 			.await?
 			.ok_or(Error::NotFound)?;
 		if patch.is_default == Some(false) && current.is_default {
@@ -3098,7 +3153,7 @@ impl Invoices {
 		}
 		self.hold_logo(ctx, seller.org_id, &patch.logo_blob).await?;
 		let series = self
-			.store()?
+			.store()
 			.update_series(seller.id, code, patch)
 			.await?
 			.ok_or(Error::NotFound)?;
@@ -3111,7 +3166,7 @@ impl Invoices {
 	pub async fn delete_series(&self, ctx: &Ctx, code: &str) -> ClResult<()> {
 		let seller = self.seller_admin(ctx).await?;
 		issue::seller_open(&seller)?;
-		if !self.store()?.delete_series(seller.id, code).await? {
+		if !self.store().delete_series(seller.id, code).await? {
 			return Err(Error::NotFound);
 		}
 		self.audit(ctx, "seller_series", Some(code), "DELETE").await;
@@ -3121,7 +3176,7 @@ impl Invoices {
 	/// `E-INV-SERIES-UNKNOWN` unless `code` is one of the seller's series. The store checks
 	/// again at allocation; this answers at draft/patch time, while the draft is correctable.
 	async fn check_series(&self, seller_id: i64, code: &str) -> ClResult<()> {
-		if crate::store::series_by_code(self.store()?.as_ref(), seller_id, code)
+		if crate::store::series_by_code(self.store().as_ref(), seller_id, code)
 			.await?
 			.is_some()
 		{
@@ -3136,7 +3191,7 @@ impl Invoices {
 	/// seller versions still name it); release per holder if logo churn ever matters.
 	async fn hold_logo(&self, ctx: &Ctx, org: i64, logo: &Patch<String>) -> ClResult<()> {
 		if let Patch::Value(uid) = logo {
-			let blobs = mintworks_core::blob::Blobs::new(&self.app);
+			let blobs = mintworks_core::blob::Blobs::from_app(&self.app)?;
 			let blob = blobs.get(ctx, uid).await?;
 			if blob.org_id != org {
 				return Err(Error::NotFound);
@@ -3169,7 +3224,7 @@ impl Invoices {
 		uid: &str,
 	) -> ClResult<(mintworks_core::store::Blob, Vec<u8>)> {
 		mintworks_core::auth_mw::require_role(&self.app, ctx, Role::Member).await?;
-		let blobs = mintworks_core::blob::Blobs::new(&self.app);
+		let blobs = mintworks_core::blob::Blobs::from_app(&self.app)?;
 		let blob = blobs.get(ctx, uid).await?;
 		if blob.org_id != ctx.org()?
 			|| !matches!(blob.mime.as_str(), "image/png" | "image/jpeg")
@@ -3196,7 +3251,7 @@ impl Invoices {
 				"the logo must be a PNG or JPEG image matching its Content-Type".into(),
 			));
 		};
-		mintworks_core::blob::Blobs::new(&self.app)
+		mintworks_core::blob::Blobs::from_app(&self.app)?
 			.put(ctx, ctx.org()?, body, mime, None)
 			.await
 	}
@@ -3244,7 +3299,7 @@ impl Invoices {
 		check_notes(Some(reason))?;
 		let original = self.invoice(ctx, uid).await?;
 		let seller = self.seller_of_invoice(&original).await?;
-		self.require_seller_role(ctx, &seller, Role::Admin).await?;
+		self.require_document_role(ctx, &seller, Role::Admin).await?;
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
 		issue::seller_open(&seller)?;
 		// Only the NAV reasons refuse here; DRAFT / ALREADY_STORNOED / IS_STORNO keep
@@ -3255,7 +3310,7 @@ impl Invoices {
 		{
 			return Err(storno_blocked(reason));
 		}
-		let store = self.store()?;
+		let store = self.store();
 		let cancelled = storno::run(&self.app, ctx, store.as_ref(), &original, reason).await?;
 		self.try_audit(ctx, "invoice", Some(cancelled.uid.as_str()), "STORNO").await?;
 		self.after_issue(ctx, &cancelled, send).await;
@@ -3278,10 +3333,10 @@ impl Invoices {
 	/// counter-invoice — which is not a state NAV accepts.
 	pub async fn mark_paid(&self, ctx: &Ctx, uid: &str) -> ClResult<Invoice> {
 		let invoice = self.invoice(ctx, uid).await?;
-		self.require_seller_role(ctx, &self.seller_of_invoice(&invoice).await?, Role::Admin)
+		self.require_document_role(ctx, &self.seller_of_invoice(&invoice).await?, Role::Admin)
 			.await?;
 		require_transfer(&invoice)?;
-		if !self.store()?.mark_paid(invoice.id).await? {
+		if !self.store().mark_paid(invoice.id).await? {
 			return Err(Error::coded(
 				StatusCode::CONFLICT,
 				"E-INV-IMMUTABLE",
@@ -3310,10 +3365,10 @@ impl Invoices {
 		// rejects it, and this method reads the invoice first, so it cannot repair the row.
 		let paid_amount = Money(bounded(paid_amount.0)?);
 		let invoice = self.invoice(ctx, uid).await?;
-		self.require_seller_role(ctx, &self.seller_of_invoice(&invoice).await?, Role::Admin)
+		self.require_document_role(ctx, &self.seller_of_invoice(&invoice).await?, Role::Admin)
 			.await?;
 		require_transfer(&invoice)?;
-		if !self.store()?.set_paid(invoice.id, paid_amount, paid_at).await? {
+		if !self.store().set_paid(invoice.id, paid_amount, paid_at).await? {
 			return Err(Error::coded(
 				StatusCode::CONFLICT,
 				"E-INV-IMMUTABLE",
@@ -3331,7 +3386,7 @@ impl Invoices {
 		let invoice = self.draft(ctx, req).await?;
 		// A retried `request_id` hands back the already-issued row; that must not emit twice.
 		let was_open = matches!(invoice.status, InvoiceStatus::Draft | InvoiceStatus::Pending);
-		let store = self.store()?;
+		let store = self.store();
 		let issued = issue::run(&self.app, ctx, store.as_ref(), invoice).await?;
 		self.try_audit(ctx, "invoice", Some(issued.uid.as_str()), "ISSUE").await?;
 		if was_open {
@@ -3439,6 +3494,259 @@ async fn read_head(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 	let mut head = Vec::with_capacity(8);
 	tokio::fs::File::open(path).await?.take(8).read_to_end(&mut head).await?;
 	Ok(head)
+}
+
+/// The route bundles' entry points: each takes a wire body, resolves the currency its amounts
+/// are in, calls the domain method and hydrates the result, so a handler makes one call.
+impl Invoices {
+	/// `POST /api/invoices`: [`Self::draft`] from a wire body, hydrated.
+	///
+	/// # Errors
+	/// `E-INV-LINE` (400) on a malformed line; otherwise see [`Self::draft`].
+	pub async fn draft_body(&self, ctx: &Ctx, body: NewDraftBody) -> ClResult<FullInvoice> {
+		let cur = self.currency(ctx, body.currency.as_ref()).await?;
+		let draft = self.draft(ctx, &body.into_draft(&cur)?).await?;
+		self.hydrate(ctx, draft, true).await
+	}
+
+	/// `PATCH /api/invoices/{uid}`: [`Self::patch_by_uid`] from a wire body, hydrated.
+	///
+	/// # Errors
+	/// See [`Self::patch_by_uid`].
+	pub async fn patch_body(
+		&self,
+		ctx: &Ctx,
+		uid: &str,
+		body: InvoicePatchBody,
+	) -> ClResult<FullInvoice> {
+		let patch = InvoicePatch {
+			payment_method: body.payment_method,
+			fulfilment_date: body.fulfilment_date,
+			due_date: body.due_date,
+			period_start: body.period_start,
+			period_end: body.period_end,
+			notes: body.notes,
+			series_code: body.series_code,
+			doc_lang: body.doc_lang,
+			keep_draft: body.keep_draft,
+			..Default::default()
+		};
+		let updated = self
+			.patch_by_uid(
+				ctx,
+				uid,
+				body.billing_party_uid.as_deref(),
+				body.currency.as_ref(),
+				&patch,
+			)
+			.await?;
+		self.hydrate(ctx, updated, true).await
+	}
+
+	/// `POST /api/invoices/preview`: a stored draft or an unsaved draft body, as a preview PDF.
+	///
+	/// # Errors
+	/// See [`Self::preview_pdf`] and [`Self::preview_draft_pdf`].
+	pub async fn preview_body(&self, ctx: &Ctx, body: PreviewBody) -> ClResult<Vec<u8>> {
+		match body {
+			PreviewBody::Uid { uid } => self.preview_pdf(ctx, &uid).await,
+			PreviewBody::Draft(body) => {
+				let cur = self.currency(ctx, body.currency.as_ref()).await?;
+				self.preview_draft_pdf(ctx, &(*body).into_draft(&cur)?).await
+			}
+		}
+	}
+
+	/// `POST /api/invoices/{uid}/lines`: [`Self::add_line`] from a wire body, hydrated.
+	///
+	/// # Errors
+	/// `E-INV-LINE` (400) on a malformed line; otherwise see [`Self::add_line`].
+	pub async fn add_line_body(
+		&self,
+		ctx: &Ctx,
+		uid: &str,
+		body: LineBody,
+	) -> ClResult<FullInvoice> {
+		let cur = self.invoice_currency(ctx, uid).await?;
+		let updated = self.add_line(ctx, uid, body.into_line(&cur)?).await?;
+		self.hydrate(ctx, updated, true).await
+	}
+
+	/// `PATCH /api/invoices/{uid}/lines/{lineNo}`: [`Self::edit_line`] from a wire body, hydrated.
+	///
+	/// # Errors
+	/// See [`Self::edit_line`].
+	pub async fn edit_line_body(
+		&self,
+		ctx: &Ctx,
+		uid: &str,
+		line_no: u32,
+		body: LinePatchBody,
+	) -> ClResult<FullInvoice> {
+		let cur = self.invoice_currency(ctx, uid).await?;
+		let updated = self.edit_line(ctx, uid, line_no, body.into_patch(&cur)?).await?;
+		self.hydrate(ctx, updated, true).await
+	}
+
+	/// [`Self::remove_line`], hydrated.
+	///
+	/// # Errors
+	/// See [`Self::remove_line`].
+	pub async fn remove_line_full(
+		&self,
+		ctx: &Ctx,
+		uid: &str,
+		line_no: u32,
+	) -> ClResult<FullInvoice> {
+		let updated = self.remove_line(ctx, uid, line_no).await?;
+		self.hydrate(ctx, updated, true).await
+	}
+
+	/// [`Self::issue_opts`], hydrated.
+	///
+	/// # Errors
+	/// See [`Self::issue_opts`].
+	pub async fn issue_full(
+		&self,
+		ctx: &Ctx,
+		uid: &str,
+		opts: &crate::manage::IssueOpts,
+	) -> ClResult<FullInvoice> {
+		let issued = self.issue_opts(ctx, uid, opts).await?;
+		self.hydrate(ctx, issued, true).await
+	}
+
+	/// [`Self::storno_with`], hydrated: the STORNO counter-invoice, not the cancelled one.
+	///
+	/// # Errors
+	/// See [`Self::storno_with`].
+	pub async fn storno_full(
+		&self,
+		ctx: &Ctx,
+		uid: &str,
+		reason: &str,
+		send: Option<bool>,
+	) -> ClResult<FullInvoice> {
+		let cancelled = self.storno_with(ctx, uid, reason, send).await?;
+		self.hydrate(ctx, cancelled, true).await
+	}
+}
+
+impl LineBody {
+	/// The four unset fields of a catalogue line are filled from the `services` row later,
+	/// by `draft::resolve`; an ad-hoc line must carry its own.
+	pub(crate) fn into_line(self, cur: &Currency) -> ClResult<Line> {
+		let bad = |msg: &'static str| Error::coded(StatusCode::BAD_REQUEST, "E-INV-LINE", msg);
+		// `serviceCode` with `unitPrice`/`vatCode` is refused by `draft::resolve`, the trust
+		// boundary: a copy of the rule here would let `Invoices::draft` bypass it.
+		let unit_price = self.unit_price.as_ref().map(|w| catalog::money_in(w, cur)).transpose()?;
+		let discount = discount_of(self.discount_kind, self.discount_value)?;
+		// Blank is not absent: NAV's `lineDescription` is `SimpleText512NotBlankType`, so an
+		// empty string is filed, rejected, and retried eight times, then hourly by
+		// `NAV_SWEEP` forever.
+		let blank = |s: &Option<String>| s.as_ref().is_none_or(|v| v.trim().is_empty());
+		if self.service_code.is_none() {
+			if blank(&self.description) || blank(&self.unit) {
+				return Err(bad("an ad-hoc line needs a description and a unit"));
+			}
+			// No `services` row to fall back on, and `Money::ZERO` passes the step, sign and
+			// `draft::price` checks below. An explicit `"0.00"` stays legal.
+			if self.unit_price.is_none() {
+				return Err(bad("an ad-hoc line needs a unit price"));
+			}
+		}
+		// `vatCode` is optional on the wire for an ad-hoc line and defaults to `STD27`; on a
+		// catalogue line it stays `None`, which is what `resolve` refuses.
+		let vat_code = match &self.service_code {
+			Some(_) => self.vat_code,
+			None => Some(self.vat_code.unwrap_or(VatCode::Std27)),
+		};
+		Ok(Line {
+			unit_price,
+			discount,
+			vat_code,
+			code: self.service_code,
+			description: self.description.unwrap_or_default(),
+			unit: self.unit.unwrap_or_default(),
+			qty: self.qty,
+			discount_description: self.discount_description,
+			note: self.note,
+			backing_code: None,
+			product: self.product,
+		})
+	}
+}
+
+impl NewDraftBody {
+	pub(crate) fn into_draft(self, cur: &Currency) -> ClResult<NewDraft> {
+		let billing_party = match &self.billing_party_uid {
+			Some(uid) => Party::Uid(PartyId::parse(uid)?),
+			None => Party::OrgDefault,
+		};
+		let mut lines = Vec::with_capacity(self.lines.len());
+		for line in self.lines {
+			lines.push(line.into_line(cur)?);
+		}
+		Ok(NewDraft {
+			billing_party,
+			lines,
+			discount: discount_of(self.discount_kind, self.discount_value)?,
+			request_id: self.request_id,
+			payment_method: self.payment_method,
+			currency: self.currency,
+			fulfilment_date: self.fulfilment_date,
+			due_date: self.due_date,
+			period_start: self.period_start,
+			period_end: self.period_end,
+			notes: self.notes,
+			series_code: self.series_code,
+			doc_lang: self.doc_lang,
+			keep_draft: self.keep_draft,
+		})
+	}
+}
+
+impl LinePatchBody {
+	pub(crate) fn into_patch(self, cur: &Currency) -> ClResult<LinePatch> {
+		// `LinePatch::discount` is `Option<Option<_>>`: outer absent leaves it alone, inner
+		// `None` clears it. An explicit `null` on either half is the clear.
+		let discount = match (self.discount_kind, self.discount_value) {
+			(Patch::Undefined, Patch::Undefined) => None,
+			(Patch::Null, _) | (_, Patch::Null) => Some(None),
+			(kind, value) => Some(discount_of(
+				match kind {
+					Patch::Value(k) => Some(k),
+					_ => None,
+				},
+				match value {
+					Patch::Value(v) => Some(v),
+					_ => None,
+				},
+			)?),
+		};
+		let unit_price = match &self.unit_price {
+			Some(w) => Some(catalog::money_in(w, cur)?),
+			None => None,
+		};
+		Ok(LinePatch {
+			unit_price,
+			discount,
+			description: self.description,
+			qty: self.qty,
+			vat_code: self.vat_code,
+			discount_description: match self.discount_description {
+				Patch::Undefined => None,
+				Patch::Null => Some(None),
+				Patch::Value(v) => Some(Some(v)),
+			},
+			note: match self.note {
+				Patch::Undefined => None,
+				Patch::Null => Some(None),
+				Patch::Value(v) => Some(Some(v)),
+			},
+			product: self.product,
+		})
+	}
 }
 
 #[cfg(test)]

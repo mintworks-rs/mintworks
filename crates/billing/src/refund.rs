@@ -17,6 +17,7 @@ use mintworks_core::prelude::*;
 
 use crate::provider::{PaymentState, providers};
 use crate::store::{Payment, RefundRecord, store};
+use crate::{E_AMOUNT, E_CAPABILITY, E_CURRENCY, E_PROVIDER, E_STATE};
 
 fn pay(status: StatusCode, code: &'static str, msg: &'static str) -> Error {
 	Error::coded(status, code, msg)
@@ -35,7 +36,7 @@ const REFUNDABLE: [PaymentState; 3] = [
 /// `amount - refunded_amount`.
 ///
 /// **Operator-only and step-up**, as [`crate::allocate::manual`] is.
-pub async fn refund(
+pub(crate) async fn refund(
 	app: &App,
 	ctx: &Ctx,
 	payment_uid: &PaymentId,
@@ -49,7 +50,7 @@ pub async fn refund(
 	// to a selected org — scoping here refused the payment it had just created.
 	let payment = bstore.payment_by_uid(None, payment_uid).await?.ok_or(Error::NotFound)?;
 	if !REFUNDABLE.contains(&payment.status) {
-		return Err(pay(StatusCode::CONFLICT, "E-PAY-STATE", "this payment cannot be refunded"));
+		return Err(pay(StatusCode::CONFLICT, E_STATE, "this payment cannot be refunded"));
 	}
 	// Before the payout, which is irreversible: the event must not be lost after it.
 	let org = crate::allocate::org_uid(app, payment.org_id).await?;
@@ -61,13 +62,13 @@ pub async fn refund(
 	{
 		return Err(pay(
 			StatusCode::BAD_REQUEST,
-			"E-PAY-CURRENCY",
+			E_CURRENCY,
 			"the refund and the payment are in different currencies",
 		));
 	}
 	// Read before the payout, never after: `provider.refund` is irreversible, so a refusal or a
 	// driver error below it gave back money and recorded nothing — not even the
-	// `PAYMENT_REFUND_UNRECORDED` row `A-PAY-REFUND-UNRECORDED` is built from, and every retry
+	// `PAYMENT_REFUND_UNRECORDED` row `A-BILLING-REFUND-UNRECORDED` is built from, and every retry
 	// re-ran the same refusal.
 	//
 	// Which allocation the negative row reverses: the one that actually moved money, never the
@@ -79,7 +80,7 @@ pub async fn refund(
 	if allocations.iter().filter(|a| a.amount.0 != 0).count() > 1 {
 		return Err(pay(
 			StatusCode::CONFLICT,
-			"E-PAY-STATE",
+			E_STATE,
 			"this payment settles more than one invoice; reverse the allocations first",
 		));
 	}
@@ -99,7 +100,7 @@ pub async fn refund(
 	if asked.0 <= 0 || asked.0 > remaining {
 		return Err(pay(
 			StatusCode::BAD_REQUEST,
-			"E-PAY-AMOUNT",
+			E_AMOUNT,
 			"the amount must be positive and at most the unrefunded remainder; \
 			 a partial capture has to be recorded as an allocation first",
 		));
@@ -111,17 +112,17 @@ pub async fn refund(
 		None => asked,
 		Some(id) => {
 			let provider = providers(app)?.get(id).ok_or_else(|| {
-				pay(StatusCode::BAD_REQUEST, "E-PAY-PROVIDER", "unknown payment provider")
+				pay(StatusCode::BAD_REQUEST, E_PROVIDER, "unknown payment provider")
 			})?;
 			if asked.0 < remaining && !provider.capabilities().partial_refund {
 				return Err(pay(
 					StatusCode::BAD_REQUEST,
-					"E-PAY-CAPABILITY",
+					E_CAPABILITY,
 					"this provider cannot refund part of a payment",
 				));
 			}
 			let reference = payment.provider_ref.as_deref().ok_or_else(|| {
-				pay(StatusCode::CONFLICT, "E-PAY-STATE", "this payment has no gateway reference")
+				pay(StatusCode::CONFLICT, E_STATE, "this payment has no gateway reference")
 			})?;
 			// Stable across retries of the *same* logical refund and different across distinct
 			// ones: a retry after a failure that recorded nothing reuses the key, while a genuine
@@ -130,7 +131,7 @@ pub async fn refund(
 			// What the gateway says it gave back, not what was asked for: a provider without
 			// `partial_refund` may round a partial up to the whole payment. Clamped because
 			// `refunded_amount <= amount` is a table CHECK and would otherwise be a driver
-			// error rather than `E-PAY-AMOUNT`.
+			// error rather than `E-BILLING-AMOUNT`.
 			Money(
 				provider
 					.refund(reference, asked, &request_id)
@@ -184,7 +185,7 @@ pub async fn refund(
 			// A concurrent request that recorded this same gateway refund is not a discrepancy:
 			// both derived one idempotency key from one `refunded_amount`, so the gateway paid
 			// out once and the other request booked it. Alerting would be a false
-			// `A-PAY-REFUND-UNRECORDED`, an ERROR nobody can clear.
+			// `A-BILLING-REFUND-UNRECORDED`, an ERROR nobody can clear.
 			let current = bstore.payment(payment.id).await?;
 			if let Some(p) = current
 				&& p.refunded_amount.0 >= payment.refunded_amount.0 + given.0
@@ -192,7 +193,7 @@ pub async fn refund(
 				return Ok(p);
 			}
 			// The gateway has already paid out. Nothing in our tables records it, so the money
-			// is gone and the operator's retry would send it twice — `A-PAY-REFUND-UNRECORDED`
+			// is gone and the operator's retry would send it twice — `A-BILLING-REFUND-UNRECORDED`
 			// is what carries that to a human, since a log line reaches nobody.
 			audit::detached(
 				&app.store,
@@ -212,7 +213,7 @@ pub async fn refund(
 		}
 		return Err(pay(
 			StatusCode::CONFLICT,
-			"E-PAY-STATE",
+			E_STATE,
 			"the payment moved, or the refund would exceed it",
 		));
 	}

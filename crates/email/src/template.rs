@@ -9,12 +9,15 @@
 //! Each dir's `partials/<name>.{html,txt}.hbs` is a partial of that format, `{{> name}}`; an
 //! app dir's partial replaces the framework's of the same name.
 //!
+//! The framework's own templates are compiled in: [`BUILTIN`] is a pseudo-dir that resolves
+//! against [`EMBEDDED`] instead of the filesystem, so a binary needs no checkout beside it.
+//!
 //! Rendering is strict: a variable the template names and the caller did not supply is an
 //! error, not an empty string. A mail with a blank activation link is worse than a job
 //! that fails loudly and retries.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use handlebars::Handlebars;
@@ -28,6 +31,212 @@ pub struct Rendered {
 	pub subject: String,
 	pub html: String,
 	pub text: String,
+}
+
+/// The pseudo-dir of the embedded templates, last in every dir list. The NUL makes it a path no
+/// filesystem holds, so a real directory can never shadow it.
+pub const BUILTIN: &str = "\0mintworks-email";
+
+/// `templates/email/` at the repository root, by path relative to that dir.
+// Hand-kept table (no embedding crate): a new template file needs its line here.
+static EMBEDDED: &[(&str, &str)] = &[
+	("activation.html.hbs", include_str!("../../../templates/email/activation.html.hbs")),
+	("activation.hu.html.hbs", include_str!("../../../templates/email/activation.hu.html.hbs")),
+	("activation.hu.txt.hbs", include_str!("../../../templates/email/activation.hu.txt.hbs")),
+	("activation.txt.hbs", include_str!("../../../templates/email/activation.txt.hbs")),
+	("alert.html.hbs", include_str!("../../../templates/email/alert.html.hbs")),
+	("alert.hu.html.hbs", include_str!("../../../templates/email/alert.hu.html.hbs")),
+	("alert.hu.txt.hbs", include_str!("../../../templates/email/alert.hu.txt.hbs")),
+	("alert.txt.hbs", include_str!("../../../templates/email/alert.txt.hbs")),
+	("invoice_mail.html.hbs", include_str!("../../../templates/email/invoice_mail.html.hbs")),
+	(
+		"invoice_mail.hu-en.html.hbs",
+		include_str!("../../../templates/email/invoice_mail.hu-en.html.hbs"),
+	),
+	(
+		"invoice_mail.hu-en.txt.hbs",
+		include_str!("../../../templates/email/invoice_mail.hu-en.txt.hbs"),
+	),
+	("invoice_mail.hu.html.hbs", include_str!("../../../templates/email/invoice_mail.hu.html.hbs")),
+	("invoice_mail.hu.txt.hbs", include_str!("../../../templates/email/invoice_mail.hu.txt.hbs")),
+	("invoice_mail.txt.hbs", include_str!("../../../templates/email/invoice_mail.txt.hbs")),
+	("org_invite.html.hbs", include_str!("../../../templates/email/org_invite.html.hbs")),
+	("org_invite.hu.html.hbs", include_str!("../../../templates/email/org_invite.hu.html.hbs")),
+	("org_invite.hu.txt.hbs", include_str!("../../../templates/email/org_invite.hu.txt.hbs")),
+	("org_invite.txt.hbs", include_str!("../../../templates/email/org_invite.txt.hbs")),
+	("password_reset.html.hbs", include_str!("../../../templates/email/password_reset.html.hbs")),
+	(
+		"password_reset.hu.html.hbs",
+		include_str!("../../../templates/email/password_reset.hu.html.hbs"),
+	),
+	(
+		"password_reset.hu.txt.hbs",
+		include_str!("../../../templates/email/password_reset.hu.txt.hbs"),
+	),
+	("password_reset.txt.hbs", include_str!("../../../templates/email/password_reset.txt.hbs")),
+	(
+		"payment_reminder.html.hbs",
+		include_str!("../../../templates/email/payment_reminder.html.hbs"),
+	),
+	(
+		"payment_reminder.hu.html.hbs",
+		include_str!("../../../templates/email/payment_reminder.hu.html.hbs"),
+	),
+	(
+		"payment_reminder.hu.txt.hbs",
+		include_str!("../../../templates/email/payment_reminder.hu.txt.hbs"),
+	),
+	("payment_reminder.txt.hbs", include_str!("../../../templates/email/payment_reminder.txt.hbs")),
+	("role_invite.html.hbs", include_str!("../../../templates/email/role_invite.html.hbs")),
+	("role_invite.hu.html.hbs", include_str!("../../../templates/email/role_invite.hu.html.hbs")),
+	("role_invite.hu.txt.hbs", include_str!("../../../templates/email/role_invite.hu.txt.hbs")),
+	("role_invite.txt.hbs", include_str!("../../../templates/email/role_invite.txt.hbs")),
+	("storno_mail.html.hbs", include_str!("../../../templates/email/storno_mail.html.hbs")),
+	(
+		"storno_mail.hu-en.html.hbs",
+		include_str!("../../../templates/email/storno_mail.hu-en.html.hbs"),
+	),
+	(
+		"storno_mail.hu-en.txt.hbs",
+		include_str!("../../../templates/email/storno_mail.hu-en.txt.hbs"),
+	),
+	("storno_mail.hu.html.hbs", include_str!("../../../templates/email/storno_mail.hu.html.hbs")),
+	("storno_mail.hu.txt.hbs", include_str!("../../../templates/email/storno_mail.hu.txt.hbs")),
+	("storno_mail.txt.hbs", include_str!("../../../templates/email/storno_mail.txt.hbs")),
+	(
+		"subscription_invoice.html.hbs",
+		include_str!("../../../templates/email/subscription_invoice.html.hbs"),
+	),
+	(
+		"subscription_invoice.hu.html.hbs",
+		include_str!("../../../templates/email/subscription_invoice.hu.html.hbs"),
+	),
+	(
+		"subscription_invoice.hu.txt.hbs",
+		include_str!("../../../templates/email/subscription_invoice.hu.txt.hbs"),
+	),
+	(
+		"subscription_invoice.txt.hbs",
+		include_str!("../../../templates/email/subscription_invoice.txt.hbs"),
+	),
+	(
+		"subscription_payment_due.html.hbs",
+		include_str!("../../../templates/email/subscription_payment_due.html.hbs"),
+	),
+	(
+		"subscription_payment_due.hu.html.hbs",
+		include_str!("../../../templates/email/subscription_payment_due.hu.html.hbs"),
+	),
+	(
+		"subscription_payment_due.hu.txt.hbs",
+		include_str!("../../../templates/email/subscription_payment_due.hu.txt.hbs"),
+	),
+	(
+		"subscription_payment_due.txt.hbs",
+		include_str!("../../../templates/email/subscription_payment_due.txt.hbs"),
+	),
+	(
+		"subscription_trial_ending.html.hbs",
+		include_str!("../../../templates/email/subscription_trial_ending.html.hbs"),
+	),
+	(
+		"subscription_trial_ending.hu.html.hbs",
+		include_str!("../../../templates/email/subscription_trial_ending.hu.html.hbs"),
+	),
+	(
+		"subscription_trial_ending.hu.txt.hbs",
+		include_str!("../../../templates/email/subscription_trial_ending.hu.txt.hbs"),
+	),
+	(
+		"subscription_trial_ending.txt.hbs",
+		include_str!("../../../templates/email/subscription_trial_ending.txt.hbs"),
+	),
+	("welcome.html.hbs", include_str!("../../../templates/email/welcome.html.hbs")),
+	("welcome.hu.html.hbs", include_str!("../../../templates/email/welcome.hu.html.hbs")),
+	("welcome.hu.txt.hbs", include_str!("../../../templates/email/welcome.hu.txt.hbs")),
+	("welcome.txt.hbs", include_str!("../../../templates/email/welcome.txt.hbs")),
+	("layouts/default.html.hbs", include_str!("../../../templates/email/layouts/default.html.hbs")),
+	(
+		"layouts/default.hu.html.hbs",
+		include_str!("../../../templates/email/layouts/default.hu.html.hbs"),
+	),
+	(
+		"layouts/default.hu.txt.hbs",
+		include_str!("../../../templates/email/layouts/default.hu.txt.hbs"),
+	),
+	("layouts/default.txt.hbs", include_str!("../../../templates/email/layouts/default.txt.hbs")),
+	(
+		"layouts/invoice_doc.html.hbs",
+		include_str!("../../../templates/email/layouts/invoice_doc.html.hbs"),
+	),
+	(
+		"partials/invoice_mail_en.html.hbs",
+		include_str!("../../../templates/email/partials/invoice_mail_en.html.hbs"),
+	),
+	(
+		"partials/invoice_mail_en.txt.hbs",
+		include_str!("../../../templates/email/partials/invoice_mail_en.txt.hbs"),
+	),
+	(
+		"partials/invoice_mail_hu.html.hbs",
+		include_str!("../../../templates/email/partials/invoice_mail_hu.html.hbs"),
+	),
+	(
+		"partials/invoice_mail_hu.txt.hbs",
+		include_str!("../../../templates/email/partials/invoice_mail_hu.txt.hbs"),
+	),
+	(
+		"partials/mail_button.html.hbs",
+		include_str!("../../../templates/email/partials/mail_button.html.hbs"),
+	),
+	(
+		"partials/storno_mail_en.html.hbs",
+		include_str!("../../../templates/email/partials/storno_mail_en.html.hbs"),
+	),
+	(
+		"partials/storno_mail_en.txt.hbs",
+		include_str!("../../../templates/email/partials/storno_mail_en.txt.hbs"),
+	),
+	(
+		"partials/storno_mail_hu.html.hbs",
+		include_str!("../../../templates/email/partials/storno_mail_hu.html.hbs"),
+	),
+	(
+		"partials/storno_mail_hu.txt.hbs",
+		include_str!("../../../templates/email/partials/storno_mail_hu.txt.hbs"),
+	),
+];
+
+fn embedded(path: &Path) -> Option<&'static str> {
+	let rel = path.strip_prefix(BUILTIN).ok()?.to_str()?;
+	EMBEDDED.iter().find(|(f, _)| *f == rel).map(|(_, src)| *src)
+}
+
+fn is_file(path: &Path) -> bool {
+	embedded(path).is_some() || path.is_file()
+}
+
+fn read(path: &Path) -> std::io::Result<String> {
+	match embedded(path) {
+		Some(src) => Ok(src.to_owned()),
+		None => std::fs::read_to_string(path),
+	}
+}
+
+/// `<dir>/partials/*.hbs` as (file name, path).
+fn partials(dir: &Path) -> Vec<(String, PathBuf)> {
+	if dir == Path::new(BUILTIN) {
+		return EMBEDDED
+			.iter()
+			.filter_map(|(f, _)| f.strip_prefix("partials/"))
+			.map(|f| (f.to_owned(), dir.join("partials").join(f)))
+			.collect();
+	}
+	let Ok(entries) = std::fs::read_dir(dir.join("partials")) else { return Vec::new() };
+	entries
+		.flatten()
+		.map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+		.collect()
 }
 
 #[derive(Default)]
@@ -70,7 +279,7 @@ fn split(src: &str) -> (Meta, &str) {
 /// alongside it — by the files on disk. Keyed on the request `(dir, name, lang, ext)` it cost
 /// one `is_file` less per render, but every distinct `accounts.locale` that fell back to the
 /// base file registered another copy of it, without limit.
-/// `email.template_dir` is read once per path: editing a template needs a restart.
+/// A file is read once per path: editing an app template needs a restart.
 static SOURCES: LazyLock<Mutex<HashMap<String, String>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -102,10 +311,7 @@ fn registries(dirs: &[PathBuf]) -> ClResult<Arc<Registries>> {
 	plain.register_escape_fn(handlebars::no_escape);
 	// Framework first, so an earlier (app) dir's partial replaces it.
 	for dir in dirs.iter().rev() {
-		let Ok(entries) = std::fs::read_dir(dir.join("partials")) else { continue };
-		for entry in entries.flatten() {
-			let path = entry.path();
-			let file = path.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+		for (file, path) in partials(dir) {
 			let (name, hb) = if let Some(n) = file.strip_suffix(".html.hbs") {
 				(n, &mut html)
 			} else if let Some(n) = file.strip_suffix(".txt.hbs") {
@@ -113,7 +319,7 @@ fn registries(dirs: &[PathBuf]) -> ClResult<Arc<Registries>> {
 			} else {
 				continue;
 			};
-			let src = std::fs::read_to_string(&path)
+			let src = read(&path)
 				.map_err(|e| template_error(format!("email partial {}: {e}", path.display())))?;
 			hb.register_partial(name, src)
 				.map_err(|e| template_error(format!("email partial {}: {e}", path.display())))?;
@@ -160,7 +366,7 @@ fn template_error(msg: impl Into<String>) -> Error {
 /// `<dir>/<name>.<lang>.<ext>.hbs`, falling back to `<dir>/<name>.<ext>.hbs`. Returns the
 /// [`SOURCES`] key beside the source, which is also the name it is registered under.
 #[cfg(test)]
-fn load(dir: &std::path::Path, name: &str, lang: &str, ext: &str) -> ClResult<(String, String)> {
+fn load(dir: &Path, name: &str, lang: &str, ext: &str) -> ClResult<(String, String)> {
 	load_in(&[dir.to_path_buf()], name, lang, ext)
 }
 
@@ -186,7 +392,7 @@ fn find<'d>(
 	let plain = format!("{name}.{ext}.hbs");
 	let files = if safe { vec![localized, plain.clone()] } else { vec![plain.clone()] };
 	dirs.iter()
-		.find_map(|d| files.iter().map(|f| d.join(f)).find(|p| p.is_file()).map(|p| (d, p)))
+		.find_map(|d| files.iter().map(|f| d.join(f)).find(|p| is_file(p)).map(|p| (d, p)))
 		.or_else(|| dirs.last().map(|d| (d, d.join(&plain))))
 		.ok_or_else(|| Error::internal("no email template directory configured"))
 }
@@ -200,7 +406,7 @@ fn load_in(dirs: &[PathBuf], name: &str, lang: &str, ext: &str) -> ClResult<(Str
 		return Ok((key, hit.clone()));
 	}
 
-	let src = std::fs::read_to_string(&path)
+	let src = read(&path)
 		.map_err(|e| template_error(format!("email template {}: {e}", path.display())))?;
 	SOURCES.lock().insert(key.clone(), src.clone());
 	Ok((key, src))
@@ -208,7 +414,7 @@ fn load_in(dirs: &[PathBuf], name: &str, lang: &str, ext: &str) -> ClResult<(Str
 
 /// Renders `name` in `lang` into subject, html and text.
 #[cfg(test)]
-pub fn render(dir: &std::path::Path, name: &str, lang: &str, vars: &Value) -> ClResult<Rendered> {
+pub fn render(dir: &Path, name: &str, lang: &str, vars: &Value) -> ClResult<Rendered> {
 	render_in(&[dir.to_path_buf()], name, lang, vars)
 }
 
@@ -268,12 +474,25 @@ pub fn render_in(dirs: &[PathBuf], name: &str, lang: &str, vars: &Value) -> ClRe
 mod tests {
 	use super::*;
 	use serde_json::json;
-	use std::path::Path;
 
-	/// The shipped templates, so this also fails when one of them names a variable its
+	/// The embedded templates, so this also fails when one of them names a variable its
 	/// producer does not pass.
 	fn dir() -> &'static Path {
-		Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/email"))
+		Path::new(BUILTIN)
+	}
+
+	#[test]
+	fn every_shipped_template_is_embedded() {
+		let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/email"));
+		for sub in ["", "layouts", "partials"] {
+			for e in std::fs::read_dir(root.join(sub)).unwrap().flatten() {
+				let name = e.file_name().into_string().unwrap();
+				if Path::new(&name).extension().is_some_and(|x| x == "hbs") {
+					let rel = if sub.is_empty() { name } else { format!("{sub}/{name}") };
+					assert!(EMBEDDED.iter().any(|(f, _)| *f == rel), "{rel} is not in EMBEDDED");
+				}
+			}
+		}
 	}
 
 	#[test]
@@ -448,6 +667,28 @@ mod tests {
 	#[test]
 	fn strict_mode_rejects_a_missing_variable() {
 		assert!(render(dir(), "activation", "en", &json!({"name": "Anna"})).is_err());
+	}
+
+	/// `EMBEDDED` is hand-kept: a template file without its line is silently absent.
+	#[test]
+	fn every_template_file_is_embedded() {
+		fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+			for e in std::fs::read_dir(dir).unwrap() {
+				let p = e.unwrap().path();
+				if p.is_dir() {
+					walk(root, &p, out);
+				} else {
+					out.push(p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
+				}
+			}
+		}
+		let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/email"));
+		let mut on_disk = Vec::new();
+		walk(root, root, &mut on_disk);
+		on_disk.sort();
+		let mut embedded: Vec<String> = EMBEDDED.iter().map(|(n, _)| (*n).to_owned()).collect();
+		embedded.sort();
+		assert_eq!(on_disk, embedded);
 	}
 }
 

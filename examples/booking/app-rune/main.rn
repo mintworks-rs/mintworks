@@ -27,20 +27,27 @@ const NAV_SOFTWARE_PROD = [
 	("nav.software_dev_country", ""),
 ];
 
+// The seller `seed.rn` files every invoice under, as `app.seller.<field>` settings (env
+// `APP_SELLER_<FIELD>`), each with the suite's value.
+const SELLER = [
+	("series_code", "TST"),
+	("name", "Booking Test Kft."),
+	("tax_number", "12345678242"),
+	("postcode", "1011"),
+	("city", "Budapest"),
+	("street", "Fő utca 1."),
+	("bank_account", "11111111-22222222-33333333"),
+	("bank_name", "Test Bank"),
+];
+
 pub fn main(app) {
-	// A suite has no `.env`: `email.*` is `.required()`, `seed.rn` refuses a missing seller, and
-	// `checkout.rn` needs `APP_BASE_URL`.
-	app.test_default("email.from", "noreply@booking.test");
-	app.test_default("email.smtp.host", "localhost");
-	app.test_env("APP_SELLER_SERIES_CODE", "TST");
-	app.test_env("APP_SELLER_NAME", "Booking Test Kft.");
-	app.test_env("APP_SELLER_TAX_NUMBER", "12345678242");
-	app.test_env("APP_SELLER_POSTCODE", "1011");
-	app.test_env("APP_SELLER_CITY", "Budapest");
-	app.test_env("APP_SELLER_STREET", "Fő utca 1.");
-	app.test_env("APP_SELLER_BANK_ACCOUNT", "11111111-22222222-33333333");
-	app.test_env("APP_SELLER_BANK_NAME", "Test Bank");
-	app.test_env("APP_BASE_URL", "http://localhost:8082");
+	// A suite has no `.env`: `email.*` is `.required()` and `seed.rn` refuses a missing seller.
+	app.test_setting("email.from", "noreply@booking.test");
+	app.test_setting("email.smtp.host", "localhost");
+	for (field, value) in SELLER {
+		app.setting(`app.seller.${field}`, #{ scope: "global", type: "text", "default": "" });
+		app.test_setting(`app.seller.${field}`, value);
+	}
 
 	// `auth.public`, `auth.authenticated`, `email` and the `/api/{*rest}` 404 are on without
 	// asking.
@@ -74,10 +81,19 @@ pub fn main(app) {
 	app.delete("/api/invoices/{uid}", discard).scope("booking");
 	app.get("/api/invoices/{uid}/nav", nav_filing).scope("booking");
 
-	// `$.invoiceUid` is what the unbilled query matches on, so it is never absent: an object
-	// whose body lacks an indexed path indexes as null and matches no `objects::query` value.
-	// `UNBILLED` is that marker, and `booking_view` is what keeps it off the wire.
-	app.object_type("booking", #{ prefix: "bkg", paths: ["$.invoiceUid"] });
+	// `invoice_uid` is NULL while unbilled. SQL is SQLite's dialect (`?` placeholders).
+	app.table("booking", #{
+		cols: #{
+			id:           "INTEGER PRIMARY KEY",
+			org_id:       "INTEGER NOT NULL",
+			service_code: "TEXT NOT NULL",
+			occurred_on:  "TEXT NOT NULL",
+			qty_e6:       "INTEGER NOT NULL",
+			note:         "TEXT",
+			invoice_uid:  "TEXT",
+		},
+		indexes: [["org_id", "invoice_uid"]],
+	});
 
 	app.on_init(seed);
 }
@@ -87,12 +103,6 @@ pub fn main(app) {
 // Every source lands in the root namespace — `mintworks` compiles each `.rn` as one `Source` and
 // there is no `mod` or `use` — so these are visible everywhere and every name in this directory
 // has to be unique.
-
-/// What `invoiceUid` holds while a booking is unbilled. Never `()`: an absent indexed path
-/// indexes as null, which `objects::query` cannot match on.
-fn unbilled() {
-	"OPEN"
-}
 
 /// A missing key is a 400. `obj.name` on an absent field raises inside the VM instead, which
 /// reaches the client as a 500 with no detail.
@@ -111,22 +121,12 @@ fn qty_of_e6(e6) {
 	qty(`${e6 / 1000000}.${frac[1..]}`)
 }
 
-/// An optional deployment value. A set-but-empty variable reads as absent: `env::get` returns
-/// `Ok("")` for `KEY=`, and a blank string reaching `put_seller` is stored rather than skipped.
-fn env_opt(name) {
-	// `env::get` takes its `String` by value, which *moves* it out of the caller's cell; the
-	// interpolation hands it a fresh one so the `()` arm can still name the variable.
-	match env::get(`${name}`)? {
-		() => (),
-		v => if v == "" { () } else { v },
-	}
-}
-
-/// A required deployment value. Absent, refusing to boot is the point: a placeholder lands on
+/// A required `app.seller.<field>`. Blank, refusing to boot is the point: a placeholder lands on
 /// numbered, immutable invoices under a taxpayer that is not the operator's.
-fn env_req(name) {
-	match env_opt(name) {
-		() => Err(err::validation(`${name} must be set in the application's .env`)),
-		v => Ok(v),
+async fn seller(ctx, field) {
+	let v = settings::get(ctx, `app.seller.${field}`, #{}).await?;
+	if v == "" {
+		return Err(err::validation(`app.seller.${field} (APP_SELLER_*) must be set in .env`));
 	}
+	Ok(v)
 }

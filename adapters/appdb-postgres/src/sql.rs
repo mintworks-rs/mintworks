@@ -32,7 +32,7 @@ const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day
 
 /// What `query` and `exec` each accept as a statement's first keyword.
 ///
-/// DDL belongs to `app.table`, transaction control to `db::tx`; `SET`, `RESET`, `DISCARD`,
+/// DDL belongs to `app.table`, transaction control to `tx::run`; `SET`, `RESET`, `DISCARD`,
 /// `LISTEN`, `COPY`, `DO` and `CALL` would change or escape the pooled session, so they are
 /// refused by not being listed.
 ///
@@ -49,7 +49,7 @@ pub(crate) fn allowed(sql: &str, kinds: &[&str]) -> ClResult<()> {
 	Err(mintworks_script::error::db(format!("a db:: statement must start with one of {kinds:?}")))
 }
 
-/// `INSERT`/`UPDATE`/`DELETE … RETURNING`: the one write `query` runs, and only inside `db::tx`.
+/// `INSERT`/`UPDATE`/`DELETE … RETURNING`: the one write `query` runs, and only inside `tx::run`.
 /// A plain token check — a `RETURNING` inside a string literal passes it, and the statement is
 /// then nothing worse than a write the tx was allowed anyway.
 pub(crate) fn returning_dml(sql: &str) -> bool {

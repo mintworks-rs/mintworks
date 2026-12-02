@@ -16,8 +16,21 @@ use std::{
 	sync::Arc,
 };
 
-use mintworks_core::{App, AppBuilder, ClResult, config::Config, error::Error};
-pub use mintworks_script::ModuleFn;
+// What a native module needs, so its crate depends on `mintworks` and `rune` alone.
+pub use axum;
+pub use mintworks_core::{App, AppBuilder, ClResult, config::Config, error::Error};
+pub use mintworks_script::{AppDb, ModuleFn, ScriptCtx, ScriptError, app_db};
+#[cfg(feature = "ai")]
+pub use {
+	mintworks_agent as agent, mintworks_llm as llm, mintworks_memory as memory,
+	mintworks_search as search,
+};
+pub use {
+	mintworks_auth as auth, mintworks_billing as billing, mintworks_core as core,
+	mintworks_email as email, mintworks_entitle as entitle, mintworks_invoice as invoice,
+	mintworks_nav as nav, mintworks_pdf as pdf, mintworks_plans as plans,
+	mintworks_script as script, mintworks_spend as spend,
+};
 
 type Configure = Arc<dyn Fn(AppBuilder) -> AppBuilder + Send + Sync>;
 
@@ -30,7 +43,7 @@ type Command = Arc<dyn Fn(App, Vec<String>) -> BoxFuture<'static, ClResult<()>> 
 #[derive(Clone, Default)]
 pub(crate) struct Ext {
 	pub(crate) modules: Vec<ModuleFn>,
-	pub(crate) configure: Option<Configure>,
+	pub(crate) configure: Vec<Configure>,
 	pub(crate) commands: Vec<(&'static str, Command)>,
 }
 
@@ -53,15 +66,25 @@ impl Host {
 		self
 	}
 
-	/// Applied to the `AppBuilder` after the stock composition. `Fn`, not `FnOnce`: `test`
-	/// rebuilds the application once per case.
+	/// Applied to the `AppBuilder` after the stock composition, every hook in registration
+	/// order. `Fn`, not `FnOnce`: `test` rebuilds the application once per case.
 	#[must_use]
 	pub fn configure(
 		mut self,
 		f: impl Fn(AppBuilder) -> AppBuilder + Send + Sync + 'static,
 	) -> Self {
-		self.ext.configure = Some(Arc::new(f));
+		self.ext.configure.push(Arc::new(f));
 		self
+	}
+
+	/// Per-App state: `init` runs at every build and its value is read back with
+	/// `app.extensions.get::<T>()`, so each `test` case starts fresh — never a process global.
+	#[must_use]
+	pub fn state<T: Clone + Send + Sync + 'static>(
+		self,
+		init: impl Fn() -> T + Send + Sync + 'static,
+	) -> Self {
+		self.configure(move |b| b.extension(init()))
 	}
 
 	/// `mintworks <name> <app-dir> [args…]`: `f` runs once against the built application (store

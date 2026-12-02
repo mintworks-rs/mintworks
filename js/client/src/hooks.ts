@@ -90,10 +90,10 @@ export const urls = {
 	invoiceIssue: (uid: string) => `/api/invoices/${uid}/issue`,
 	invoiceStorno: (uid: string) => `/api/invoices/${uid}/storno`,
 	invoiceCorrect: (uid: string) => `/api/invoices/${uid}/correct`,
-	invoicePaymentManual: (uid: string) => `/api/invoices/${uid}/payments/manual`,
+	invoicePaymentManual: '/api/payments/manual',
 	invoiceTimeline: (uid: string) => `/api/invoices/${uid}/timeline`,
-	invoiceCounts: '/api/invoice-counts',
-	mailIntro: '/api/invoice-mail/intro',
+	invoiceCounts: '/api/invoices/counts',
+	mailIntro: '/api/invoices/mail/intro',
 	currencies: '/api/currencies',
 	seller: '/api/seller',
 	sellerClosed: '/api/seller/closed',
@@ -114,8 +114,8 @@ export const urls = {
 	passkeys: '/api/auth/wa/credentials',
 	passkey: (credentialId: string) => `/api/auth/wa/credentials/${credentialId}`,
 	taxLimits: '/api/invoices/tax-limits',
-	taxpayer: (taxNo: string) => `/api/nav/taxpayer/${encodeURIComponent(taxNo)}`,
-	vies: (euVatId: string) => `/api/vies/${encodeURIComponent(euVatId)}`,
+	taxpayer: (taxNo: string) => `/api/invoices/lookup/taxpayer/${encodeURIComponent(taxNo)}`,
+	vies: (euVatId: string) => `/api/invoices/lookup/vies/${encodeURIComponent(euVatId)}`,
 	sellerLogo: '/api/seller/logo',
 	sellerLogoUrl: (uid: string) => `/api/seller/logo/${uid}`,
 	partiesBulk: '/api/billing-parties/bulk',
@@ -549,7 +549,7 @@ export function useInvoiceTimeline(uid: string) {
 	})
 }
 
-/** `GET /api/invoice-counts`: drafts, NAV errors/attention, email problems and overdue across
+/** `GET /api/invoices/counts`: drafts, NAV errors/attention, email problems and overdue across
  *  the acting org's seller (Member). */
 export function useInvoiceCounts() {
 	return useQuery({
@@ -599,14 +599,14 @@ export function useCorrectInvoice(uid: string) {
 	})
 }
 
-/** `POST /api/invoices/{uid}/payments/manual` (`billing.org_manage`, seller Admin, TRANSFER
- *  invoices) — records a bank payment. 400 `E-PAY-FUTURE` / `E-PAY-AMOUNT`, 409
- *  `E-PAY-ALLOC-EXCEEDS` / `E-PAY-NOT-PAYABLE` / `E-INV-NOT-TRANSFER`. */
+/** `POST /api/payments/manual` (`billing.org_manage`, seller Admin, TRANSFER
+ *  invoices) — records a bank payment. 400 `E-BILLING-FUTURE` / `E-BILLING-AMOUNT`, 409
+ *  `E-BILLING-ALLOC-EXCEEDS` / `E-BILLING-NOT-PAYABLE` / `E-INV-NOT-TRANSFER`. */
 export function useRecordPayment(uid: string) {
 	const done = useInvalidateInvoices()
 	return useMutation({
 		mutationFn: (body: ManualPaymentBody) =>
-			api.post<InvoiceView>(urls.invoicePaymentManual(uid), body),
+			api.post<InvoiceView>(urls.invoicePaymentManual, { ...body, invoiceUid: uid }),
 		onSuccess: done
 	})
 }
@@ -629,7 +629,7 @@ export function useMailIntro() {
 	})
 }
 
-/** `PUT /api/invoice-mail/intro` (org Admin): at most 1000 characters each, no links. */
+/** `PUT /api/invoices/mail/intro` (org Admin): at most 1000 characters each, no links. */
 export function useSetMailIntro() {
 	const qc = useQueryClient()
 	return useMutation({
@@ -798,7 +798,7 @@ export function useTaxLimits(year?: number) {
 	})
 }
 
-/** `GET /api/nav/taxpayer/{taxNo}` (Admin): NAV's record of a Hungarian taxpayer, or null.
+/** `GET /api/invoices/lookup/taxpayer/{taxNo}` (Admin): NAV's record of a Hungarian taxpayer, or null.
  *  Idle until `taxNo` is non-empty. */
 export function useTaxpayerLookup(taxNo: string) {
 	return useQuery({
@@ -810,7 +810,7 @@ export function useTaxpayerLookup(taxNo: string) {
 	})
 }
 
-/** `GET /api/vies/{euVatId}` (Member): the EU VIES record of a VAT id, or null. Idle until
+/** `GET /api/invoices/lookup/vies/{euVatId}` (Member): the EU VIES record of a VAT id, or null. Idle until
  *  `euVatId` is non-empty. */
 export function useViesLookup(euVatId: string) {
 	return useQuery({

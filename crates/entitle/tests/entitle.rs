@@ -55,16 +55,17 @@ async fn setup_with(
 		.config(config)
 		.store(Arc::new(store.clone()) as Arc<dyn mintworks_core::store::CoreStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn EntitleStore>)
-		.extension(Arc::new(store.clone()) as Arc<dyn AuthStore>)
-		.settings(mintworks_auth::SETTINGS);
-	let builder = mintworks_auth::install(builder);
+		.extension(Arc::new(store.clone()) as Arc<dyn AuthStore>);
+	let builder = mintworks_auth::install(builder, ());
 	let app = hook(mintworks_entitle::install(
 		builder,
-		[
-			EntitlementDef::feature("export"),
-			EntitlementDef::limit("seats"),
-			EntitlementDef::meter("credits"),
-		],
+		mintworks_entitle::EntitleConfig {
+			defs: vec![
+				EntitlementDef::feature("export"),
+				EntitlementDef::limit("seats"),
+				EntitlementDef::meter("credits"),
+			],
+		},
 	))
 	.build()
 	.await
@@ -244,8 +245,13 @@ async fn seats_of_account_is_own_only_and_the_gdpr_hook_exports_and_erases() {
 	assert_eq!(ent.seats_of_account(&user(s.member.0), member).await.unwrap().len(), 1);
 	let err = ent.seats_of_account(&user(s.outsider.0), member).await.unwrap_err();
 	assert!(matches!(err, Error::NotFound), "another user's seats are not found");
+	let err = ent
+		.seats_of_account(&user(s.outsider.0).as_system("s"), member)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::NotFound), "escalating does not make an outsider the framework");
 
-	let auth = mintworks_auth::Auth::new(app.clone());
+	let auth = mintworks_auth::Auth::from_app(&app).unwrap();
 	let stepped = Ctx { auth_at: Some(Timestamp::now().0), ..user(s.member.0) };
 	let (_, doc) = auth.export_account(&stepped).await.unwrap();
 	assert_eq!(doc["seats"][0]["org"], s.org.uid.as_str());

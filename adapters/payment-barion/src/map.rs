@@ -41,7 +41,7 @@ pub fn amount_out(amount: Money, currency: &CurrencyCode) -> ClResult<Box<RawVal
 		if amount.0 % 100 != 0 {
 			return Err(Error::coded(
 				StatusCode::BAD_REQUEST,
-				"E-PAY-ROUNDING",
+				mintworks_billing::E_ROUNDING,
 				"Barion takes whole forints and this amount carries fillér",
 			));
 		}
@@ -91,7 +91,7 @@ pub fn payment_state(status: &str) -> ClResult<PaymentState> {
 		// An out-of-date adapter, not a down gateway, so nothing retries into it.
 		_ => {
 			return Err(provider_fault(
-				"E-PAY-PROVIDER-DOWN",
+				mintworks_billing::E_PROVIDER_DOWN,
 				format!("barion: unknown payment status '{status}'"),
 			));
 		}
@@ -299,7 +299,7 @@ pub struct BarionError {
 /// `Err` when the gateway reported a business or authentication fault. The detail is logged
 /// by `Error`'s 5xx path and never reaches a client.
 ///
-/// `E-PAY-PROVIDER`, not `E-PAY-PROVIDER-DOWN`: a named Barion error is the merchant's
+/// `E-BILLING-PROVIDER`, not `E-BILLING-PROVIDER-DOWN`: a named Barion error is the merchant's
 /// configuration or this request — a bad `POSKey`, a rejected payee — and no amount of retrying
 /// fixes either. Every entry is reported, because the first one is often the least specific.
 pub fn check_errors(errors: &[BarionError]) -> ClResult<()> {
@@ -317,7 +317,7 @@ pub fn check_errors(errors: &[BarionError]) -> ClResult<()> {
 		})
 		.collect::<Vec<_>>()
 		.join("; ");
-	Err(provider_fault("E-PAY-PROVIDER", format!("barion: {detail}")))
+	Err(provider_fault(mintworks_billing::E_PROVIDER, format!("barion: {detail}")))
 }
 
 #[derive(Debug, Deserialize)]

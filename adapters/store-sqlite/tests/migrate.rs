@@ -227,10 +227,9 @@ async fn a_v48_database_gains_the_comparison_columns() {
 	assert_eq!(shape(store.read_pool()).await, before);
 }
 
-/// v13 adds the object store and nothing else, so every row a v12 database already holds has to
-/// come through the upgrade untouched.
+/// Every row a v12 database already holds comes through the upgrade untouched.
 #[tokio::test]
-async fn the_v13_upgrade_adds_the_object_store_and_keeps_the_rows_that_were_there() {
+async fn a_v12_database_upgrades_keeping_its_rows() {
 	let db = TmpDb::new("v13-keeps-rows");
 	let store = open_v12(&db).await;
 
@@ -256,8 +255,6 @@ async fn the_v13_upgrade_adds_the_object_store_and_keeps_the_rows_that_were_ther
 		.await
 		.unwrap();
 	assert_eq!(root, "org_root", "the root org was not replaced");
-	assert!(has_table(store.read_pool(), "objects").await);
-	assert!(has_table(store.read_pool(), "object_index").await);
 }
 
 /// Every secret written before v15 was a global one, and it must still be found at org 0.
@@ -380,7 +377,10 @@ async fn a_database_below_the_floor_is_refused_rather_than_stamped_forward() {
 			.await
 			.unwrap();
 	assert_eq!(version, 11, "a refused migration must not stamp");
-	assert!(!has_table(store.read_pool(), "objects").await, "and must not have run its DDL");
+	assert!(
+		!has_table(store.read_pool(), "oauth_identities").await,
+		"and must not have run its DDL"
+	);
 }
 
 // ---------------------------------------------------------------------------------------------

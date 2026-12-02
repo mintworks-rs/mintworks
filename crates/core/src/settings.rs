@@ -955,10 +955,11 @@ impl Settings {
 	}
 }
 
-/// The caller is `account_id` itself. `System` is the application's own code and passes, as it
-/// does [`crate::auth_mw::member_role_on`].
+/// The caller is `account_id` itself. An unescalated `System` is the application's own code and
+/// passes, as it does [`crate::auth_mw::member_role_on`].
 fn is_self(ctx: &Ctx, account_id: i64) -> bool {
-	matches!(ctx.actor, Actor::System { .. }) || ctx.actor.account_id() == Some(account_id)
+	(matches!(ctx.actor, Actor::System { .. }) && !ctx.is_escalated())
+		|| ctx.actor.account_id() == Some(account_id)
 }
 
 /// The `(org, account)` gate, applied after `read_level` so an `Account` key never reaches it.

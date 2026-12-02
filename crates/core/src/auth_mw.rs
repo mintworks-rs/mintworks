@@ -12,7 +12,8 @@
 //!
 //! Enforcement is declared by the route bundle, not by whether a handler happens to extract
 //! `Ctx`: [`require_auth`] answers `401 E-AUTH-TOKEN` itself when no usable token is present,
-//! [`optional_auth`] lets the request through unauthenticated. The `accounts`, `orgs` and
+//! [`optional_auth`] lets the request through unauthenticated; [`RoutePolicy`] declares which of
+//! the two a route takes plus what the caller must hold. The `accounts`, `orgs` and
 //! `memberships` tables belong to `mintworks-auth`, so these are plain string queries —
 //! `mintworks-core` takes no crate dependency on it.
 
@@ -543,6 +544,7 @@ async fn verify_api_key(
 			ses: None,
 			request_id,
 			on_behalf_of: None,
+			escalated: false,
 			impersonated: false,
 		},
 		claims: None,
@@ -571,7 +573,7 @@ fn scope_verb(method: &Method) -> &'static str {
 ///
 /// A scope check in a service handle would be the wrong layer: a consumer calling
 /// `Invoices::issue` directly with a key-derived `Ctx` gets no scope check, and that is
-/// accepted — the service enforces tenant and role, the route decides which endpoints a key
+/// accepted — the service enforces org and role, the route decides which endpoints a key
 /// can reach at all.
 fn check_scope(req: &Request, scopes: Option<&[String]>) -> ClResult<()> {
 	let Some(scopes) = scopes else { return Ok(()) };
@@ -679,7 +681,17 @@ async fn verify_token(
 	let (auth_at, ses) = (claims.auth_at, claims.ses);
 	let impersonated = claims.imp.is_some();
 	Ok(Credential {
-		ctx: Ctx { actor, org_id, ip, auth_at, ses, request_id, on_behalf_of: None, impersonated },
+		ctx: Ctx {
+			actor,
+			org_id,
+			ip,
+			auth_at,
+			ses,
+			request_id,
+			on_behalf_of: None,
+			escalated: false,
+			impersonated,
+		},
 		claims: Some(claims),
 		scopes: None,
 	})
@@ -688,7 +700,8 @@ async fn verify_token(
 /// The caller holds `min` or better on `org_id`, counting any role inherited from an ancestor
 /// org. Re-read from the DB per call rather than trusted from the token's `rol` claim.
 ///
-/// `System` is granted unconditionally — it is the application's own code — and `Public` is
+/// `System` is granted — it is the application's own code — except an escalated one
+/// ([`Ctx::is_escalated`]) outside its own `ctx.org_id`, which is `E-CORE-NOTFOUND`; `Public` is
 /// refused: an anonymous request body carries no membership to walk.
 ///
 /// Here rather than in `mintworks-auth` for the same reason [`require_stepup`] is: this module
@@ -696,8 +709,10 @@ async fn verify_token(
 /// feature crates that must not take a dependency edge on `mintworks-auth`.
 pub async fn require_role_on(app: &App, ctx: &Ctx, org_id: i64, min: Role) -> ClResult<()> {
 	let account_id = match ctx.actor {
-		Actor::System { .. } => return Ok(()),
+		Actor::System { .. } => return escalated_confined(ctx, org_id),
 		Actor::Public { .. } => return Err(forbidden()),
+		// A key is bound to exactly the org it was minted for, as in `member_role_on`.
+		Actor::Key { .. } if ctx.org_id != Some(org_id) => return Err(Error::NotFound),
 		Actor::User { account_id }
 		| Actor::Operator { account_id }
 		| Actor::Key { account_id, .. } => account_id,
@@ -708,12 +723,31 @@ pub async fn require_role_on(app: &App, ctx: &Ctx, org_id: i64, min: Role) -> Cl
 	}
 }
 
-/// The caller's effective role in `org_id`; `None` for `System`, which reaches every org. A
+/// An escalated ctx is `System` only in the org it was escalated in.
+fn escalated_confined(ctx: &Ctx, org_id: i64) -> ClResult<()> {
+	if ctx.is_escalated() && ctx.org_id != Some(org_id) {
+		return Err(Error::NotFound);
+	}
+	Ok(())
+}
+
+/// Calls reserved for the framework itself — a job, an init handler, a webhook — that reach past
+/// any one org (seller minting, org listing, account-wide grants). Anything else, an escalated
+/// ctx included, is `E-AUTH-FORBIDDEN`.
+pub fn require_framework(ctx: &Ctx) -> ClResult<()> {
+	match ctx.actor {
+		Actor::System { .. } if !ctx.is_escalated() => Ok(()),
+		_ => Err(forbidden()),
+	}
+}
+
+/// The caller's effective role in `org_id`; `None` for `System`, which reaches every org (an
+/// escalated one only its own: [`Ctx::is_escalated`]). A
 /// non-member (or an actor with no account) gets `E-CORE-NOTFOUND`, never 403, so an org uid's
 /// existence does not leak; the rank check is the caller's, as `E-AUTH-FORBIDDEN`.
 pub async fn member_role_on(app: &App, ctx: &Ctx, org_id: i64) -> ClResult<Option<Role>> {
 	if matches!(ctx.actor, Actor::System { .. }) {
-		return Ok(None);
+		return escalated_confined(ctx, org_id).map(|()| None);
 	}
 	// A key is bound to exactly the org it was minted for, not its children too.
 	if matches!(ctx.actor, Actor::Key { .. }) && ctx.org_id != Some(org_id) {
@@ -751,7 +785,15 @@ pub async fn require_role(app: &App, ctx: &Ctx, min: Role) -> ClResult<()> {
 /// Name and signature are unchanged so its call sites across the feature crates do not move;
 /// converting individual ones to [`require_role_on`] is a later plan's job.
 pub async fn require_operator(app: &App, ctx: &Ctx) -> ClResult<()> {
+	// Operator calls reach every account, so an escalated root-org ctx is not one.
+	if ctx.is_escalated() {
+		return Err(forbidden());
+	}
 	let root = app.store.root_org_id().await?;
+	// A key bound elsewhere is simply not an operator: `require_role_on`'s NOTFOUND hides an org.
+	if matches!(ctx.actor, Actor::Key { .. }) && ctx.org_id != Some(root) {
+		return Err(forbidden());
+	}
 	require_role_on(app, ctx, root, Role::Admin).await
 }
 
@@ -787,6 +829,145 @@ pub async fn require_stepup(app: &App, ctx: &Ctx) -> ClResult<()> {
 		));
 	}
 	Ok(())
+}
+
+/// How a route authenticates. `Required` is the default: a policy built without saying so
+/// fails closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthMode {
+	/// No auth layer; the handler sees no `Ctx`.
+	None,
+	/// [`optional_auth`]: the session is attached when a usable token is present.
+	Optional,
+	/// [`require_auth`]: no usable token is `401 E-AUTH-TOKEN`.
+	#[default]
+	Required,
+}
+
+/// One authorization requirement a route declares, checked after authentication with the same
+/// errors the handle-level guards raise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Requirement {
+	/// [`require_role`] on the selected org: `E-AUTH-FORBIDDEN` below the rank or with no org.
+	OrgRole(Role),
+	/// The caller's direct membership in the selected org carries this declared member role;
+	/// otherwise `E-AUTH-FORBIDDEN`. Resolved through [`AppRoles`].
+	MemberRole(String),
+	/// The caller's account holds this declared account role; otherwise `E-AUTH-FORBIDDEN`.
+	/// Resolved through [`AppRoles`].
+	AccountRole(String),
+	/// [`require_operator`]: `E-AUTH-FORBIDDEN`.
+	Operator,
+	/// [`require_stepup`]: `E-AUTH-STEPUP-IMPOSSIBLE` (403) or `E-AUTH-STEPUP` (401).
+	StepUp,
+}
+
+/// The two app-role questions this crate cannot answer: `memberships.app_role` and the account
+/// roles live in `mintworks-auth`'s tables, which is what implements this
+/// (`mintworks_auth::routes::AppRoleCheck`).
+#[async_trait::async_trait]
+pub trait AppRoles: Send + Sync {
+	/// The caller's direct, accepted membership in `ctx`'s org carries member role `name`.
+	async fn member_role(&self, app: &App, ctx: &Ctx, name: &str) -> ClResult<bool>;
+	/// The caller's account holds account role `name`.
+	async fn account_role(&self, app: &App, ctx: &Ctx, name: &str) -> ClResult<bool>;
+}
+
+/// A route's declared authorization: how it authenticates and what the caller must hold.
+///
+/// Not the consent gate — that is [`RouteGate`], applied by the composer on top. The policy is a
+/// checkpoint in front of the handler, never a replacement for the handle's own check.
+#[derive(Clone, Default)]
+pub struct RoutePolicy {
+	pub auth: AuthMode,
+	/// Checked in order; the first unmet one answers. Non-empty needs an authenticated caller:
+	/// on a route without one every request is `401 E-AUTH-TOKEN`.
+	pub require: Vec<Requirement>,
+	/// Required when `require` names a member or account role; absent there is a 500.
+	pub app_roles: Option<std::sync::Arc<dyn AppRoles>>,
+}
+
+impl RoutePolicy {
+	#[must_use]
+	pub fn new(auth: AuthMode) -> Self {
+		Self { auth, ..Self::default() }
+	}
+
+	#[must_use]
+	pub fn require(mut self, r: Requirement) -> Self {
+		self.require.push(r);
+		self
+	}
+
+	/// Layer the policy onto `router`: the auth layer outside, the requirement check inside it.
+	/// Per route or per bundle, never where bundles merge — see [`ScopePrefix`].
+	pub fn apply(&self, router: axum::Router<App>) -> axum::Router<App> {
+		use axum::middleware::{from_fn, from_fn_with_state};
+		let router = if self.require.is_empty() {
+			router
+		} else {
+			router.layer(from_fn_with_state(std::sync::Arc::new(self.clone()), check_policy))
+		};
+		match self.auth {
+			AuthMode::None => router,
+			AuthMode::Optional => router.layer(from_fn(optional_auth)),
+			AuthMode::Required => router.layer(from_fn(require_auth)),
+		}
+	}
+
+	async fn check(&self, app: &App, ctx: &Ctx) -> ClResult<()> {
+		for r in &self.require {
+			let (member, name) = match r {
+				Requirement::OrgRole(min) => {
+					require_role(app, ctx, *min).await?;
+					continue;
+				}
+				Requirement::Operator => {
+					require_operator(app, ctx).await?;
+					continue;
+				}
+				Requirement::StepUp => {
+					require_stepup(app, ctx).await?;
+					continue;
+				}
+				Requirement::MemberRole(n) => (true, n),
+				Requirement::AccountRole(n) => (false, n),
+			};
+			let roles = self
+				.app_roles
+				.as_deref()
+				.ok_or_else(|| Error::internal("route policy names an app role but no AppRoles"))?;
+			let held = if member {
+				roles.member_role(app, ctx, name).await?
+			} else {
+				roles.account_role(app, ctx, name).await?
+			};
+			if !held {
+				return Err(forbidden());
+			}
+		}
+		Ok(())
+	}
+}
+
+/// [`RoutePolicy::check`] as middleware. `Verified`, not a bare `Ctx`, for the reason
+/// [`Verified`] exists.
+async fn check_policy(
+	State(policy): State<std::sync::Arc<RoutePolicy>>,
+	req: Request,
+	next: Next,
+) -> Response {
+	let Some(app) = req.extensions().get::<App>().cloned() else {
+		return Error::internal("route policy mounted without the App extension").into_response();
+	};
+	let ctx = match (req.extensions().get::<Verified>(), req.extensions().get::<Ctx>()) {
+		(Some(_), Some(ctx)) => ctx.clone(),
+		_ => return token_error("authentication required").into_response(),
+	};
+	match policy.check(&app, &ctx).await {
+		Ok(()) => next.run(req).await,
+		Err(e) => e.into_response(),
+	}
 }
 
 #[cfg(test)]

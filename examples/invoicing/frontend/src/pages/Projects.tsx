@@ -126,7 +126,7 @@ export function Projects() {
 			<ConfirmDialog
 				open={deleting !== null}
 				title={t('projects.delete.title')}
-				// Says what it does *not* do: the `invoice.ext` rows keyed by each invoice
+				// Says what it does *not* do: the `invoice_project` rows keyed by each invoice
 				// survive, and an invoice outliving its project is not a dangling reference.
 				description={t('projects.delete.body', { name: deleting?.body.name ?? '' })}
 				confirmLabel={t('common.remove')}

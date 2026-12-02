@@ -3,24 +3,41 @@
 //! recorded through `mintworks-spend`.
 #![forbid(unsafe_code)]
 
-pub mod config;
-pub mod fake;
-pub mod pricing;
-pub mod prompts;
+mod config;
+mod fake;
+mod pricing;
+mod prompts;
 pub mod provider;
-pub mod service;
-pub mod sse;
-pub mod structured;
-pub mod wire;
+mod service;
+mod sse;
+mod structured;
+mod wire;
 
 pub use config::Target;
 pub use fake::{Canned, FakeQueue};
 pub use prompts::Prompts;
+pub use prompts::lang_code;
 pub use provider::{ChatStream, OpenAi, Provider};
+pub use service::E_CONFIG;
 pub use service::{CallSpec, Completion, Llm, LlmState, LlmStream};
 pub use wire::{ChatEvent, ChatRequest, Message, Tool, ToolCall, Usage};
 
 use mintworks_core::settings::SettingDef;
+
+/// What [`install`] takes: the prompt registry, loaded by the application at boot.
+pub struct LlmConfig {
+	pub prompts: Prompts,
+}
+
+/// Registers [`SETTINGS`], [`SECRETS`], one [`LlmState`] (every `fake`-kind provider shares its
+/// queue) and the prompts.
+pub fn install(builder: mintworks_core::AppBuilder, cfg: LlmConfig) -> mintworks_core::AppBuilder {
+	builder
+		.settings(SETTINGS)
+		.secrets(SECRETS)
+		.extension(LlmState::default())
+		.extension(std::sync::Arc::new(cfg.prompts))
+}
 
 /// The `kind` this crate's ledger rows carry.
 pub const KIND: &str = "llm";

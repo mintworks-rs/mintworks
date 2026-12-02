@@ -80,18 +80,26 @@ tokio::task_local! {
 	/// is compiled once per suite, a case's temp dir exists only for that case.
 	static FS_ROOT: std::path::PathBuf;
 
-	/// Set while `main` runs, which sees no `app.test_env` value, as in a served app.
-	static DECLARING: ();
+	/// Set while `main` runs, which sees no `app.test_setting` value, as in a served app. Holds
+	/// the builder's extensions, so a native module's declare function reaches `Host::state`.
+	static DECLARING: axum::http::Extensions;
 }
 
-/// Runs `f`, the declaration pass.
-pub(crate) async fn declaring<F: Future>(f: F) -> F::Output {
-	DECLARING.scope((), f).await
+/// Runs `f`, the declaration pass, over the builder's `extensions`.
+pub(crate) async fn declaring<F: Future>(extensions: axum::http::Extensions, f: F) -> F::Output {
+	DECLARING.scope(extensions, f).await
 }
 
 /// Whether this task is inside [`declaring`].
 pub(crate) fn is_declaring() -> bool {
-	DECLARING.try_with(|()| ()).is_ok()
+	DECLARING.try_with(|_| ()).is_ok()
+}
+
+/// The `T` registered on the builder (`AppBuilder::extension`, `Host::state`), for a native
+/// function called from `main(app)`, which has no `App` yet. `None` outside the declaration pass.
+#[must_use]
+pub fn declaring_extension<T: Clone + Send + Sync + 'static>() -> Option<T> {
+	DECLARING.try_with(|e| e.get::<T>().cloned()).ok().flatten()
 }
 
 /// Runs `f` with `fs::` rooted at `root`.
@@ -137,10 +145,7 @@ async fn system() -> Result<ScriptCtx, ScriptError> {
 /// a case can reach what follows a NAV answer without a NAV endpoint.
 #[rune::function]
 async fn nav_verdict(uid: String, verdict: String) -> Result<(), ScriptError> {
-	use mintworks_core::prelude::Timestamp;
-	use mintworks_invoice::ids::InvoiceId;
-	use mintworks_invoice::store::InvoiceStore;
-	use mintworks_nav::submission::{NavOp, NavVerdict};
+	use mintworks_nav::submission::NavVerdict;
 	let h = harness()?;
 	let fail = |m: String| ScriptError(error::runtime(format!("test::nav_verdict: {m}")));
 	let verdict = match verdict.as_str() {
@@ -150,40 +155,8 @@ async fn nav_verdict(uid: String, verdict: String) -> Result<(), ScriptError> {
 		"FAILED" => NavVerdict::Failed,
 		v => return Err(fail(format!("unknown verdict {v}"))),
 	};
-	let invoices = h
-		.app
-		.extensions
-		.get::<Arc<dyn InvoiceStore>>()
-		.cloned()
-		.ok_or_else(|| fail("no InvoiceStore".into()))?;
-	let inv = invoices
-		.invoice_by_uid(None, &InvoiceId::parse(&uid)?)
-		.await?
-		.ok_or_else(|| fail(format!("no invoice {uid}")))?;
-	let nav = mintworks_nav::store::store(&h.app)?;
-	let now = Timestamp::now();
-	let row = if let Some(f) = nav.filing_by_invoice(inv.id).await? {
-		f.row
-	} else {
-		let (batch, _) = nav
-			.claim_batch(inv.seller_id, NavOp::Create, &[inv.id], false)
-			.await?
-			.ok_or_else(|| fail("claim_batch got no row".into()))?;
-		let row = nav
-			.filing_by_invoice(inv.id)
-			.await?
-			.ok_or_else(|| fail("no filing after claim".into()))?
-			.row;
-		if !nav.begin_post(batch.id, "", &[(row.id, 1)], now).await?
-			|| !nav.set_sent(batch.id, "TEST").await?
-		{
-			return Err(fail("could not send the batch".into()));
-		}
-		row
-	};
-	if !nav.finish(row.id, verdict, None, now).await? {
-		return Err(fail("the filing is not awaiting a verdict".into()));
-	}
+	let ctx = mintworks_core::ctx::Ctx::system("test.nav_verdict");
+	mintworks_nav::Nav::from_app(&h.app)?.force_verdict(&ctx, &uid, verdict).await?;
 	Ok(())
 }
 
@@ -196,7 +169,7 @@ pub struct Suite {
 	/// The bundle under this build's own limits ([`Script::share`]).
 	pub script: Arc<Script>,
 	pub tests: Arc<[TestFn]>,
-	test_env: crate::io::TestEnv,
+	test_secrets: crate::io::TestSecrets,
 }
 
 impl ScriptApp {
@@ -222,17 +195,17 @@ impl ScriptApp {
 			Suite {
 				script: Arc::new(s.script.share()),
 				tests: Arc::clone(&s.tests),
-				test_env: Arc::clone(&s.test_env),
+				test_secrets: Arc::clone(&s.test_secrets),
 			}
 		} else {
 			let mut visitor = TestVisitor::default();
-			let test_env = crate::io::TestEnv::default();
-			let script = Arc::new(self.compile(&test_env, Some(&mut visitor))?);
-			Suite { script, tests: visitor.into_tests().into(), test_env }
+			let test_secrets = crate::io::TestSecrets::default();
+			let script = Arc::new(self.compile(&test_secrets, Some(&mut visitor))?);
+			Suite { script, tests: visitor.into_tests().into(), test_secrets }
 		};
 		suite.script.set_fs_root(fs_root);
-		let (script, test_env) = (Arc::clone(&suite.script), Arc::clone(&suite.test_env));
-		let builder = self.install_compiled(builder, features, script, Some(test_env)).await?;
+		let (script, test_secrets) = (Arc::clone(&suite.script), Arc::clone(&suite.test_secrets));
+		let builder = self.install_compiled(builder, features, script, Some(test_secrets)).await?;
 		Ok((builder, suite))
 	}
 }
@@ -313,7 +286,9 @@ async fn send(
 	if let Some(token) = token {
 		req = req.header("authorization", format!("Bearer {token}"));
 	}
-	if !extra.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
+	// Not on an empty body: axum's `Option<Json<_>>` rejects an empty JSON body instead of
+	// reading it as absent, so `()` must reach a route the way a bodyless client request does.
+	if !body.is_empty() && !extra.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
 		req = req.header("content-type", "application/json");
 	}
 	for (name, value) in &extra {
@@ -595,7 +570,8 @@ async fn signup(arg: Value) -> Result<Value, ScriptError> {
 	let arg = to_json(&arg)?;
 	let email = arg["email"].as_str().unwrap_or_default().to_owned();
 	let fail = |e: mintworks_core::error::Error| ScriptError(e);
-	let store = mintworks_auth::routes::store(&h.app).map_err(fail)?;
+	let auth = mintworks_auth::Auth::from_app(&h.app)?;
+	let system = mintworks_core::ctx::Ctx::system("test.signup");
 	let mut kinds =
 		vec![mintworks_auth::store::LegalKind::Tos, mintworks_auth::store::LegalKind::Privacy];
 	// Required `app.consent` kinds too, or registration refuses.
@@ -604,19 +580,17 @@ async fn signup(arg: Value) -> Result<Value, ScriptError> {
 			kinds.push(kind);
 		}
 	}
-	let now = mintworks_core::types::Timestamp::now();
 	let mut consents = Vec::with_capacity(kinds.len());
 	for kind in kinds {
-		let version = store
-			.current_legal_doc(kind.clone(), "en", now)
-			.await
-			.map_err(fail)?
-			.map_or_else(|| "v1".to_owned(), |d| d.version);
+		let version = match auth.legal_document(&system, kind.clone(), Some("en")).await {
+			Ok(d) => d.version,
+			Err(mintworks_core::error::Error::NotFound) => "v1".to_owned(),
+			Err(e) => return Err(fail(e)),
+		};
 		consents.push(json!({ "kind": kind.as_str(), "version": version }));
 	}
 	let consents = serde_json::from_value(Json::Array(consents))
 		.map_err(|e| ScriptError(error::runtime(format!("test::signup: {e}"))))?;
-	let auth = mintworks_auth::Auth::new(h.app.clone());
 	// No `ip`: a caller that did not come off a socket owes no proof of work.
 	let ctx = mintworks_core::ctx::Ctx::public("test.signup");
 	auth.register(
@@ -630,10 +604,9 @@ async fn signup(arg: Value) -> Result<Value, ScriptError> {
 	)
 	.await
 	.map_err(fail)?;
-	let account = store.account_by_email(&email).await.map_err(fail)?.ok_or_else(|| {
+	let token = auth.activation_token_for(&system, &email).await.map_err(|_| {
 		ScriptError(error::runtime(format!("test::signup: {email} was not created")))
 	})?;
-	let token = mintworks_auth::activation_token(&h.app, &account).await.map_err(fail)?;
 	let tokens = auth
 		.activate(&ctx, &token, Some("correct horse battery".to_owned()))
 		.await

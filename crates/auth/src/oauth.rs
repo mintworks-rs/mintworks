@@ -353,7 +353,7 @@ fn form(pairs: &[(&str, &str)]) -> String {
 
 /// Begins a flow: the provider's authorize URL, and the `Set-Cookie` value carrying the signed
 /// state. `next` is reduced to a same-origin path here, and a `ref` over 128 bytes is dropped.
-pub async fn oauth_start(
+pub(crate) async fn oauth_start(
 	app: &App,
 	_ctx: &Ctx,
 	provider: &str,
@@ -394,7 +394,7 @@ pub async fn oauth_start(
 
 /// Completes a flow from its callback's `code` and `state` and the state cookie: the identity,
 /// and what the cookie carried for the login decision.
-pub async fn oauth_exchange(
+pub(crate) async fn oauth_exchange(
 	app: &App,
 	_ctx: &Ctx,
 	provider: &str,
@@ -535,7 +535,7 @@ async fn land(app: &App, ctx: &Ctx, q: CallbackQuery, flow: Flow) -> ClResult<La
 		link(app, ctx, &ident, uid).await?;
 		return Ok(Landing { location: next, tokens: None });
 	}
-	let outcome = Auth::new(app.clone()).oauth_login(ctx, ident, flow.carried).await?;
+	let outcome = Auth::from_app(app)?.oauth_login(ctx, ident, flow.carried).await?;
 	Ok(match outcome {
 		LoginOutcome::Signed(tokens) => Landing { location: next, tokens: Some(*tokens) },
 		// A fragment never reaches a server or its logs; the SPA spends it on `login/totp`.
@@ -639,7 +639,7 @@ async fn actor_account(app: &App, ctx: &Ctx) -> ClResult<crate::store::Account> 
 }
 
 /// The caller's linked identities, oldest first.
-pub async fn oauth_identities(app: &App, ctx: &Ctx) -> ClResult<Vec<IdentityView>> {
+pub(crate) async fn oauth_identities(app: &App, ctx: &Ctx) -> ClResult<Vec<IdentityView>> {
 	let account = actor_account(app, ctx).await?;
 	let rows = routes::store(app)?.oauth_identities(account.id).await?;
 	Ok(rows
@@ -659,7 +659,7 @@ pub async fn oauth_identities(app: &App, ctx: &Ctx) -> ClResult<Vec<IdentityView
 ///
 /// # Errors
 /// The step-up refusals, then `404 E-AUTH-OAUTH-PROVIDER`.
-pub async fn oauth_connect(
+pub(crate) async fn oauth_connect(
 	app: &App,
 	ctx: &Ctx,
 	provider: &str,
@@ -672,7 +672,7 @@ pub async fn oauth_connect(
 
 /// Unlinks one of the caller's identities, unless it is the account's last way to sign in
 /// (password, passkeys, other identities). Another account's uid is `E-CORE-NOTFOUND`.
-pub async fn oauth_unlink(app: &App, ctx: &Ctx, uid: &OauthIdentityId) -> ClResult<()> {
+pub(crate) async fn oauth_unlink(app: &App, ctx: &Ctx, uid: &OauthIdentityId) -> ClResult<()> {
 	mintworks_core::auth_mw::require_stepup(app, ctx).await?;
 	let account = actor_account(app, ctx).await?;
 	let store = routes::store(app)?;
@@ -722,7 +722,12 @@ pub(crate) async fn start(
 ) -> ClResult<Response> {
 	let ctx = ctx.unwrap_or_else(|| Ctx::public("oauth.start"));
 	let next = safe_next(q.next.as_deref());
-	match oauth_start(&app, &ctx, &provider, q.ref_code, Some(next.clone()), Mode::Login).await {
+	let started = async {
+		Auth::from_app(&app)?
+			.oauth_start(&ctx, &provider, q.ref_code, Some(next.clone()), Mode::Login)
+			.await
+	};
+	match started.await {
 		Ok((url, cookie)) => found(&url, Some(&cookie)),
 		Err(e) => found(&failed(&app, &next, &e).location, None),
 	}

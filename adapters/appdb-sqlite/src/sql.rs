@@ -16,7 +16,7 @@ use crate::util::DbExt;
 
 /// What `query` and `exec` each accept as a statement's first keyword.
 ///
-/// DDL belongs to `app.table` and transaction control to `db::tx`. `ATTACH` is the load-bearing
+/// DDL belongs to `app.table` and transaction control to `tx::run`. `ATTACH` is the load-bearing
 /// one: it would reach *another* database file, which now includes the framework's.
 ///
 /// One statement only: sqlx runs every `;`-separated statement, so `SELECT 1; ATTACH …` would
@@ -32,7 +32,7 @@ pub(crate) fn allowed(sql: &str, kinds: &[&str]) -> ClResult<()> {
 	Err(mintworks_script::error::db(format!("a db:: statement must start with one of {kinds:?}")))
 }
 
-/// `INSERT`/`UPDATE`/`DELETE … RETURNING`: the one write `query` runs, and only inside `db::tx`.
+/// `INSERT`/`UPDATE`/`DELETE … RETURNING`: the one write `query` runs, and only inside `tx::run`.
 /// A plain token check — a `RETURNING` inside a string literal passes it, and the statement is
 /// then nothing worse than a write the tx was allowed anyway.
 pub(crate) fn returning_dml(sql: &str) -> bool {

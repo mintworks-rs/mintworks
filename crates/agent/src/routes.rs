@@ -29,7 +29,7 @@ pub async fn events(
 		.and_then(|v| v.to_str().ok())
 		.and_then(|v| v.trim().parse().ok())
 		.unwrap_or(0);
-	let stream = Agent::new(app).events(&ctx, &uid, after).await?;
+	let stream = Agent::from_app(&app)?.events(&ctx, &uid, after).await?;
 	Ok(Sse::new(stream.map(|e| {
 		Ok(Event::default().id(e.seq.to_string()).event(e.kind.as_str()).data(e.payload))
 	}))
@@ -42,7 +42,7 @@ pub async fn cancel(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<StatusCode> {
-	Agent::new(app).cancel(&ctx, &uid).await?;
+	Agent::from_app(&app)?.cancel(&ctx, &uid).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 

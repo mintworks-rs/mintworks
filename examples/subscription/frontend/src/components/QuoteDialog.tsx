@@ -45,7 +45,7 @@ export function QuoteDialog({
 			// The subscription moved or the token aged out: show the new price, never commit blind.
 			if (
 				e instanceof ServerError &&
-				(e.errCode === 'E-PLAN-QUOTE-STALE' || e.errCode === 'E-PLAN-QUOTE-EXPIRED')
+				(e.errCode === 'E-PLANS-QUOTE-STALE' || e.errCode === 'E-PLANS-QUOTE-EXPIRED')
 			) {
 				void q.refetch()
 				setError('The price changed; here is the new quote.')

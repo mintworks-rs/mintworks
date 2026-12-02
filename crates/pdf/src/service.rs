@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::ids::DocId;
 use mintworks_core::app::App;
+use mintworks_core::blob::Blobs;
 use mintworks_core::ctx::Ctx;
 use mintworks_core::error::{ClResult, Error, StatusCode};
 use mintworks_core::prelude::Timestamp;
@@ -36,17 +37,13 @@ pub struct Documents {
 }
 
 impl Documents {
-	pub fn new(app: App, store: Arc<dyn DocumentStore>) -> Self {
-		Self { app, store }
-	}
-
 	/// Built over the `Arc<dyn DocumentStore>` an app put in its extensions — the store, not
 	/// the handle, because extensions are fixed before an `App` exists.
 	pub fn from_app(app: &App) -> ClResult<Self> {
 		let store = app.extensions.get::<Arc<dyn DocumentStore>>().cloned().ok_or_else(|| {
 			Error::internal("mintworks-pdf: no DocumentStore extension registered")
 		})?;
-		Ok(Self::new(app.clone(), store))
+		Ok(Self { app: app.clone(), store })
 	}
 
 	/// Queues a render of `template` (relative to the job's template root: its parent dir is
@@ -61,12 +58,17 @@ impl Documents {
 		let (dir, main) = split_template(template)?;
 		let uid = DocId::generate();
 		let job_key = format!("pdf:doc:{uid}", uid = uid.as_str());
+		// Refused here: the render's own `put` would fail terminally, past any retry.
+		if mintworks_core::blob::Blobs::from_app(&self.app)?.over_quota(org).await? {
+			return Err(mintworks_core::blob::quota_error());
+		}
 		self.store.document_insert(org, &uid, template, &job_key).await?;
 		let payload = serde_json::json!({
 			"dir": dir,
 			"main": main,
 			"inputs": { "data": data.to_string() },
 			"doc": uid.as_str(),
+			"org": org,
 		});
 		let now = Timestamp::now();
 		mintworks_core::job::enqueue(
@@ -95,7 +97,7 @@ impl Documents {
 	/// The rendered PDF's bytes.
 	pub async fn read(&self, ctx: &Ctx, uid: &str) -> ClResult<Vec<u8>> {
 		let doc = self.doc(ctx, uid).await?;
-		let Some(sha) = &doc.sha256 else {
+		let Some(blob) = &doc.blob else {
 			return Err(match self.status(&doc).await? {
 				"FAILED" => Error::coded(
 					StatusCode::UNPROCESSABLE_ENTITY,
@@ -109,7 +111,10 @@ impl Documents {
 				),
 			});
 		};
-		let path = crate::doc_path(&self.app.config.data_dir, sha)?;
+		// System: `doc` already confined the row, and so its blob, to `ctx`'s org.
+		let (_, path) = Blobs::from_app(&self.app)?
+			.open(&Ctx::system("pdf-read"), blob.as_str())
+			.await?;
 		tokio::fs::read(&path).await.map_err(|e| {
 			Error::Unavailable(format!("mintworks-pdf: reading {}: {e}", path.display()))
 		})
@@ -122,7 +127,7 @@ impl Documents {
 	}
 
 	async fn status(&self, doc: &Document) -> ClResult<&'static str> {
-		if doc.sha256.is_some() {
+		if doc.blob.is_some() {
 			return Ok("READY");
 		}
 		// No row yet counts as pending: a keyed job row is never swept.

@@ -4,7 +4,7 @@
 
 use mintworks_core::prelude::Timestamp;
 use mintworks_search::ids::SourceId;
-use mintworks_search::store::{SearchKey, SearchStore, Source};
+use mintworks_search::{SearchKey, SearchStore, Source};
 
 use crate::{Harness, fresh};
 

@@ -369,7 +369,7 @@ async fn service_extra(
 	.unwrap();
 
 	seed_seller(&store).await;
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	(app, invoices, store)
 }
 
@@ -2129,7 +2129,7 @@ async fn a_second_storno_is_refused_as_already_cancelled() {
 		tokio::spawn(async move { invoices.storno(&ctx, uid.as_str(), "race").await })
 	};
 	let two = {
-		let invoices = Invoices::new(app.clone());
+		let invoices = Invoices::from_app(&app).unwrap();
 		let (ctx, uid) = (ctx.clone(), issued.uid.clone());
 		tokio::spawn(async move { invoices.storno(&ctx, uid.as_str(), "race").await })
 	};
@@ -3835,6 +3835,22 @@ async fn a_child_org_bills_through_its_ancestors_seller() {
 		invoices.draft(&ctx_for(3), &plain_draft()).await.unwrap_err().parts().1,
 		"E-AUTH-FORBIDDEN"
 	);
+
+	// Escalated, the child's own request acts on the inherited seller's documents (checkout),
+	// but never on the seller's configuration.
+	let escalated = ctx_for(3).as_system("checkout");
+	let draft = invoices.draft(&escalated, &plain_draft()).await.unwrap();
+	assert_eq!(
+		invoices.issue(&escalated, draft.uid.as_str()).await.unwrap().status,
+		InvoiceStatus::Issued
+	);
+	invoices.counts(&escalated).await.unwrap();
+	invoices.preview_draft_pdf(&escalated, &plain_draft()).await.unwrap();
+	invoices.correct(&escalated, draft.uid.as_str(), "wrong buyer").await.unwrap();
+	assert_eq!(invoices.seller_admin(&escalated).await.unwrap_err().parts().1, "E-CORE-NOTFOUND");
+	// An escalated ctx with no org has no seller to inherit.
+	let orgless = Ctx::public("x").as_system("checkout");
+	assert!(invoices.draft(&orgless, &plain_draft()).await.is_err());
 }
 
 /// `accounts.is_operator` is gone. An operator is an `ADMIN` on the root org, and the same
@@ -4750,7 +4766,7 @@ async fn logo_blob(store: &SqliteStore, uid: &str, mime: &str, size: i64) -> Str
 
 /// A stored blob in org 7 holding `bytes`, returning its uid.
 async fn put_blob(app: &App, ctx: &Ctx, bytes: &[u8], mime: &str) -> String {
-	let blobs = mintworks_core::blob::Blobs::new(app);
+	let blobs = mintworks_core::blob::Blobs::from_app(app).unwrap();
 	let bytes = axum::body::Bytes::copy_from_slice(bytes);
 	blobs.put(ctx, 7, bytes, mime, None).await.unwrap().to_string()
 }
@@ -4841,7 +4857,11 @@ async fn create_series_holds_its_logo() {
 	let uid = put_blob(&app, &ctx, PNG, "image/png").await;
 	let patch = SeriesPatch { logo_blob: Patch::Value(uid.clone()), ..Default::default() };
 	invoices.create_series(&ctx, "B", &patch).await.unwrap();
-	let refs = mintworks_core::blob::Blobs::new(&app).refs(&ctx, &uid).await.unwrap();
+	let refs = mintworks_core::blob::Blobs::from_app(&app)
+		.unwrap()
+		.refs(&ctx, &uid)
+		.await
+		.unwrap();
 	assert!(refs.contains(&"invoice-logo:7".to_owned()), "{refs:?}");
 }
 
@@ -4855,7 +4875,11 @@ async fn updating_an_unknown_series_claims_no_logo() {
 	let patch = SeriesPatch { logo_blob: Patch::Value(uid.clone()), ..Default::default() };
 	let err = invoices.update_series(&ctx, "NOPE", &patch).await.unwrap_err();
 	assert!(matches!(err, Error::NotFound), "{err:?}");
-	let refs = mintworks_core::blob::Blobs::new(&app).refs(&ctx, &uid).await.unwrap();
+	let refs = mintworks_core::blob::Blobs::from_app(&app)
+		.unwrap()
+		.refs(&ctx, &uid)
+		.await
+		.unwrap();
 	assert!(refs.is_empty(), "{refs:?}");
 }
 
@@ -4879,7 +4903,7 @@ async fn the_logo_read_serves_only_a_claimed_png_or_jpeg() {
 	let (app, invoices, store) = service(&db).await;
 	let ctx = member_of(&store, 7, "SHARED", "ADMIN").await;
 	invoices.create_seller(&ctx, None, false, &seller_version()).await.unwrap();
-	let blobs = mintworks_core::blob::Blobs::new(&app);
+	let blobs = mintworks_core::blob::Blobs::from_app(&app).unwrap();
 	let put = async |tag: u8, mime: &str| {
 		let bytes = axum::body::Bytes::from([PNG, &[tag]].concat());
 		blobs.put(&ctx, 7, bytes, mime, None).await.unwrap().to_string()
@@ -6728,7 +6752,7 @@ async fn bulk_services_refuse_an_ambiguous_decimal_and_match_by_code() {
 	assert_eq!((amb.name.as_str(), amb.unit_price), ("Ketes", Money(9_950)));
 }
 
-/// The operator's cross-org list and detail reach every org's invoice with its buyer; a tenant
+/// The operator's cross-org list and detail reach every org's invoice with its buyer; an org
 /// admin is refused, and `mailProblem`, a per-org window, needs an org scope.
 #[tokio::test]
 async fn the_operator_reads_every_orgs_invoices_with_their_buyer() {
@@ -6758,7 +6782,7 @@ async fn the_operator_reads_every_orgs_invoices_with_their_buyer() {
 	}
 	let as_actor = |actor| Ctx { actor, ..Ctx::system("test").with_org(ORG) };
 	let operator = as_actor(Actor::Operator { account_id: 2 });
-	let tenant_admin = as_actor(Actor::User { account_id: 3 });
+	let org_admin = as_actor(Actor::User { account_id: 3 });
 
 	let mine = draft(&store, None).await;
 	let theirs = store
@@ -6775,7 +6799,7 @@ async fn the_operator_reads_every_orgs_invoices_with_their_buyer() {
 	};
 	assert_eq!((buyer_of(&mine.uid), buyer_of(&theirs.uid)), ("Teszt".into(), "Masik".into()));
 
-	let err = invoices.operator_list_page(&tenant_admin, &all, None, 10).await.unwrap_err();
+	let err = invoices.operator_list_page(&org_admin, &all, None, 10).await.unwrap_err();
 	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
 	let mail = InvoiceFilter { mail_problem: true, ..InvoiceFilter::default() };
 	let err = invoices.operator_list_page(&operator, &mail, None, 10).await.unwrap_err();
@@ -6784,7 +6808,7 @@ async fn the_operator_reads_every_orgs_invoices_with_their_buyer() {
 	let detail = invoices.operator_detail(&operator, theirs.uid.as_str()).await.unwrap();
 	assert_eq!(detail.full.invoice.org_id, other);
 	assert_eq!(detail.buyer_org.unwrap().org_uid.as_str(), "org_other");
-	let err = invoices.operator_detail(&tenant_admin, theirs.uid.as_str()).await.unwrap_err();
+	let err = invoices.operator_detail(&org_admin, theirs.uid.as_str()).await.unwrap_err();
 	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
 }
 

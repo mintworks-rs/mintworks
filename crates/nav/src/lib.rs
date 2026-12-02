@@ -11,9 +11,9 @@ pub mod auth;
 pub mod client;
 // NAV's signature and token crypto. Nothing outside the crate calls it.
 pub(crate) mod crypto;
-pub mod diff;
+mod diff;
 pub mod export;
-pub mod filing;
+mod filing;
 pub mod ids;
 pub mod job;
 pub mod reply;
@@ -35,6 +35,7 @@ pub use submission::{
 
 use std::sync::{Arc, OnceLock};
 
+use mintworks_core::app::{RouterScopeExt, Scoped};
 use mintworks_core::settings::SettingDef;
 use mintworks_invoice::{FilingProbe, FilingSummary};
 
@@ -57,7 +58,7 @@ pub static SETTINGS: &[SettingDef] = &[
 	SettingDef::text(
 		"nav.login",
 		"",
-		"The deployment (root-org) seller's NAV technical-user login; tenants store their own.",
+		"The deployment (root-org) seller's NAV technical-user login; other orgs store their own.",
 	)
 	.range(0, 15)
 	.check(auth::check_login),
@@ -257,19 +258,39 @@ pub static SETTINGS: &[SettingDef] = &[
 ];
 
 /// The three NAV credentials, in `secrets`. The deployment seller's sit at the global level
-/// beside its login, the `nav.login` setting; a tenant's at its own org. Declared so the unprefixed environment namespace
+/// beside its login, the `nav.login` setting; an org's at its own org. Declared so the unprefixed environment namespace
 /// cannot collide with a setting's variable.
 pub static SECRETS: &[&str] = &["nav.tech_password", "nav.sign_key", "nav.exchange_key"];
 
-/// Registers what `mintworks-invoice` reads NAV through: the [`FilingProbe`] behind the storno
-/// gate and `canStorno`. Call it on the builder of every app that registers [`SETTINGS`];
-/// without it the gate skips its NAV checks.
+/// What [`install`] takes. `live` registers the `NAV_REPORT` handler; a test path passes `false`
+/// so a suite's throwaway invoices are never filed with real credentials from `.env`.
+pub struct NavConfig {
+	pub live: bool,
+}
+
+/// Registers [`SETTINGS`], [`SECRETS`], the alert source, the `NAV_REPORT` handler when
+/// `cfg.live`, and what `mintworks-invoice` reads NAV through: the [`FilingProbe`] behind the
+/// storno gate and `canStorno`. The `Arc<dyn NavStore>` extension and [`job::seed`] stay the
+/// application's.
 #[must_use]
-pub fn install(b: mintworks_core::app::AppBuilder) -> mintworks_core::app::AppBuilder {
+#[allow(clippy::needless_pass_by_value)] // the uniform `install(builder, cfg)` shape
+pub fn install(
+	b: mintworks_core::app::AppBuilder,
+	cfg: NavConfig,
+) -> mintworks_core::app::AppBuilder {
 	// Constructed before `build()` freezes the extension map, handed the `App` from `on_init`
 	// (the `BarionProvider::deferred` pattern).
 	let probe = Arc::new(NavProbe::default());
 	let attach = Arc::clone(&probe);
+	let b = b
+		.bundle("nav.org_credentials", |g| {
+			Scoped::from(routes::org_credentials(g)).merge(routes::lookup(g).scope("invoice"))
+		})
+		.bundle("nav.operator", |g| routes::operator(g).into())
+		.settings(SETTINGS)
+		.secrets(SECRETS)
+		.alerts(alerts);
+	let b = if cfg.live { b.jobs(job::register) } else { b };
 	b.id_prefix(ids::NavBatchId::PREFIX, "mintworks-nav")
 		.extension(probe as Arc<dyn FilingProbe>)
 		.on_init(move |app| async move {
@@ -296,7 +317,7 @@ impl FilingProbe for NavProbe {
 				"mintworks-nav: the filing probe was never attached",
 			)
 		})?;
-		let found = Nav::new(app.clone()).filing(ctx, invoice_uid).await?;
+		let found = Nav::from_app(app)?.filing(ctx, invoice_uid).await?;
 		Ok(found.map(|f| (&f).into()))
 	}
 
@@ -310,7 +331,7 @@ impl FilingProbe for NavProbe {
 				"mintworks-nav: the filing probe was never attached",
 			)
 		})?;
-		let found = Nav::new(app.clone()).operator_filing(ctx, invoice_uid).await?;
+		let found = Nav::from_app(app)?.operator_filing(ctx, invoice_uid).await?;
 		Ok(found.map(|f| (&f).into()))
 	}
 

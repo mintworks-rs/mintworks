@@ -2,104 +2,87 @@
 //! `plans::` — `mintworks_plans::Plans` for script: the catalogue, quote → checkout, subscriptions,
 //! rewards, the renewal sweep at an explicit time, and operator cancel/reprice.
 
-use mintworks_core::app::App;
-use mintworks_core::ctx::Ctx;
 use mintworks_core::prelude::*;
 use mintworks_plans::{AdminCancelReq, CheckoutReq, Plans, QuoteReq, RepriceReq, Side};
 use rune::{ContextError, Module, Value, runtime::Ref};
-use serde::de::DeserializeOwned;
 
 use crate::{
 	ctx::ScriptCtx,
-	error::R,
+	error::{R, bad},
 	tx,
-	value::{ScriptError, to_json, wire},
+	value::{ScriptError, de, out},
 };
-
-fn arg<T: DeserializeOwned>(what: &str, json: serde_json::Value) -> R<T> {
-	serde_json::from_value(json)
-		.map_err(|e| ScriptError(Error::validation(format!("plans::{what}: {e}"))))
-}
-
-fn handle(c: Ref<ScriptCtx>) -> R<(Plans, Ctx)> {
-	let (app, ctx): (App, Ctx) = (c.app()?.clone(), c.ctx().clone());
-	drop(c);
-	Ok((Plans::from_app(&app).map_err(ScriptError)?, ctx))
-}
 
 /// `plans::offers(ctx)` — the active offers, as `GET /api/plans/offers` lists them.
 #[rune::function]
 async fn offers(c: Ref<ScriptCtx>) -> R<Value> {
-	let (p, ctx) = handle(c)?;
-	wire(p.offers(&ctx).await.map_err(ScriptError)?)
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
+	out(&p.offers(&ctx).await.map_err(ScriptError)?)
 }
 
 /// `plans::quote(ctx, #{offer, qty?, currency?, coupon?, subscription?})` — as
 /// `POST /api/plans/quote`; `subscription` quotes a tier change of that sub.
 #[rune::function]
 async fn quote(c: Ref<ScriptCtx>, req: Value) -> R<Value> {
-	let (p, ctx) = handle(c)?;
-	let req: QuoteReq = arg("quote", to_json(&req)?)?;
-	wire(p.quote(&ctx, &req).await.map_err(ScriptError)?)
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
+	let req: QuoteReq = de(&req, "plans::quote")?;
+	out(&p.quote(&ctx, &req).await.map_err(ScriptError)?)
 }
 
 /// `plans::checkout(ctx, quoteToken, payMethod)` — `#{invoiceUid?, subscriptionUid?, next}`.
 #[rune::function]
 async fn checkout(c: Ref<ScriptCtx>, token: String, pay_method: String) -> R<Value> {
 	tx::outside_tx("plans::")?;
-	let (p, ctx) = handle(c)?;
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
 	let req: CheckoutReq =
-		arg("checkout", serde_json::json!({ "quoteToken": token, "payMethod": pay_method }))?;
-	wire(p.checkout(&ctx, &req).await.map_err(ScriptError)?)
+		serde_json::from_value(serde_json::json!({ "quoteToken": token, "payMethod": pay_method }))
+			.map_err(|e| bad(format!("plans::checkout: {e}")))?;
+	out(&p.checkout(&ctx, &req).await.map_err(ScriptError)?)
 }
 
 /// `plans::subscriptions(ctx)` — the org's subscriptions, newest first.
 #[rune::function]
 async fn subscriptions(c: Ref<ScriptCtx>) -> R<Value> {
-	let (p, ctx) = handle(c)?;
-	wire(p.subscriptions(&ctx).await.map_err(ScriptError)?)
-}
-
-/// `plans::subscriptions_in(ctx, orgUid)` — that org's subscriptions, newest first, whatever org
-/// is active; 404 unless the caller is its OWNER. Refuses an escalated ctx, which passes the OWNER
-/// check of any org.
-#[rune::function]
-async fn subscriptions_in(c: Ref<ScriptCtx>, org_uid: String) -> R<Value> {
-	crate::api::not_escalated(c.ctx())?;
-	let (p, ctx) = handle(c)?;
-	wire(p.subscriptions_in(&ctx, &org_uid).await.map_err(ScriptError)?)
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
+	out(&p.subscriptions(&ctx).await.map_err(ScriptError)?)
 }
 
 /// `plans::cancel(ctx, uid)` — cancel at period end.
 #[rune::function]
 async fn cancel(c: Ref<ScriptCtx>, uid: String) -> R<Value> {
-	let (p, ctx) = handle(c)?;
-	wire(p.cancel(&ctx, &uid).await.map_err(ScriptError)?)
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
+	out(&p.cancel(&ctx, &uid).await.map_err(ScriptError)?)
 }
 
 /// `plans::resume(ctx, uid)` — undo a pending cancel.
 #[rune::function]
 async fn resume(c: Ref<ScriptCtx>, uid: String) -> R<Value> {
-	let (p, ctx) = handle(c)?;
-	wire(p.resume(&ctx, &uid).await.map_err(ScriptError)?)
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
+	out(&p.resume(&ctx, &uid).await.map_err(ScriptError)?)
 }
 
 /// `plans::activate(ctx, uid, offer)` — pay a CARD trial ahead: `#{invoiceUid}`, the draft of
-/// its first paid period. `offer` is `None`, or `Some(code)` switching the interval. Refuses an
-/// escalated ctx, which passes the role check of any org.
+/// its first paid period. `offer` is `None`, or `Some(code)` switching the interval.
 #[rune::function]
 async fn activate(c: Ref<ScriptCtx>, uid: String, offer: Option<String>) -> R<Value> {
 	tx::outside_tx("plans::")?;
-	crate::api::not_escalated(c.ctx())?;
-	let (p, ctx) = handle(c)?;
-	wire(p.activate(&ctx, &uid, offer.as_deref()).await.map_err(ScriptError)?)
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
+	out(&p.activate(&ctx, &uid, offer.as_deref()).await.map_err(ScriptError)?)
 }
 
 /// `plans::cancel_change(ctx, uid)` — take a queued change (a downgrade or an interval switch) back.
 #[rune::function]
 async fn cancel_change(c: Ref<ScriptCtx>, uid: String) -> R<Value> {
-	let (p, ctx) = handle(c)?;
-	wire(p.cancel_change(&ctx, &uid).await.map_err(ScriptError)?)
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
+	out(&p.cancel_change(&ctx, &uid).await.map_err(ScriptError)?)
 }
 
 /// `plans::reward_ref_use(ctx, refUid, accountUid, "inviter"|"invitee")` — rewards that
@@ -112,8 +95,10 @@ async fn reward_ref_use(
 	side: String,
 ) -> R<bool> {
 	tx::outside_tx("plans::")?;
-	let (p, ctx) = handle(c)?;
-	let side: Side = arg("reward_ref_use", serde_json::Value::String(side))?;
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
+	let side: Side = serde_json::from_value(serde_json::Value::String(side))
+		.map_err(|e| bad(format!("plans::reward_ref_use: {e}")))?;
 	p.reward_ref_use(&ctx, &ref_uid, &account_uid, side).await.map_err(ScriptError)
 }
 
@@ -121,7 +106,8 @@ async fn reward_ref_use(
 #[rune::function]
 async fn reward(c: Ref<ScriptCtx>, org_uid: String, offer: String, idem: String) -> R<()> {
 	tx::outside_tx("plans::")?;
-	let (p, ctx) = handle(c)?;
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
 	p.reward(&ctx, &org_uid, &offer, &idem).await.map_err(ScriptError)
 }
 
@@ -130,7 +116,8 @@ async fn reward(c: Ref<ScriptCtx>, org_uid: String, offer: String, idem: String)
 #[rune::function]
 async fn renew_due(c: Ref<ScriptCtx>, ts: i64) -> R<()> {
 	tx::outside_tx("plans::")?;
-	let (p, ctx) = handle(c)?;
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
 	p.renew_due(&ctx, Timestamp(ts)).await.map_err(ScriptError)
 }
 
@@ -139,9 +126,10 @@ async fn renew_due(c: Ref<ScriptCtx>, ts: i64) -> R<()> {
 #[rune::function]
 async fn admin_cancel(c: Ref<ScriptCtx>, uid: String, req: Value) -> R<Value> {
 	tx::outside_tx("plans::")?;
-	let req: AdminCancelReq = arg("admin_cancel", to_json(&req)?)?;
-	let (p, ctx) = handle(c)?;
-	wire(p.admin_cancel(&ctx, &uid, &req).await.map_err(ScriptError)?)
+	let req: AdminCancelReq = de(&req, "plans::admin_cancel")?;
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
+	out(&p.admin_cancel(&ctx, &uid, &req).await.map_err(ScriptError)?)
 }
 
 /// `plans::reprice(ctx, offerCode, #{currency, amount})` — operator reprice, as
@@ -149,9 +137,10 @@ async fn admin_cancel(c: Ref<ScriptCtx>, uid: String, req: Value) -> R<Value> {
 #[rune::function]
 async fn reprice(c: Ref<ScriptCtx>, code: String, req: Value) -> R<Value> {
 	tx::outside_tx("plans::")?;
-	let req: RepriceReq = arg("reprice", to_json(&req)?)?;
-	let (p, ctx) = handle(c)?;
-	wire(p.reprice(&ctx, &code, &req).await.map_err(ScriptError)?)
+	let req: RepriceReq = de(&req, "plans::reprice")?;
+	let (p, ctx) = c.handle(Plans::from_app)?;
+	drop(c);
+	out(&p.reprice(&ctx, &code, &req).await.map_err(ScriptError)?)
 }
 
 /// Registers `plans::`.
@@ -164,7 +153,6 @@ pub fn module() -> Result<Module, ContextError> {
 	m.function_meta(quote)?;
 	m.function_meta(checkout)?;
 	m.function_meta(subscriptions)?;
-	m.function_meta(subscriptions_in)?;
 	m.function_meta(cancel)?;
 	m.function_meta(resume)?;
 	m.function_meta(activate)?;

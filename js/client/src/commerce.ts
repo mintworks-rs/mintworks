@@ -103,7 +103,7 @@ export const listOffers = (signal?: AbortSignal) =>
 
 export const quote = (body: QuoteReq) => api.post<Quote>('/api/plans/quote', body)
 
-/** `E-PLAN-QUOTE-STALE` (409) or `-EXPIRED` (410): quote again and show the new price. */
+/** `E-PLANS-QUOTE-STALE` (409) or `-EXPIRED` (410): quote again and show the new price. */
 export const checkout = (quoteToken: string, payMethod: PayMethod) =>
 	api.post<Checkout>('/api/plans/checkout', { quoteToken, payMethod })
 
@@ -119,7 +119,7 @@ export const subscriptionAction = (uid: string, action: SubscriptionAction) =>
 /**
  * Pays a CARD trial ahead: the unissued draft of its first paid period (from the trial's end),
  * paid like any invoice. `offer` (same family and rank) switches the interval.
- * `E-PLAN-PAYMENT-OPEN` (409): a payment of it is in flight.
+ * `E-PLANS-PAYMENT-OPEN` (409): a payment of it is in flight.
  */
 export const activateSubscription = (uid: string, offer?: string) =>
 	api.post<{ invoiceUid: string }>(`/api/plans/subscriptions/${enc(uid)}/activate`, { offer })

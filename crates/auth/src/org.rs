@@ -222,7 +222,7 @@ pub struct RoleRequest {
 
 /// `GET /api/orgs` — every org the account belongs to, with its role there.
 pub async fn list(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Items<OrgSummary>>> {
-	Ok(Json(Items { items: Auth::new(app).list_orgs(&ctx).await? }))
+	Ok(Json(Items { items: Auth::from_app(&app)?.list_orgs(&ctx).await? }))
 }
 
 /// `POST /api/orgs` — a new organisation plus an `OWNER` membership for the
@@ -233,7 +233,7 @@ pub async fn create(
 	ctx: Ctx,
 	Json(req): Json<NewOrgRequest>,
 ) -> ClResult<(StatusCode, Json<OrgDetail>)> {
-	let org = Auth::new(app)
+	let org = Auth::from_app(&app)?
 		.create_org(&ctx, &req.name, req.billing_currency.as_ref())
 		.await?;
 	Ok((StatusCode::CREATED, Json(OrgDetail::created(org))))
@@ -247,13 +247,13 @@ pub async fn switch(
 	ctx: Ctx,
 	Json(req): Json<SwitchRequest>,
 ) -> ClResult<Response> {
-	let out = Auth::new(app).switch_org(&ctx, &req.org_uid).await?;
+	let out = Auth::from_app(&app)?.switch_org(&ctx, &req.org_uid).await?;
 	token::respond_rotated(&out, &out.access_token, &out.refresh_token)
 }
 
 /// `GET /api/org` — the active org in full.
 pub async fn get(State(app): State<App>, ctx: Ctx) -> ClResult<Json<OrgDetail>> {
-	Ok(Json(Auth::new(app).org(&ctx).await?))
+	Ok(Json(Auth::from_app(&app)?.org(&ctx).await?))
 }
 
 /// `PATCH /api/org` — org-admin. `billingCurrency: null` clears the column, which is
@@ -264,12 +264,12 @@ pub async fn patch(
 	ctx: Ctx,
 	Json(req): Json<OrgPatch>,
 ) -> ClResult<Json<OrgDetail>> {
-	Ok(Json(Auth::new(app).update_org(&ctx, &req).await?))
+	Ok(Json(Auth::from_app(&app)?.update_org(&ctx, &req).await?))
 }
 
 /// `GET /api/org/members` — org-admin.
 pub async fn members(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Items<MemberBody>>> {
-	Ok(Json(Items { items: Auth::new(app).members(&ctx).await? }))
+	Ok(Json(Items { items: Auth::from_app(&app)?.members(&ctx).await? }))
 }
 
 /// `POST /api/org/members` — org-admin. Mints an `org_invite` ref and mails its code; no
@@ -282,7 +282,7 @@ pub async fn add_member(
 	ctx: Ctx,
 	Json(req): Json<InviteRequest>,
 ) -> ClResult<StatusCode> {
-	Auth::new(app).add_member(&ctx, &req.email, req.role).await?;
+	Auth::from_app(&app)?.add_member(&ctx, &req.email, req.role).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -295,13 +295,13 @@ pub async fn add_member_on(
 	Json(req): Json<InviteRequest>,
 ) -> ClResult<StatusCode> {
 	let uid = OrgId::parse(&uid).map_err(|_| Error::NotFound)?;
-	Auth::new(app).add_member_on(&ctx, &uid, &req.email, req.role).await?;
+	Auth::from_app(&app)?.add_member_on(&ctx, &uid, &req.email, req.role).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /api/org/invites` — org-admin. The org's `org_invite` refs.
 pub async fn invites(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Items<Ref>>> {
-	Ok(Json(Items { items: Auth::new(app).invites(&ctx).await? }))
+	Ok(Json(Items { items: Auth::from_app(&app)?.invites(&ctx).await? }))
 }
 
 /// `POST /api/org/invites/{code}/accept` — any signed-in account the invitation is addressed to.
@@ -310,7 +310,7 @@ pub async fn accept_invite(
 	ctx: Ctx,
 	Path(code): Path<String>,
 ) -> ClResult<StatusCode> {
-	Auth::new(app).accept_invite(&ctx, &code).await?;
+	Auth::from_app(&app)?.accept_invite(&ctx, &code).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -320,7 +320,7 @@ pub async fn create_signup_ref(
 	ctx: Ctx,
 	Json(req): Json<CreateRef>,
 ) -> ClResult<(StatusCode, Json<Ref>)> {
-	Ok((StatusCode::CREATED, Json(Auth::new(app).create_signup_ref(&ctx, &req).await?)))
+	Ok((StatusCode::CREATED, Json(Auth::from_app(&app)?.create_signup_ref(&ctx, &req).await?)))
 }
 
 /// `DELETE /api/org/members` — org-admin. `{"email": "…"}`, `204`, no body, for
@@ -331,7 +331,7 @@ pub async fn remove_member_by_email(
 	ctx: Ctx,
 	Json(req): Json<RemoveMemberRequest>,
 ) -> ClResult<StatusCode> {
-	Auth::new(app).remove_member_by_email(&ctx, &req.email).await?;
+	Auth::from_app(&app)?.remove_member_by_email(&ctx, &req.email).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -344,7 +344,7 @@ pub async fn set_role(
 	ctx: Ctx,
 	Json(req): Json<RoleRequest>,
 ) -> ClResult<Json<MemberBody>> {
-	Ok(Json(Auth::new(app).set_member_role(&ctx, &account_uid, req.role).await?))
+	Ok(Json(Auth::from_app(&app)?.set_member_role(&ctx, &account_uid, req.role).await?))
 }
 
 /// `DELETE /api/org/members/{accountUid}` — org-admin. Removing the `OWNER` is a
@@ -354,7 +354,7 @@ pub async fn remove_member(
 	Path(account_uid): Path<String>,
 	ctx: Ctx,
 ) -> ClResult<StatusCode> {
-	Auth::new(app).remove_member(&ctx, &account_uid).await?;
+	Auth::from_app(&app)?.remove_member(&ctx, &account_uid).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -365,7 +365,9 @@ pub async fn transfer_ownership(
 	ctx: Ctx,
 	Json(req): Json<TransferRequest>,
 ) -> ClResult<StatusCode> {
-	Auth::new(app).transfer_ownership(&ctx, &req.org_uid, &req.account_uid).await?;
+	Auth::from_app(&app)?
+		.transfer_ownership(&ctx, &req.org_uid, &req.account_uid)
+		.await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -376,7 +378,7 @@ pub async fn delete(
 	Path(uid): Path<String>,
 	ctx: Ctx,
 ) -> ClResult<StatusCode> {
-	Auth::new(app).delete_org(&ctx, &uid).await?;
+	Auth::from_app(&app)?.delete_org(&ctx, &uid).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 

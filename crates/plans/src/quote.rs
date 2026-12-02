@@ -22,12 +22,12 @@ use crate::service::Plans;
 use crate::store::{Offer, OfferKind, SubStatus, Subscription};
 use crate::subscribe::{self, DAY};
 
-pub const E_NO_PRICE: &str = "E-PLAN-NO-PRICE";
-pub const E_QUOTE_EXPIRED: &str = "E-PLAN-QUOTE-EXPIRED";
-pub const E_QUOTE_STALE: &str = "E-PLAN-QUOTE-STALE";
-pub const E_COUPON_INVALID: &str = "E-PLAN-COUPON-INVALID";
-pub const E_FAMILY_MISMATCH: &str = "E-PLAN-FAMILY-MISMATCH";
-pub const E_CHANGE_INVALID: &str = "E-PLAN-CHANGE-INVALID";
+pub const E_NO_PRICE: &str = "E-PLANS-NO-PRICE";
+pub const E_QUOTE_EXPIRED: &str = "E-PLANS-QUOTE-EXPIRED";
+pub const E_QUOTE_STALE: &str = "E-PLANS-QUOTE-STALE";
+pub const E_COUPON_INVALID: &str = "E-PLANS-COUPON-INVALID";
+pub const E_FAMILY_MISMATCH: &str = "E-PLANS-FAMILY-MISMATCH";
+pub const E_CHANGE_INVALID: &str = "E-PLANS-CHANGE-INVALID";
 
 const KEY_NAME: &str = "plans.quote_key";
 const TTL_SECONDS: i64 = 900;
@@ -73,7 +73,7 @@ pub struct Quote {
 }
 
 /// What the token signs. Checkout rebuilds it from current state and compares field by field,
-/// so a price, currency or offer change since the quote is `E-PLAN-QUOTE-STALE`.
+/// so a price, currency or offer change since the quote is `E-PLANS-QUOTE-STALE`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Claims {
 	pub org: i64,
@@ -83,7 +83,7 @@ pub(crate) struct Claims {
 	pub qty: i64,
 	pub currency: String,
 	pub coupon: Option<String>,
-	/// The quote promised a trial: checkout refuses with `E-PLAN-TRIAL-USED` once it no longer
+	/// The quote promised a trial: checkout refuses with `E-PLANS-TRIAL-USED` once it no longer
 	/// holds, unless the live trial is this token's own replay.
 	#[serde(default)]
 	pub trial: bool,
@@ -160,7 +160,7 @@ pub(crate) async fn price(
 		.await?
 		.filter(|o| o.active)
 		.ok_or(Error::NotFound)?;
-	let invoices = Invoices::new(plans.app.clone());
+	let invoices = Invoices::from_app(&plans.app)?;
 	let asked = currency.map(CurrencyCode::parse).transpose()?;
 	let currency = invoices.currency(&sys, asked.as_ref()).await?;
 	let unit_price = offer
@@ -225,7 +225,7 @@ pub(crate) fn invoice_line(d: &DraftLine, backing_code: Option<String>) -> Line 
 
 /// The offer's `services` row, read as `sys` (the buyer's role cannot see the seller's catalogue).
 pub(crate) async fn service_of(plans: &Plans, sys: &Ctx, offer: &Offer) -> ClResult<Service> {
-	Invoices::new(plans.app.clone())
+	Invoices::from_app(&plans.app)?
 		.list_services(sys, false, None)
 		.await?
 		.into_iter()

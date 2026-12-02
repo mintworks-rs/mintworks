@@ -32,7 +32,7 @@ fn busy(msg: &str) -> Error {
 
 /// # Errors
 /// `E-CORE-INTERNAL` when no store was registered.
-pub fn store(app: &App) -> ClResult<Arc<dyn AgentRunStore>> {
+pub(crate) fn store(app: &App) -> ClResult<Arc<dyn AgentRunStore>> {
 	app.extensions.get::<Arc<dyn AgentRunStore>>().cloned().ok_or_else(|| {
 		Error::internal("mintworks-agent: no AgentRunStore was registered on the app")
 	})
@@ -40,7 +40,7 @@ pub fn store(app: &App) -> ClResult<Arc<dyn AgentRunStore>> {
 
 /// # Errors
 /// `E-CORE-INTERNAL` when no store was registered.
-pub fn threads(app: &App) -> ClResult<Arc<dyn ThreadStore>> {
+pub(crate) fn threads(app: &App) -> ClResult<Arc<dyn ThreadStore>> {
 	app.extensions
 		.get::<Arc<dyn ThreadStore>>()
 		.cloned()

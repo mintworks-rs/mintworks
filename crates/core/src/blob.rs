@@ -52,8 +52,8 @@ pub static SETTINGS: &[SettingDef] = &[
 /// A scratch file older than this is an interrupted write or bury, removed by `gc`.
 const TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_hours(1);
 
-/// `{data_dir}/{dir}/{sha[0..2]}/{sha[2..4]}/{sha}{ext}`, the content-addressed layout shared by
-/// `blobs/` and `mintworks_pdf`'s `documents/`.
+/// `{data_dir}/{dir}/{sha[0..2]}/{sha[2..4]}/{sha}{ext}`, the content-addressed layout of
+/// `blobs/`.
 pub fn sha_path(data_dir: &str, dir: &str, sha256: &str, ext: &str) -> ClResult<PathBuf> {
 	let (a, b) = sha256
 		.get(0..2)
@@ -234,8 +234,9 @@ pub struct Blobs {
 }
 
 impl Blobs {
-	pub fn new(app: &App) -> Self {
-		Self { app: app.clone() }
+	/// Infallible; `ClResult` for the shape every handle shares.
+	pub fn from_app(app: &App) -> crate::ClResult<Self> {
+		Ok(Self { app: app.clone() })
 	}
 
 	/// Stores `bytes` as a new, unclaimed blob of `org_id`; [`Self::put_upload`] for a body.
@@ -336,8 +337,7 @@ impl Blobs {
 		// Row first, so `gc` sees the sha in use before the file exists; a failed write deletes
 		// it again, so it never counts toward the quota.
 		let Some(row_id) = self.app.store.blob_insert(&row, cap).await? else {
-			let msg = "this organisation's uploads are over quota";
-			return Err(Error::coded(StatusCode::PAYLOAD_TOO_LARGE, "E-CORE-QUOTA", msg));
+			return Err(quota_error());
 		};
 		let path = blob_path(&self.app.config.data_dir, &row.sha256)?;
 		let size = upload.size;
@@ -424,6 +424,18 @@ impl Blobs {
 		Ok(())
 	}
 
+	/// Releases `holder` on every blob but `keep`: a re-render's superseded PDF, or the one a
+	/// crashed attempt claimed before its row named it. Framework only.
+	pub async fn release_others(&self, ctx: &Ctx, holder: &str, keep: &BlobId) -> ClResult<()> {
+		crate::auth_mw::require_framework(ctx)?;
+		label("ref", holder)?;
+		let blob = self.app.store.blob_get(keep).await?.ok_or(Error::NotFound)?;
+		self.app
+			.store
+			.blob_release_holder_except(holder, blob.id, Timestamp::now())
+			.await
+	}
+
 	pub async fn refs(&self, ctx: &Ctx, uid: &str) -> ClResult<Vec<String>> {
 		let blob = self.get(ctx, uid).await?;
 		self.app.store.blob_refs(blob.id).await
@@ -446,6 +458,12 @@ fn label(what: &str, v: &str) -> ClResult<()> {
 		return Err(Error::Validation(format!("blob {what} must be 1..={MAX_LABEL} bytes")));
 	}
 	Ok(())
+}
+
+/// `E-CORE-QUOTA`: the org holds `blob.max_org_bytes` already ([`Blobs::over_quota`]).
+pub fn quota_error() -> Error {
+	let msg = "this organisation's uploads are over quota";
+	Error::coded(StatusCode::PAYLOAD_TOO_LARGE, "E-CORE-QUOTA", msg)
 }
 
 /// Installs [`KIND_GC`]; seed it with [`seed`].

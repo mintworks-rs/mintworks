@@ -42,7 +42,7 @@ async fn web(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
 	drop(c);
 	let a: SearchArgs =
 		serde_json::from_value(to_json(&args)?).map_err(|e| bad(format!("search::web: {e}")))?;
-	let hits = Search::new(app)
+	let hits = Search::from_app(&app)?
 		.search(
 			&ctx,
 			&a.query,
@@ -64,7 +64,7 @@ async fn fetch(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
 	drop(c);
 	let a: FetchArgs =
 		serde_json::from_value(to_json(&args)?).map_err(|e| bad(format!("search::fetch: {e}")))?;
-	let src = Search::new(app)
+	let src = Search::from_app(&app)?
 		.fetch(&ctx, &a.url, a.subject.as_deref(), a.run.as_deref())
 		.await
 		.map_err(ScriptError)?;
@@ -76,7 +76,7 @@ async fn fetch(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
 async fn source(c: Ref<ScriptCtx>, uid: String) -> R<Value> {
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let src = Search::new(app).source(&ctx, &uid).await.map_err(ScriptError)?;
+	let src = Search::from_app(&app)?.source(&ctx, &uid).await.map_err(ScriptError)?;
 	source_json(&src)
 }
 

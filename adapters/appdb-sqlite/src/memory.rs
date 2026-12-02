@@ -90,7 +90,7 @@ fn fts_query(query: &str) -> String {
 }
 
 /// Runs `$body` with `$c: &mut SqliteConnection` in a transaction of its own, or in a savepoint
-/// of the open `db::tx` block: the writer pool has one connection, which that block holds.
+/// of the open `tx::run` block: the writer pool has one connection, which that block holds.
 macro_rules! write_tx {
 	($db:expr, |$c:ident| $body:expr) => {{
 		let mut conn = $db.conn(true).await?;

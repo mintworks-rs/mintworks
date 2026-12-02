@@ -7,10 +7,8 @@
 //! and leave [`org_invoices`] unmounted, billing through the [`Invoices`] service instead.
 //!
 //! **Handlers decide nothing.** Org scoping, authorization and the audit trail are all in
-//! [`Invoices`]. Two calls appear in some handlers, and neither is a second decision:
-//! [`Invoices::currency`] and [`Invoices::invoice_currency`] answer "how many decimals does
-//! this amount have", which is parsing, and [`Invoices::hydrate`] turns a returned row into
-//! something renderable. The mutation itself is always exactly one call.
+//! [`Invoices`], and each handler makes exactly one call into it; a body whose amounts need
+//! the currency's decimals goes in whole (`Invoices::draft_body` and its siblings).
 //!
 //! Each bundle layers `mintworks_core::auth_mw::require_auth` itself, so a consumer mounts it
 //! as-is; all it owes is the `App` request extension `AppBuilder::run` supplies.
@@ -29,18 +27,15 @@ use mintworks_core::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog;
-use crate::currency::Currency;
-use crate::draft::{Line, NewDraft, Party};
 use crate::ids::{InvoiceId, PartyId};
 use crate::issue::IssuePlan;
 use crate::manage::{Correction, IssueOpts, Timeline};
-use crate::money::discount_of;
 use crate::party;
-use crate::service_api::{FullInvoice, Invoices, LinePatch};
+use crate::service_api::{FullInvoice, Invoices};
 use crate::store::{
-	DiscountKind, Invoice, InvoiceDocument, InvoiceFilter, InvoiceKind, InvoiceLine, InvoicePatch,
-	InvoiceStatus, InvoiceVatGroup, MailProblem, NavState, OrgCurrency, PartyKind, PaymentMethod,
-	RateSource, SellerSeries, SeriesPatch,
+	DiscountKind, Invoice, InvoiceDocument, InvoiceFilter, InvoiceKind, InvoiceLine, InvoiceStatus,
+	InvoiceVatGroup, MailProblem, NavState, OrgCurrency, PartyKind, PaymentMethod, RateSource,
+	SellerSeries, SeriesPatch,
 };
 use crate::storno::StornoCheck;
 use crate::taxrule::vat_notes;
@@ -429,53 +424,6 @@ pub struct LineBody {
 	pub product: Option<bool>,
 }
 
-impl LineBody {
-	/// The four unset fields of a catalogue line are filled from the `services` row later,
-	/// by `draft::resolve`; an ad-hoc line must carry its own.
-	fn into_line(self, cur: &Currency) -> ClResult<Line> {
-		let bad = |msg: &'static str| Error::coded(StatusCode::BAD_REQUEST, "E-INV-LINE", msg);
-		// `serviceCode` together with `unitPrice`/`vatCode` is refused by `draft::resolve`,
-		// not here: the service handle is the trust boundary and a second copy of the rule
-		// only let `Invoices::draft` keep bypassing it.
-		let unit_price = self.unit_price.as_ref().map(|w| catalog::money_in(w, cur)).transpose()?;
-		let discount = discount_of(self.discount_kind, self.discount_value)?;
-		// Blank is not absent: NAV's `lineDescription` is `SimpleText512NotBlankType`, so an
-		// empty string is filed, rejected, and retried eight times, then hourly by
-		// `NAV_SWEEP` forever.
-		let blank = |s: &Option<String>| s.as_ref().is_none_or(|v| v.trim().is_empty());
-		if self.service_code.is_none() {
-			if blank(&self.description) || blank(&self.unit) {
-				return Err(bad("an ad-hoc line needs a description and a unit"));
-			}
-			// No `services` row to fall back on, and `Money::ZERO` passes every check below
-			// it — the step check, the sign check and `draft::price` — so an omitted price
-			// was a `201` and a free line. An explicit `"0.00"` stays legal.
-			if self.unit_price.is_none() {
-				return Err(bad("an ad-hoc line needs a unit price"));
-			}
-		}
-		// `vatCode` is optional on the wire for an ad-hoc line and defaults to `STD27`; on a
-		// catalogue line it stays `None`, which is what `resolve` refuses.
-		let vat_code = match &self.service_code {
-			Some(_) => self.vat_code,
-			None => Some(self.vat_code.unwrap_or(VatCode::Std27)),
-		};
-		Ok(Line {
-			unit_price,
-			discount,
-			vat_code,
-			code: self.service_code,
-			description: self.description.unwrap_or_default(),
-			unit: self.unit.unwrap_or_default(),
-			qty: self.qty,
-			discount_description: self.discount_description,
-			note: self.note,
-			backing_code: None,
-			product: self.product,
-		})
-	}
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewDraftBody {
@@ -512,35 +460,6 @@ pub struct NewDraftBody {
 	/// Exempts the draft from the `invoice.draft_ttl_days` sweep.
 	#[serde(default)]
 	pub keep_draft: bool,
-}
-
-impl NewDraftBody {
-	fn into_draft(self, cur: &Currency) -> ClResult<NewDraft> {
-		let billing_party = match &self.billing_party_uid {
-			Some(uid) => Party::Uid(PartyId::parse(uid)?),
-			None => Party::OrgDefault,
-		};
-		let mut lines = Vec::with_capacity(self.lines.len());
-		for line in self.lines {
-			lines.push(line.into_line(cur)?);
-		}
-		Ok(NewDraft {
-			billing_party,
-			lines,
-			discount: discount_of(self.discount_kind, self.discount_value)?,
-			request_id: self.request_id,
-			payment_method: self.payment_method,
-			currency: self.currency,
-			fulfilment_date: self.fulfilment_date,
-			due_date: self.due_date,
-			period_start: self.period_start,
-			period_end: self.period_end,
-			notes: self.notes,
-			series_code: self.series_code,
-			doc_lang: self.doc_lang,
-			keep_draft: self.keep_draft,
-		})
-	}
 }
 
 /// Three-state on the nullable columns; `billingPartyUid` and `currency` are resolved
@@ -599,49 +518,6 @@ pub struct LinePatchBody {
 	pub product: Option<bool>,
 }
 
-impl LinePatchBody {
-	fn into_patch(self, cur: &Currency) -> ClResult<LinePatch> {
-		// `LinePatch::discount` is `Option<Option<_>>`: outer absent leaves it alone, inner
-		// `None` clears it. An explicit `null` on either half is the clear.
-		let discount = match (self.discount_kind, self.discount_value) {
-			(Patch::Undefined, Patch::Undefined) => None,
-			(Patch::Null, _) | (_, Patch::Null) => Some(None),
-			(kind, value) => Some(discount_of(
-				match kind {
-					Patch::Value(k) => Some(k),
-					_ => None,
-				},
-				match value {
-					Patch::Value(v) => Some(v),
-					_ => None,
-				},
-			)?),
-		};
-		let unit_price = match &self.unit_price {
-			Some(w) => Some(catalog::money_in(w, cur)?),
-			None => None,
-		};
-		Ok(LinePatch {
-			unit_price,
-			discount,
-			description: self.description,
-			qty: self.qty,
-			vat_code: self.vat_code,
-			discount_description: match self.discount_description {
-				Patch::Undefined => None,
-				Patch::Null => Some(None),
-				Patch::Value(v) => Some(Some(v)),
-			},
-			note: match self.note {
-				Patch::Undefined => None,
-				Patch::Null => Some(None),
-				Patch::Value(v) => Some(Some(v)),
-			},
-			product: self.product,
-		})
-	}
-}
-
 #[derive(Debug, Default, Deserialize)]
 pub struct StornoBody {
 	#[serde(default)]
@@ -673,10 +549,11 @@ pub struct CorrectBody {
 	pub reason: String,
 }
 
-/// `POST /api/invoices/{uid}/payments/manual` — `amount` absent pays the outstanding rest.
+/// `POST /api/payments/manual` — `amount` absent pays the outstanding rest.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualPaymentBody {
+	pub invoice_uid: InvoiceId,
 	#[serde(default)]
 	pub amount: Option<MoneyWire>,
 	/// `YYYY-MM-DD`
@@ -720,8 +597,9 @@ pub async fn list(
 	Query(q): Query<ListQuery>,
 ) -> ClResult<Json<Page<InvoiceView>>> {
 	let (filter, limit) = invoice_filter(&q, q.party.as_deref(), q.email.as_deref())?;
-	let (rows, total, next_cursor) =
-		Invoices::new(app).list_page(&ctx, &filter, q.cursor.as_deref(), limit).await?;
+	let (rows, total, next_cursor) = Invoices::from_app(&app)?
+		.list_page(&ctx, &filter, q.cursor.as_deref(), limit)
+		.await?;
 	Ok(Json(Page {
 		items: rows.into_iter().map(InvoiceView::of).collect(),
 		next_cursor,
@@ -740,7 +618,7 @@ pub async fn tax_limits(
 	ctx: Ctx,
 	Query(q): Query<TaxLimitsQuery>,
 ) -> ClResult<Json<serde_json::Value>> {
-	Ok(Json(Invoices::new(app).tax_limits(&ctx, q.year).await?))
+	Ok(Json(Invoices::from_app(&app)?.tax_limits(&ctx, q.year).await?))
 }
 
 /// `GET /api/invoices/{uid}`
@@ -749,13 +627,13 @@ pub async fn get_invoice(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<Json<InvoiceView>> {
-	Ok(Json(InvoiceView::of(Invoices::new(app).full(&ctx, &uid).await?)))
+	Ok(Json(InvoiceView::of(Invoices::from_app(&app)?.full(&ctx, &uid).await?)))
 }
 
 /// `GET /api/invoices/{uid}/pdf` — the stored evidence, streamed from the content-addressed
 /// path its sha256 puts it at. Immutable once issued, hence the year-long cache directive.
 pub async fn pdf(State(app): State<App>, ctx: Ctx, Path(uid): Path<String>) -> ClResult<Response> {
-	let found = Invoices::new(app).download(&ctx, &uid).await?;
+	let found = Invoices::from_app(&app)?.download(&ctx, &uid).await?;
 	Ok(pdf_response(found, "private, max-age=31536000, immutable"))
 }
 
@@ -771,7 +649,7 @@ pub async fn public_pdf(
 	if let Some(axum::Extension(ClientIp(ip))) = ip {
 		ctx = ctx.with_ip(ip);
 	}
-	let found = Invoices::new(app).download_by_link(&ctx, &code).await?;
+	let found = Invoices::from_app(&app)?.download_by_link(&ctx, &code).await?;
 	Ok(pdf_response(found, "private, no-store"))
 }
 
@@ -799,10 +677,7 @@ pub async fn create(
 	ctx: Ctx,
 	Json(body): Json<NewDraftBody>,
 ) -> ClResult<(StatusCode, Json<InvoiceView>)> {
-	let inv = Invoices::new(app);
-	let cur = inv.currency(&ctx, body.currency.as_ref()).await?;
-	let draft = inv.draft(&ctx, &body.into_draft(&cur)?).await?;
-	let full = inv.hydrate(&ctx, draft, true).await?;
+	let full = Invoices::from_app(&app)?.draft_body(&ctx, body).await?;
 	Ok((StatusCode::CREATED, Json(InvoiceView::of(full))))
 }
 
@@ -813,23 +688,7 @@ pub async fn patch_invoice(
 	Path(uid): Path<String>,
 	Json(body): Json<InvoicePatchBody>,
 ) -> ClResult<Json<InvoiceView>> {
-	let inv = Invoices::new(app);
-	let patch = InvoicePatch {
-		payment_method: body.payment_method,
-		fulfilment_date: body.fulfilment_date,
-		due_date: body.due_date,
-		period_start: body.period_start,
-		period_end: body.period_end,
-		notes: body.notes,
-		series_code: body.series_code,
-		doc_lang: body.doc_lang,
-		keep_draft: body.keep_draft,
-		..Default::default()
-	};
-	let updated = inv
-		.patch_by_uid(&ctx, &uid, body.billing_party_uid.as_deref(), body.currency.as_ref(), &patch)
-		.await?;
-	Ok(Json(InvoiceView::of(inv.hydrate(&ctx, updated, true).await?)))
+	Ok(Json(InvoiceView::of(Invoices::from_app(&app)?.patch_body(&ctx, &uid, body).await?)))
 }
 
 /// `POST /api/invoices/preview` body: a stored draft by uid, or a whole draft body that is
@@ -849,14 +708,7 @@ pub async fn preview(
 	ctx: Ctx,
 	Json(body): Json<PreviewBody>,
 ) -> ClResult<Response> {
-	let inv = Invoices::new(app);
-	let pdf = match body {
-		PreviewBody::Uid { uid } => inv.preview_pdf(&ctx, &uid).await?,
-		PreviewBody::Draft(body) => {
-			let cur = inv.currency(&ctx, body.currency.as_ref()).await?;
-			inv.preview_draft_pdf(&ctx, &(*body).into_draft(&cur)?).await?
-		}
-	};
+	let pdf = Invoices::from_app(&app)?.preview_body(&ctx, body).await?;
 	Ok((
 		[
 			(header::CONTENT_TYPE, "application/pdf"),
@@ -875,12 +727,12 @@ pub async fn issue_plan(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<Json<IssuePlan>> {
-	Ok(Json(Invoices::new(app).issue_plan(&ctx, &uid).await?))
+	Ok(Json(Invoices::from_app(&app)?.issue_plan(&ctx, &uid).await?))
 }
 
 /// `GET /api/seller/series`
 pub async fn list_series(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Page<SellerSeries>>> {
-	Ok(Json(Page::all(Invoices::new(app).list_series(&ctx).await?)))
+	Ok(Json(Page::all(Invoices::from_app(&app)?.list_series(&ctx).await?)))
 }
 
 /// `GET /api/seller/currencies` — the seller org's conversion opt-ins.
@@ -888,7 +740,7 @@ pub async fn list_org_currencies(
 	State(app): State<App>,
 	ctx: Ctx,
 ) -> ClResult<Json<Page<OrgCurrency>>> {
-	Ok(Json(Page::all(Invoices::new(app).org_currencies(&ctx).await?)))
+	Ok(Json(Page::all(Invoices::from_app(&app)?.org_currencies(&ctx).await?)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -907,7 +759,7 @@ pub async fn set_org_currency(
 	Json(body): Json<OrgCurrencyBody>,
 ) -> ClResult<Json<OrgCurrency>> {
 	Ok(Json(
-		Invoices::new(app)
+		Invoices::from_app(&app)?
 			.set_org_currency(&ctx, &code, body.convert, body.fee_bp)
 			.await?,
 	))
@@ -930,7 +782,7 @@ pub async fn create_series(
 	Json(body): Json<NewSeriesBody>,
 ) -> ClResult<(StatusCode, Json<SellerSeries>)> {
 	let patch = SeriesPatch { logo_blob: body.logo_blob, is_default: body.is_default };
-	let series = Invoices::new(app).create_series(&ctx, &body.code, &patch).await?;
+	let series = Invoices::from_app(&app)?.create_series(&ctx, &body.code, &patch).await?;
 	Ok((StatusCode::CREATED, Json(series)))
 }
 
@@ -941,7 +793,7 @@ pub async fn update_series(
 	Path(code): Path<String>,
 	Json(patch): Json<SeriesPatch>,
 ) -> ClResult<Json<SellerSeries>> {
-	Ok(Json(Invoices::new(app).update_series(&ctx, &code, &patch).await?))
+	Ok(Json(Invoices::from_app(&app)?.update_series(&ctx, &code, &patch).await?))
 }
 
 /// `DELETE /api/seller/series/{code}` — refused for the default and for a series in use.
@@ -950,7 +802,7 @@ pub async fn delete_series(
 	ctx: Ctx,
 	Path(code): Path<String>,
 ) -> ClResult<StatusCode> {
-	Invoices::new(app).delete_series(&ctx, &code).await?;
+	Invoices::from_app(&app)?.delete_series(&ctx, &code).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -960,7 +812,7 @@ pub async fn delete_invoice(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<StatusCode> {
-	Invoices::new(app).delete_draft(&ctx, &uid).await?;
+	Invoices::from_app(&app)?.delete_draft(&ctx, &uid).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -971,10 +823,7 @@ pub async fn add_line(
 	Path(uid): Path<String>,
 	Json(body): Json<LineBody>,
 ) -> ClResult<Json<InvoiceView>> {
-	let inv = Invoices::new(app);
-	let cur = inv.invoice_currency(&ctx, &uid).await?;
-	let updated = inv.add_line(&ctx, &uid, body.into_line(&cur)?).await?;
-	Ok(Json(InvoiceView::of(inv.hydrate(&ctx, updated, true).await?)))
+	Ok(Json(InvoiceView::of(Invoices::from_app(&app)?.add_line_body(&ctx, &uid, body).await?)))
 }
 
 /// `PATCH /api/invoices/{uid}/lines/{lineNo}`
@@ -984,10 +833,8 @@ pub async fn edit_line(
 	Path((uid, line_no)): Path<(String, u32)>,
 	Json(body): Json<LinePatchBody>,
 ) -> ClResult<Json<InvoiceView>> {
-	let inv = Invoices::new(app);
-	let cur = inv.invoice_currency(&ctx, &uid).await?;
-	let updated = inv.edit_line(&ctx, &uid, line_no, body.into_patch(&cur)?).await?;
-	Ok(Json(InvoiceView::of(inv.hydrate(&ctx, updated, true).await?)))
+	let full = Invoices::from_app(&app)?.edit_line_body(&ctx, &uid, line_no, body).await?;
+	Ok(Json(InvoiceView::of(full)))
 }
 
 /// `DELETE /api/invoices/{uid}/lines/{lineNo}` — what follows is renumbered, because
@@ -997,9 +844,8 @@ pub async fn remove_line(
 	ctx: Ctx,
 	Path((uid, line_no)): Path<(String, u32)>,
 ) -> ClResult<Json<InvoiceView>> {
-	let inv = Invoices::new(app);
-	let updated = inv.remove_line(&ctx, &uid, line_no).await?;
-	Ok(Json(InvoiceView::of(inv.hydrate(&ctx, updated, true).await?)))
+	let full = Invoices::from_app(&app)?.remove_line_full(&ctx, &uid, line_no).await?;
+	Ok(Json(InvoiceView::of(full)))
 }
 
 /// `POST /api/invoices/{uid}/issue`
@@ -1018,9 +864,7 @@ pub async fn issue(
 		expected_fulfilment: body.expected_fulfilment_date,
 		expected_due: body.expected_due_date,
 	};
-	let inv = Invoices::new(app);
-	let issued = inv.issue_opts(&ctx, &uid, &opts).await?;
-	let full = inv.hydrate(&ctx, issued, true).await?;
+	let full = Invoices::from_app(&app)?.issue_full(&ctx, &uid, &opts).await?;
 	Ok((StatusCode::ACCEPTED, Json(InvoiceView::of(full))))
 }
 
@@ -1033,10 +877,8 @@ pub async fn storno(
 	body: Option<Json<StornoBody>>,
 ) -> ClResult<(StatusCode, Json<InvoiceView>)> {
 	let body = body.map(|Json(b)| b).unwrap_or_default();
-	let inv = Invoices::new(app);
 	let reason = body.reason.unwrap_or_default();
-	let cancelled = inv.storno_with(&ctx, &uid, &reason, body.send).await?;
-	let full = inv.hydrate(&ctx, cancelled, true).await?;
+	let full = Invoices::from_app(&app)?.storno_full(&ctx, &uid, &reason, body.send).await?;
 	Ok((StatusCode::CREATED, Json(InvoiceView::of(full))))
 }
 
@@ -1068,7 +910,7 @@ async fn operator_list(
 	Query(q): Query<ListQuery>,
 ) -> ClResult<Json<Page<OperatorInvoiceView>>> {
 	let (filter, limit) = invoice_filter(&q, None, None)?;
-	let (rows, total, next_cursor) = Invoices::new(app)
+	let (rows, total, next_cursor) = Invoices::from_app(&app)?
 		.operator_list_page(&ctx, &filter, q.cursor.as_deref(), limit)
 		.await?;
 	let items = rows.into_iter().map(OperatorInvoiceView::of).collect();
@@ -1081,7 +923,7 @@ async fn operator_get(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<Json<OperatorInvoiceView>> {
-	Ok(Json(OperatorInvoiceView::of(Invoices::new(app).operator_detail(&ctx, &uid).await?)))
+	Ok(Json(OperatorInvoiceView::of(Invoices::from_app(&app)?.operator_detail(&ctx, &uid).await?)))
 }
 
 /// `GET /api/admin/invoices/{uid}/pdf`
@@ -1090,7 +932,7 @@ async fn operator_pdf(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<Response> {
-	let found = Invoices::new(app).operator_download(&ctx, &uid).await?;
+	let found = Invoices::from_app(&app)?.operator_download(&ctx, &uid).await?;
 	Ok(pdf_response(found, "private, max-age=31536000, immutable"))
 }
 
@@ -1179,7 +1021,7 @@ pub fn org_parties(gate: &RouteGate) -> Router<App> {
 		.route("/api/billing-parties", post(party::create))
 		.route("/api/billing-parties/bulk", post(bulk_parties))
 		.route("/api/billing-parties/{uid}", patch(party::patch).delete(party::delete))
-		.route("/api/vies/{euVatId}", get(vies))
+		.route("/api/invoices/lookup/vies/{euVatId}", get(vies))
 		.layer(axum::middleware::from_fn_with_state(
 			mintworks_core::ratelimit::AUTHENTICATED,
 			mintworks_core::ratelimit::scoped_account_mw,
@@ -1188,11 +1030,11 @@ pub fn org_parties(gate: &RouteGate) -> Router<App> {
 	gate.apply(bundle)
 }
 
-/// `GET /api/vies/{euVatId}` — `{name, address}` (each a string or null; `address` is VIES's free
+/// `GET /api/invoices/lookup/vies/{euVatId}` — `{name, address}` (each a string or null; `address` is VIES's free
 /// text) for a valid id, `204` for an invalid, malformed or unanswered one: a partner form's
 /// prefill is best-effort. Any member; a caller with no org gets the error.
 async fn vies(State(app): State<App>, ctx: Ctx, Path(id): Path<String>) -> ClResult<Response> {
-	Ok(match Invoices::new(app).vies_prefill(&ctx, &id).await? {
+	Ok(match Invoices::from_app(&app)?.vies_prefill(&ctx, &id).await? {
 		Some(v) => {
 			Json(serde_json::json!({ "name": v.name, "address": v.address })).into_response()
 		}
@@ -1206,7 +1048,7 @@ async fn bulk_parties(
 	ctx: Ctx,
 	Json(body): Json<serde_json::Value>,
 ) -> ClResult<Json<serde_json::Value>> {
-	Invoices::new(app).bulk_parties(&ctx, &body).await.map(Json)
+	Invoices::from_app(&app)?.bulk_parties(&ctx, &body).await.map(Json)
 }
 
 /// `POST /api/services/bulk` — see [`crate::bulk`]. Admin; no timeout of its own.
@@ -1215,7 +1057,7 @@ async fn bulk_services(
 	ctx: Ctx,
 	Json(body): Json<serde_json::Value>,
 ) -> ClResult<Json<serde_json::Value>> {
-	Invoices::new(app).bulk_services(&ctx, &body).await.map(Json)
+	Invoices::from_app(&app)?.bulk_services(&ctx, &body).await.map(Json)
 }
 
 /// The seven routes that create, edit and issue invoices over HTTP. Storno is in
@@ -1254,7 +1096,7 @@ pub async fn send_mail(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<Json<crate::mail::MailSent>> {
-	Ok(Json(Invoices::new(app).mail_resend(&ctx, &uid).await?))
+	Ok(Json(Invoices::from_app(&app)?.mail_resend(&ctx, &uid).await?))
 }
 
 /// `PUT /api/invoices/{uid}/mail-optout` — `{on}`: with it set, neither the invoice nor its
@@ -1265,7 +1107,7 @@ pub async fn put_mail_optout(
 	Path(uid): Path<String>,
 	Json(body): Json<OptoutBody>,
 ) -> ClResult<StatusCode> {
-	Invoices::new(app).set_mail_optout(&ctx, &uid, body.on).await?;
+	Invoices::from_app(&app)?.set_mail_optout(&ctx, &uid, body.on).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1275,22 +1117,22 @@ pub async fn list_mails(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<Json<Vec<crate::mail::MailView>>> {
-	let rows = Invoices::new(app).mails(&ctx, &uid).await?;
+	let rows = Invoices::from_app(&app)?.mails(&ctx, &uid).await?;
 	Ok(Json(rows.iter().map(crate::mail::MailView::of).collect()))
 }
 
-/// `GET /api/invoice-mail/intro`
+/// `GET /api/invoices/mail/intro`
 pub async fn get_mail_intro(State(app): State<App>, ctx: Ctx) -> ClResult<Json<serde_json::Value>> {
-	Ok(Json(Invoices::new(app).mail_intro(&ctx).await?))
+	Ok(Json(Invoices::from_app(&app)?.mail_intro(&ctx).await?))
 }
 
-/// `PUT /api/invoice-mail/intro` — the full `{invoice:{hu,en}, storno:{hu,en}}`.
+/// `PUT /api/invoices/mail/intro` — the full `{invoice:{hu,en}, storno:{hu,en}}`.
 pub async fn put_mail_intro(
 	State(app): State<App>,
 	ctx: Ctx,
 	Json(body): Json<serde_json::Value>,
 ) -> ClResult<StatusCode> {
-	Invoices::new(app).set_mail_intro(&ctx, &body).await?;
+	Invoices::from_app(&app)?.set_mail_intro(&ctx, &body).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1302,7 +1144,7 @@ pub fn org_mail(gate: &RouteGate) -> Router<App> {
 		.route("/api/invoices/{uid}/send", post(send_mail))
 		.route("/api/invoices/{uid}/mails", get(list_mails))
 		.route("/api/invoices/{uid}/mail-optout", put(put_mail_optout))
-		.route("/api/invoice-mail/intro", get(get_mail_intro).put(put_mail_intro))
+		.route("/api/invoices/mail/intro", get(get_mail_intro).put(put_mail_intro))
 		.layer(axum::middleware::from_fn_with_state(
 			mintworks_core::ratelimit::AUTHENTICATED,
 			mintworks_core::ratelimit::scoped_account_mw,
@@ -1319,7 +1161,7 @@ pub async fn correct(
 	Path(uid): Path<String>,
 	Json(body): Json<CorrectBody>,
 ) -> ClResult<(StatusCode, Json<Correction>)> {
-	let done = Invoices::new(app).correct(&ctx, &uid, &body.reason).await?;
+	let done = Invoices::from_app(&app)?.correct(&ctx, &uid, &body.reason).await?;
 	Ok((StatusCode::CREATED, Json(done)))
 }
 
@@ -1329,26 +1171,26 @@ pub async fn timeline(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<Json<Timeline>> {
-	Ok(Json(Invoices::new(app).timeline(&ctx, &uid).await?))
+	Ok(Json(Invoices::from_app(&app)?.timeline(&ctx, &uid).await?))
 }
 
-/// `GET /api/invoice-counts` — the acting org's seller's "needs attention" counts.
+/// `GET /api/invoices/counts` — the acting org's seller's "needs attention" counts.
 pub async fn counts(
 	State(app): State<App>,
 	ctx: Ctx,
 ) -> ClResult<Json<crate::store::InvoiceCounts>> {
-	Ok(Json(Invoices::new(app).counts(&ctx).await?))
+	Ok(Json(Invoices::from_app(&app)?.counts(&ctx).await?))
 }
 
 /// Managing issued invoices: storno (refused until NAV confirmed it), Javítás, the timeline and the org's counts. The guards are in [`Invoices`]: Seller Admin to change,
-/// any member to read. Gated, rate-limited and authenticated like [`org_invoices`]. The
-/// counts path sits outside `/api/invoices/…` so it never competes with `{uid}`.
+/// any member to read. Gated, rate-limited and authenticated like [`org_invoices`]. Axum ranks
+/// the fixed `counts` segment above `{uid}`, as with `/api/invoices/preview`.
 pub fn org_manage(gate: &RouteGate) -> Router<App> {
 	let bundle = Router::new()
 		.route("/api/invoices/{uid}/storno", post(storno))
 		.route("/api/invoices/{uid}/correct", post(correct))
 		.route("/api/invoices/{uid}/timeline", get(timeline))
-		.route("/api/invoice-counts", get(counts))
+		.route("/api/invoices/counts", get(counts))
 		.layer(axum::middleware::from_fn_with_state(
 			mintworks_core::ratelimit::AUTHENTICATED,
 			mintworks_core::ratelimit::scoped_account_mw,
@@ -1419,7 +1261,7 @@ async fn upload_logo(
 	body: axum::body::Bytes,
 ) -> ClResult<Json<serde_json::Value>> {
 	let claimed = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-	let uid = Invoices::new(app).upload_logo(&ctx, claimed, body).await?;
+	let uid = Invoices::from_app(&app)?.upload_logo(&ctx, claimed, body).await?;
 	Ok(Json(serde_json::json!({ "blobUid": uid.to_string() })))
 }
 
@@ -1430,7 +1272,7 @@ async fn logo_file(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<Response> {
-	let (blob, bytes) = Invoices::new(app).logo(&ctx, &uid).await?;
+	let (blob, bytes) = Invoices::from_app(&app)?.logo(&ctx, &uid).await?;
 	Ok((
 		[
 			(header::CONTENT_TYPE, blob.mime),
@@ -1445,6 +1287,8 @@ async fn logo_file(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::currency::Currency;
+	use crate::draft::Line;
 	use crate::money::Discount;
 
 	fn huf() -> Currency {

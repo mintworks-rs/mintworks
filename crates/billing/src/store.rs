@@ -344,7 +344,7 @@ pub trait BillingStore: Send + Sync + 'static {
 
 	/// Money that arrived and settles nothing: `SUCCEEDED` and `PARTIALLY_SUCCEEDED` payments
 	/// whose allocations sum to less than `amount - refunded_amount`, received before
-	/// `received_before`. The count and the oldest arrival, which is what `A-PAY-UNALLOCATED`
+	/// `received_before`. The count and the oldest arrival, which is what `A-BILLING-UNALLOCATED`
 	/// reports.
 	///
 	/// The partial one belongs here by design: `allocate::apply_state` allocates nothing for it
@@ -359,7 +359,7 @@ pub trait BillingStore: Send + Sync + 'static {
 	) -> ClResult<(i64, Option<Timestamp>)>;
 
 	/// Refunds the gateway made that no `payments` row records: the count and the oldest, which
-	/// is what `A-PAY-REFUND-UNRECORDED` reports.
+	/// is what `A-BILLING-REFUND-UNRECORDED` reports.
 	///
 	/// Backed by the `PAYMENT_REFUND_UNRECORDED` audit rows `crate::refund` writes when
 	/// `record_refund` answers `false` after the payout. It is a read of `audit_logs` rather

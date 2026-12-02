@@ -190,7 +190,9 @@ async fn refund_called_off(
 	// `Refunded` only once nothing is left to give back: a replay refunds nothing twice.
 	if pay.status != mintworks_billing::provider::PaymentState::Refunded {
 		let why = Some(reason.clone());
-		mintworks_billing::refund::refund(&plans.app, &ctx, payment, None, why).await?;
+		mintworks_billing::Billing::from_app(&plans.app)?
+			.refund(&ctx, payment, None, why)
+			.await?;
 	}
 	// A refund never alters the invoice: the storno is what stops dunning and NAV seeing a sale.
 	let inv = invoice_store(&plans.app)?
@@ -198,7 +200,7 @@ async fn refund_called_off(
 		.await?
 		.ok_or(Error::NotFound)?;
 	if inv.status != InvoiceStatus::Stornoed {
-		Invoices::new(plans.app.clone())
+		Invoices::from_app(&plans.app)?
 			.storno_queued(&ctx, inv.uid.as_str(), &reason)
 			.await?;
 	}

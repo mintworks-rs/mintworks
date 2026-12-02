@@ -4,23 +4,22 @@
 
 use std::sync::Arc;
 
-use mintworks_core::settings::env_name;
 use rune::{ContextError, Module, Value, runtime::Ref};
 use serde_json::Value as Json;
 
 use crate::{
 	ScriptCtx, ScriptRuntime, error,
-	io::TestEnv,
+	io::TestSecrets,
 	tx,
 	value::{ScriptError, from_json},
 };
 
 /// # Errors
 /// Whatever Rune raises registering the function.
-pub(crate) fn module(test_env: TestEnv) -> Result<Module, ContextError> {
+pub(crate) fn module(test_secrets: TestSecrets) -> Result<Module, ContextError> {
 	let mut m = Module::with_item(["secret"])?;
 	m.function("get", move |c: Ref<ScriptCtx>, key: String| {
-		let test_env = Arc::clone(&test_env);
+		let test_secrets = Arc::clone(&test_secrets);
 		let app = c.app().cloned();
 		drop(c);
 		async move {
@@ -35,12 +34,12 @@ pub(crate) fn module(test_env: TestEnv) -> Result<Module, ContextError> {
 					"{key}: not a secret this app declared with app.secret"
 				))));
 			}
-			// Under a suite `app.test_env` stands in for the process environment, which is the
-			// layer that wins over the row anyway.
-			let planted = test_env
+			// Under a suite `app.test_setting` stands in for the process environment, which is
+			// the layer that wins over the row anyway.
+			let planted = test_secrets
 				.get()
 				.filter(|_| !crate::testing::is_declaring())
-				.and_then(|t| t.get(&env_name(&key)).cloned());
+				.and_then(|t| t.get(&key).cloned());
 			let value = match planted.filter(|v| !v.trim().is_empty()) {
 				Some(v) => Some(v),
 				None => app

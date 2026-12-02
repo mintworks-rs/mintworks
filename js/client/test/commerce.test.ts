@@ -12,17 +12,17 @@ const NEW_CODES = [
 	'E-AUTH-INVITE-EMAIL',
 	'E-AUTH-INVITE-EXPIRED',
 	'E-AUTH-INVITE-REQUIRED',
-	'E-ENT-UNKNOWN',
-	'E-ENT-DENIED',
-	'E-ENT-EXHAUSTED',
-	'E-PLAN-NO-PRICE',
-	'E-PLAN-QUOTE-EXPIRED',
-	'E-PLAN-QUOTE-STALE',
-	'E-PLAN-COUPON-INVALID',
-	'E-PLAN-FAMILY-MISMATCH',
-	'E-PLAN-CHANGE-INVALID',
-	'E-PLAN-FAMILY-LIVE',
-	'E-PLAN-TRIAL-USED'
+	'E-ENTITLE-UNKNOWN',
+	'E-ENTITLE-DENIED',
+	'E-ENTITLE-EXHAUSTED',
+	'E-PLANS-NO-PRICE',
+	'E-PLANS-QUOTE-EXPIRED',
+	'E-PLANS-QUOTE-STALE',
+	'E-PLANS-COUPON-INVALID',
+	'E-PLANS-FAMILY-MISMATCH',
+	'E-PLANS-CHANGE-INVALID',
+	'E-PLANS-FAMILY-LIVE',
+	'E-PLANS-TRIAL-USED'
 ]
 
 function reply(status: number, body?: unknown) {
@@ -69,11 +69,11 @@ describe('a tier change', () => {
 		const { checkout } = await import('../src/commerce')
 		const http = await import('../src/http')
 		const { errText } = await import('../src/errors')
-		reply(409, { error: { errCode: 'E-PLAN-QUOTE-STALE', errStr: 'stale' } })
+		reply(409, { error: { errCode: 'E-PLANS-QUOTE-STALE', errStr: 'stale' } })
 		const e = await checkout('t', 'CARD').catch((x: unknown) => x)
 		expect(e).toBeInstanceOf(http.ServerError)
 		expect((e as ServerError).httpStatus).toBe(409)
-		expect(errText(e, ERRORS_EN)).toBe(ERRORS_EN['E-PLAN-QUOTE-STALE'])
+		expect(errText(e, ERRORS_EN)).toBe(ERRORS_EN['E-PLANS-QUOTE-STALE'])
 	})
 
 	it('drops a queued downgrade through cancel-change', async () => {

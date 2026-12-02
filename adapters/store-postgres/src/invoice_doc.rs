@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 use crate::PgStore;
 use crate::core::JOB_INSERT;
 use crate::invoice::{
-	INVOICE_EXT, already_stornoed, duplicate_request_id, generic_conflict, invoice_row, line_row,
+	already_stornoed, duplicate_request_id, generic_conflict, invoice_row, line_row,
 	listed_invoice_row, not_a_draft, vat_group_row,
 };
 use crate::util::{DbExt, RowExt, RowsExt, like_pattern, read_money};
@@ -652,19 +652,6 @@ pub(crate) async fn delete_draft(s: &PgStore, id: i64) -> ClResult<bool> {
 	.execute(&mut *tx.lock().await?)
 	.await
 	.db()?;
-	// The ext data before the row that keys it: `(type, uid)` carries no FK.
-	sqlx::query(
-		"DELETE FROM objects
-		  WHERE type = $1
-		    AND EXISTS (SELECT 1 FROM invoices i
-		                 WHERE i.uid = objects.uid AND i.org_id = objects.org_id
-		                   AND i.id = $2 AND i.status = 'DRAFT')",
-	)
-	.bind(INVOICE_EXT)
-	.bind(id)
-	.execute(&mut *tx.lock().await?)
-	.await
-	.db()?;
 	let done = sqlx::query("DELETE FROM invoices WHERE id = $1 AND status = 'DRAFT'")
 		.bind(id)
 		.execute(&mut *tx.lock().await?)
@@ -706,19 +693,6 @@ pub(crate) async fn sweep_draft(s: &PgStore, id: i64, cutoff: Timestamp) -> ClRe
 	)))
 	.bind(cutoff.0)
 	.bind(id)
-	.execute(&mut *tx.lock().await?)
-	.await
-	.db()?;
-	sqlx::query(sqlx::AssertSqlSafe(format!(
-		"DELETE FROM objects
-		  WHERE type = $3
-		    AND EXISTS (SELECT 1 FROM invoices
-		                 WHERE invoices.uid = objects.uid AND invoices.org_id = objects.org_id
-		                   AND invoices.id = $2 AND {SWEEPABLE})"
-	)))
-	.bind(cutoff.0)
-	.bind(id)
-	.bind(INVOICE_EXT)
 	.execute(&mut *tx.lock().await?)
 	.await
 	.db()?;

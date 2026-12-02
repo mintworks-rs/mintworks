@@ -30,7 +30,7 @@ impl InviteGate for MeterInviteGate {
 		if metered(app) && Entitle::from_app(app)?.balance(ctx, METER).await? < 1 {
 			return Err(Error::coded(
 				StatusCode::PAYMENT_REQUIRED,
-				mintworks_entitle::service::E_EXHAUSTED,
+				mintworks_entitle::E_EXHAUSTED,
 				"no invites left",
 			));
 		}

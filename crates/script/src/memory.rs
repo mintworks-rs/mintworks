@@ -10,20 +10,15 @@ use mintworks_core::{
 	App,
 	error::{Error, StatusCode},
 };
-use mintworks_memory::{
-	Memory,
-	store::{Doc, SearchHit, Version},
-};
+use mintworks_memory::{Doc, E_CONFIG, Memory, SearchHit, Version};
 use rune::{ContextError, Module, Value, runtime::Ref};
 use serde_json::{Value as Json, json};
 
 use crate::{
 	ctx::ScriptCtx,
 	error::R,
-	value::{ScriptError, from_json},
+	value::{ScriptError, out},
 };
-
-const E_CONFIG: &str = "E-MEMORY-CONFIG";
 
 fn memory(app: &App) -> R<Arc<Memory>> {
 	app.extensions.get::<Arc<Memory>>().cloned().ok_or_else(|| {
@@ -51,10 +46,6 @@ fn version(v: &Version) -> Json {
 
 fn hit(h: &SearchHit) -> Json {
 	json!({ "space": h.space_key, "path": h.path, "version": h.version, "snippet": h.snippet })
-}
-
-fn out(j: &Json) -> R<Value> {
-	from_json(j).map_err(ScriptError)
 }
 
 /// `memory::list(ctx, space)` → `[#{path, version, updatedAt}]`.

@@ -593,6 +593,21 @@ async fn special_on_rt(fx: &'static Fixture, name: &'static str) -> Subject {
 			assert!(fx.store.remove_membership(fx.orgs.a.id, acct.id).await.unwrap());
 			return Subject { name, ..s };
 		}
+		// member_a's twin holding `fixture::SCRIPT`'s member role on A, or its account role.
+		"member_role_holder" => {
+			let s = clone_subject(fx, fx.subject("member_a")).await;
+			let acct = account_of(fx, &s).await;
+			let set = fx.store.set_app_role(fx.orgs.a.id, acct.id, Some("reviewer"), Role::Member);
+			assert!(set.await.unwrap());
+			return Subject { name, ..s };
+		}
+		"account_role_holder" => {
+			let s = clone_subject(fx, fx.subject("member_a")).await;
+			let acct = account_of(fx, &s).await;
+			let set = fx.store.set_account_role(&acct.uid, "support", true, None, Timestamp::now());
+			assert!(set.await.unwrap());
+			return Subject { name, ..s };
+		}
 		"fresh(impersonation)" => {
 			let s = clone_subject(fx, fx.subject("member_a")).await;
 			let c = claims_of(fx, s.bearer.as_deref().unwrap()).await;
@@ -658,6 +673,16 @@ async fn special_on_rt(fx: &'static Fixture, name: &'static str) -> Subject {
 			let body = json!({ "email": acct.email, "password": PASSWORD });
 			let b = post(fx, "/api/auth/login", None, body).await;
 			b["refreshToken"].as_str().unwrap().to_owned()
+		}
+		// key_a_all's twin minted on A1, whose seller is inherited from A.
+		"key_a1_all" => {
+			let tok =
+				session(fx, &account_of(fx, fx.subject("admin_a")).await, Some(OrgTag::A1)).await;
+			let mut s = base("key_a_all");
+			let Kind::Key { scopes } = &s.facts.kind else { panic!("key_a_all is not a key") };
+			let (_, key) = mint_key(fx, &tok, &scopes.clone()).await;
+			s.facts.acting_org = Some(OrgTag::A1);
+			return with_bearer(&s, name, key);
 		}
 		"no_org_tok" => forge(&fx.app, &Claims { org: None, ..claims("member_a").await }).await,
 		"foreign_org_tok" => {

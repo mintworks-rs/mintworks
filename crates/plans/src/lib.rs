@@ -7,25 +7,26 @@
 use mintworks_core::app::AppBuilder;
 use mintworks_core::settings::SettingDef;
 
-pub mod admin;
-pub mod catalogue;
-pub mod checkout;
-pub mod coupon;
+mod admin;
+mod catalogue;
+mod checkout;
+mod coupon;
 pub mod events;
 pub mod ids;
-pub mod invite_gate;
-pub mod quote;
+mod invite_gate;
+mod quote;
 pub mod renew;
-pub mod rewards;
-pub mod routes;
-pub mod service;
-pub mod store;
-pub mod subscribe;
+mod rewards;
+mod routes;
+mod service;
+mod store;
+mod subscribe;
 
 pub use admin::{AdminCancelReq, RefundMode, RepriceReq, SubsFilter};
 pub use catalogue::{OfferCatalogue, OfferDef, reconcile, reconcile_with};
 pub use checkout::{Checkout, CheckoutReq};
 pub use invite_gate::MeterInviteGate;
+pub use quote::E_CHANGE_INVALID;
 pub use quote::{Quote, QuoteLine, QuoteReq};
 pub use rewards::Side;
 pub use routes::routes;
@@ -76,15 +77,29 @@ pub static SETTINGS: &[SettingDef] = &[
 /// `plans.quote_key` signs quote tokens; minted on first use.
 pub static SECRETS: &[&str] = &["plans.quote_key"];
 
-/// Registers the declared offers, their boot reconcile, this crate's events and the grant/cut
-/// subscribers. The renewal job is the app's: `.jobs(mintworks_plans::renew::register)` plus
-/// [`renew::seed`] at boot. The store is registered
-/// separately, as `.extension(Arc::new(store) as Arc<dyn PlanStore>)`, and so is
-/// `mintworks-auth`'s `Arc<dyn AuthStore>`, without which the boot fails. `on_init`s run in
-/// registration order, so call this after whatever seeds the `services` the offers name.
-pub fn install(builder: AppBuilder, offers: impl IntoIterator<Item = OfferDef>) -> AppBuilder {
+/// What [`install`] takes: the declared offers.
+#[derive(Default)]
+pub struct PlansConfig {
+	pub offers: Vec<OfferDef>,
+}
+
+/// Registers [`SETTINGS`], [`SECRETS`], the declared offers and their boot reconcile, the
+/// renewal job and its first row, the billing [`RecurrenceHook`](mintworks_billing::provider::RecurrenceHook),
+/// this crate's events and the grant/cut subscribers. The store is registered separately, as
+/// `.extension(Arc::new(store) as Arc<dyn PlanStore>)`, and so is `mintworks-auth`'s
+/// `Arc<dyn AuthStore>`, without which the boot fails. `on_init`s run in registration order, so
+/// call this after whatever seeds the `services` the offers name.
+pub fn install(builder: AppBuilder, cfg: PlansConfig) -> AppBuilder {
 	builder
-		.extension(OfferCatalogue(std::sync::Arc::new(offers.into_iter().collect())))
+		// Scoped inside: `plans`, the offers list public.
+		.bundle("plans", routes::routes)
+		.settings(SETTINGS)
+		.secrets(SECRETS)
+		.extension(std::sync::Arc::new(events::Recurrence)
+			as std::sync::Arc<dyn mintworks_billing::provider::RecurrenceHook>)
+		.jobs(renew::register)
+		.on_init(|app: mintworks_core::App| async move { renew::seed(&app.store).await })
+		.extension(OfferCatalogue(std::sync::Arc::new(cfg.offers)))
 		.on_init(reconcile)
 		.id_prefix(ids::OfferId::PREFIX, "mintworks-plans")
 		.id_prefix(ids::SubscriptionId::PREFIX, "mintworks-plans")

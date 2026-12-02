@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT-0
 //! The application's one consumer feature: a ledger of dated, billable sessions.
 //!
-//! An object type, not a table — `main.rn`'s `app.object_type` declaration is the whole schema,
-//! so there is no migration module and no store trait. The envelope's `uid` (`bkg_01J…`, minted
-//! from the declared prefix) is the wire uid, so nothing formats one by hand.
+//! One `app.table` (`main.rn`), so there is no migration module and no store trait. The wire
+//! uid is `bkg_<id>`: rows are org-scoped by `db::org`, so a guessable id reveals nothing.
 
 /// What `seed` puts in the catalogue. A booking may name nothing else: the draft's `resolve`
 /// would raise `E-INV-SERVICE` at checkout, long after the customer typed the date.
@@ -40,14 +39,14 @@ pub async fn book(ctx, req) {
 	if qty_e6 > max_qty_e6() {
 		return Err(err::validation("qtyE6 is out of range: at most 24 units per booking"));
 	}
-	let body = #{
-		serviceCode: code,
-		occurredOn: on,
-		qtyE6: qty_e6,
-		note: match b.get("note") { Some(n) => n, None => () },
-		invoiceUid: unbilled(),
-	};
-	resp::created(booking_view(objects::create(ctx, "booking", body).await?))
+	let args = [db::org(ctx)?, code, on, qty_e6, match b.get("note") { Some(n) => n, None => () }];
+	// `RETURNING` through `db::query` needs `tx::run`.
+	let made = tx::run(ctx, async |ctx| {
+		let rows = db::query(ctx, `INSERT INTO booking (org_id, service_code, occurred_on, qty_e6, note)
+			VALUES (?, ?, ?, ?, ?) RETURNING ${booking_cols()}`, args).await?;
+		booking_view(rows[0])
+	}).await?;
+	resp::created(made)
 }
 
 pub async fn list_bookings(ctx, req) {
@@ -56,37 +55,59 @@ pub async fn list_bookings(ctx, req) {
 		Some(c) => c,
 		None => (),
 	};
-	// `objects::list` clamps to the framework's page maximum, so only the parse is ours.
 	let limit = match q.get("limit") {
 		Some(v) => match `${v}`.parse::<i64>() {
-			Ok(n) => n,
+			Ok(n) => if n < 1 { 1 } else if n > 200 { 200 } else { n },
 			Err(_) => return Err(err::validation("limit must be an integer")),
 		},
 		None => 50,
 	};
-	let page = objects::list(ctx, "booking", cursor, limit).await?;
+	let org = db::org(ctx)?;
+	// Newest first; the cursor is the last row's uid, and a full page always carries one.
+	let rows = match cursor {
+		() => db::query(ctx, `SELECT ${booking_cols()} FROM booking WHERE org_id = ?
+			ORDER BY id DESC LIMIT ?`, [org, limit]).await?,
+		c => match booking_id(c) {
+			() => return Err(err::validation("cursor does not name a booking")),
+			before => db::query(ctx, `SELECT ${booking_cols()} FROM booking WHERE org_id = ?
+				AND id < ? ORDER BY id DESC LIMIT ?`, [org, before, limit]).await?,
+		},
+	};
 	let items = [];
-	for row in page.items {
+	for row in rows {
 		items.push(booking_view(row));
 	}
-	#{ items, nextCursor: page.nextCursor }
+	let next = if items.len() < limit { () } else { `${items[items.len() - 1].uid}` };
+	#{ items, nextCursor: next }
 }
 
-/// The wire shape `../frontend`'s `Booking` type expects. `../app-rust/src/store.rs`'s
-/// `public_invoice_uid` in one line: the unbilled marker becomes null, so only a real invoice
-/// uid reaches the SPA, which links it straight to `/invoices/{uid}`.
+/// The columns `booking_view` and `line_for` read, under their wire names.
+fn booking_cols() {
+	`id, service_code AS "serviceCode", occurred_on AS "occurredOn", qty_e6 AS "qtyE6", note,
+	invoice_uid AS "invoiceUid"`
+}
+
+/// `bkg_<id>` → the id, or `()` for anything else.
+fn booking_id(uid) {
+	let s = `${uid}`;
+	if !s.starts_with("bkg_") {
+		return ();
+	}
+	match s[4..].parse::<i64>() {
+		Ok(n) => n,
+		Err(_) => (),
+	}
+}
+
+/// The wire shape `../frontend`'s `Booking` type expects; `invoiceUid` is null while unbilled.
 fn booking_view(row) {
-	let b = row.body;
 	#{
-		uid: `${row.uid}`,
-		serviceCode: `${b.serviceCode}`,
-		occurredOn: `${b.occurredOn}`,
-		qtyE6: b.qtyE6,
-		note: b.note,
-		invoiceUid: match b.invoiceUid {
-			"OPEN" => (),
-			uid => uid,
-		},
+		uid: `bkg_${row.id}`,
+		serviceCode: row.serviceCode,
+		occurredOn: row.occurredOn,
+		qtyE6: row.qtyE6,
+		note: row.note,
+		invoiceUid: row.invoiceUid,
 	}
 }
 

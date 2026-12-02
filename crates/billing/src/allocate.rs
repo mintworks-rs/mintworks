@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use mintworks_core::app::App;
-use mintworks_core::ctx::{Actor, Ctx};
+use mintworks_core::ctx::Ctx;
 use mintworks_core::error::{Retry, StatusCode};
 use mintworks_core::hooks;
 use mintworks_core::prelude::*;
@@ -27,6 +27,10 @@ use crate::provider::{
 	providers,
 };
 use crate::store::{BillingStore, NewPayment, Payment, Settlement, store};
+use crate::{
+	E_ALLOC_EXCEEDS, E_ALREADY_ALLOCATED, E_AMOUNT, E_CURRENCY, E_FUTURE, E_NOT_PAYABLE,
+	E_PROVIDER, E_RETURN_URL, E_STATE,
+};
 use mintworks_invoice::ids::InvoiceId;
 
 fn pay(status: StatusCode, code: &'static str, msg: &'static str) -> Error {
@@ -73,7 +77,7 @@ fn from_states(to: PaymentState) -> Vec<PaymentState> {
 /// Apply the status the gateway reported. It never arrives in the callback body — it is read
 /// back with `fetch_state` — and this function is the only path by which a gateway moves a
 /// payment.
-pub async fn apply_state(app: &App, payment: &Payment, state: PaymentState) -> ClResult<()> {
+pub(crate) async fn apply_state(app: &App, payment: &Payment, state: PaymentState) -> ClResult<()> {
 	let bstore = store(app)?;
 	if payment.status == state {
 		return Ok(());
@@ -119,7 +123,7 @@ async fn settle_full(app: &App, bstore: &Arc<dyn BillingStore>, payment: &Paymen
 	let link = match links.len() {
 		0 => {
 			// No zero link row, so nothing knows which invoice this is. The money is real, so the
-			// status still moves; `A-PAY-UNALLOCATED` is what surfaces it to an operator.
+			// status still moves; `A-BILLING-UNALLOCATED` is what surfaces it to an operator.
 			tracing::warn!(payment = %payment.uid.as_str(), "SUCCEEDED with no invoice to settle");
 			bstore.advance_status(payment.id, PaymentState::Succeeded, &from).await?;
 			return Ok(());
@@ -128,7 +132,7 @@ async fn settle_full(app: &App, bstore: &Arc<dyn BillingStore>, payment: &Paymen
 		n => {
 			// `allocations` orders by `invoice_id`, never by insertion, so picking one settles
 			// whichever sorts first — an operator's hand-allocated invoice rather than this
-			// payment's own. The money is recorded; `A-PAY-UNALLOCATED` carries the rest to a human.
+			// payment's own. The money is recorded; `A-BILLING-UNALLOCATED` carries the rest to a human.
 			tracing::warn!(
 				payment = %payment.uid.as_str(),
 				allocations = n,
@@ -202,7 +206,7 @@ async fn issue_if_unissued(
 		return Ok(Some(invoice.uid));
 	}
 	let sys = Ctx::system("payment").with_org(invoice.org_id);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(app)?;
 	// A dead payment the gateway captured late finds the draft unlocked, and `issue` refuses an
 	// unlocked CARD draft (`E-INV-CARD-UNPAID`), so it is re-locked first. Only CARD: a TRANSFER
 	// draft issues unlocked, and a lock left by a failed issue froze it for good.
@@ -248,7 +252,7 @@ async fn unlock_invoice(
 		return Ok(());
 	}
 	let sys = Ctx::system("payment").with_org(invoice.org_id);
-	Invoices::new(app.clone()).unlock(&sys, invoice.uid.as_str()).await?;
+	Invoices::from_app(app)?.unlock(&sys, invoice.uid.as_str()).await?;
 	Ok(())
 }
 
@@ -266,7 +270,7 @@ pub struct StartRequest {
 ///
 /// Idempotent on `payments.request_id`, which is `UNIQUE (org_id, request_id)`: a retried
 /// start finds the payment it already made instead of opening a second one at the gateway.
-pub async fn start(
+pub(crate) async fn start(
 	app: &App,
 	ctx: &Ctx,
 	invoice_uid: &InvoiceId,
@@ -280,11 +284,10 @@ pub async fn start(
 	let istore = mintworks_invoice::service_api::store(app)?;
 
 	let invoice = istore.invoice_by_uid(Some(org_id), invoice_uid).await?.ok_or(Error::NotFound)?;
-	let charge = charge_of(app, &invoice).await?;
 
-	let provider = providers(app)?.get(&req.provider).ok_or_else(|| {
-		pay(StatusCode::BAD_REQUEST, "E-PAY-PROVIDER", "unknown payment provider")
-	})?;
+	let provider = providers(app)?
+		.get(&req.provider)
+		.ok_or_else(|| pay(StatusCode::BAD_REQUEST, E_PROVIDER, "unknown payment provider"))?;
 	// The gateway sends the payer wherever this points, so it may only point back at us. A bare
 	// `starts_with` is not that test: it let `https://app.invalid.evil.tld/` through.
 	let base = app.config.base_url.trim_end_matches('/');
@@ -294,7 +297,7 @@ pub async fn start(
 	if !under_base {
 		return Err(pay(
 			StatusCode::BAD_REQUEST,
-			"E-PAY-RETURN-URL",
+			E_RETURN_URL,
 			"returnUrl must be under the application's base URL",
 		));
 	}
@@ -302,10 +305,12 @@ pub async fn start(
 	let request_id = req
 		.request_id
 		.unwrap_or_else(|| crate::ids::PaymentId::generate().into_string());
+	// Before the payable checks: a retry after the charge paid the invoice answers that charge.
 	if let Some(existing) = reuse(app, org_id, &request_id, &invoice).await? {
 		let url = existing.redirect_url.clone();
 		return Ok((existing, url));
 	}
+	let charge = charge_of(app, &invoice).await?;
 	let payment = open_row(app, org_id, provider.id(), &request_id, &invoice, charge).await?;
 
 	// Gateways run 3DS risk scoring on the item block, so it is built rather than sent empty, and
@@ -391,7 +396,7 @@ pub async fn start(
 ///
 /// Idempotent on `request_id`, as [`start`] is: a repeated call answers the payment it already
 /// made, whatever its status, so a failed charge is not retried under the same key.
-pub async fn charge_recurring(
+pub(crate) async fn charge_recurring(
 	app: &App,
 	ctx: &Ctx,
 	invoice_uid: &InvoiceId,
@@ -399,9 +404,7 @@ pub async fn charge_recurring(
 	token: &str,
 	request_id: &str,
 ) -> ClResult<Payment> {
-	if !matches!(ctx.actor, Actor::System { .. }) {
-		return Err(Error::coded(StatusCode::FORBIDDEN, "E-AUTH-FORBIDDEN", "system callers only"));
-	}
+	mintworks_core::auth_mw::require_framework(ctx)?;
 	let org_id = ctx.org()?;
 	let istore = mintworks_invoice::service_api::store(app)?;
 	let invoice = istore.invoice_by_uid(Some(org_id), invoice_uid).await?.ok_or(Error::NotFound)?;
@@ -413,9 +416,7 @@ pub async fn charge_recurring(
 	let provider = providers(app)?
 		.get(provider_id)
 		.filter(|p| p.capabilities().recurring)
-		.ok_or_else(|| {
-			pay(StatusCode::BAD_REQUEST, "E-PAY-PROVIDER", "no recurring payment provider")
-		})?;
+		.ok_or_else(|| pay(StatusCode::BAD_REQUEST, E_PROVIDER, "no recurring payment provider"))?;
 	let payment = open_row(app, org_id, provider.id(), request_id, &invoice, charge).await?;
 	let name = invoice.number.clone().unwrap_or_else(|| invoice_uid.to_string());
 	let window_secs = app.settings.int("payment.window_minutes").await? * 60;
@@ -451,11 +452,11 @@ pub async fn charge_recurring(
 /// The invoice's unpaid remainder as a gateway charge, refusing a stornoed or paid one.
 async fn charge_of(app: &App, invoice: &Invoice) -> ClResult<Money> {
 	if invoice.status == InvoiceStatus::Stornoed {
-		return Err(pay(StatusCode::CONFLICT, "E-PAY-NOT-PAYABLE", "this invoice is stornoed"));
+		return Err(pay(StatusCode::CONFLICT, E_NOT_PAYABLE, "this invoice is stornoed"));
 	}
 	let remainder = invoice.gross - invoice.paid_amount;
 	if remainder.0 <= 0 {
-		return Err(pay(StatusCode::CONFLICT, "E-PAY-NOT-PAYABLE", "this invoice is already paid"));
+		return Err(pay(StatusCode::CONFLICT, E_NOT_PAYABLE, "this invoice is already paid"));
 	}
 	// Gateways take whole units and nothing rounds an invoice total: round **up** to the currency's
 	// step (down leaves the invoice short of gross forever); the surplus allocates as overpayment.
@@ -487,7 +488,7 @@ async fn reuse(
 	{
 		return Err(pay(
 			StatusCode::CONFLICT,
-			"E-PAY-NOT-PAYABLE",
+			E_NOT_PAYABLE,
 			"this request id belongs to another invoice",
 		));
 	}
@@ -586,9 +587,7 @@ async fn finish(
 		// Escalated: the method stamp and the lock are the framework marking a gateway charge it
 		// started, not the caller's edit, and the gate is the *seller's* org.
 		let sys = ctx.clone().as_system("payment");
-		Invoices::new(app.clone())
-			.begin_card_payment(&sys, invoice.uid.as_str())
-			.await?;
+		Invoices::from_app(app)?.begin_card_payment(&sys, invoice.uid.as_str()).await?;
 	}
 	payment.provider_ref = Some(started.provider_ref);
 	payment.redirect_url.clone_from(&started.redirect_url);
@@ -611,7 +610,7 @@ async fn finish(
 ///
 /// Two callers, one ask each: the return leg ([`refresh_invoice`], once per visit) and the
 /// sweep. The SPA's 2 s poll is [`for_invoice`], which reads nothing but our own tables.
-pub async fn refresh(app: &App, payment: &Payment) -> ClResult<Payment> {
+pub(crate) async fn refresh(app: &App, payment: &Payment) -> ClResult<Payment> {
 	let (Some(id), Some(provider_ref)) = (&payment.provider, &payment.provider_ref) else {
 		return Ok(payment.clone());
 	};
@@ -646,7 +645,11 @@ pub async fn refresh(app: &App, payment: &Payment) -> ClResult<Payment> {
 ///
 /// **Served from our own tables: this read does not touch the gateway.** The page polls it every
 /// two seconds to notice a webhook land; the gateway's quota belongs to [`refresh_invoice`].
-pub async fn for_invoice(app: &App, ctx: &Ctx, invoice_uid: &InvoiceId) -> ClResult<Vec<Payment>> {
+pub(crate) async fn for_invoice(
+	app: &App,
+	ctx: &Ctx,
+	invoice_uid: &InvoiceId,
+) -> ClResult<Vec<Payment>> {
 	invoice_payments(app, Some(ctx.org()?), invoice_uid).await.map(|(_, p)| p)
 }
 
@@ -670,7 +673,7 @@ async fn invoice_payments(
 /// **A caller that reads the invoice too must re-read it after this call.** The two reads race,
 /// and the invoice one answers from before the settlement this triggers — so a page that fires
 /// both at once renders the invoice as it was, unnumbered and unpaid.
-pub async fn refresh_invoice(
+pub(crate) async fn refresh_invoice(
 	app: &App,
 	ctx: &Ctx,
 	invoice_uid: &InvoiceId,
@@ -682,7 +685,7 @@ pub async fn refresh_invoice(
 /// since a plans checkout bills the buyer's org rather than the operator's. No step-up: it only
 /// re-reads the gateway.
 // Shares the AUTHENTICATED limiter with refresh_invoice; add a per-route bucket if gateway quota bites.
-pub async fn operator_refresh_invoice(
+pub(crate) async fn operator_refresh_invoice(
 	app: &App,
 	ctx: &Ctx,
 	invoice_uid: &InvoiceId,
@@ -707,7 +710,7 @@ pub struct RefreshedPayment {
 }
 
 /// `rows` as [`RefreshedPayment`]s, with one allocation read for all of them.
-pub async fn refreshed(app: &App, rows: Vec<Payment>) -> ClResult<Vec<RefreshedPayment>> {
+pub(crate) async fn refreshed(app: &App, rows: Vec<Payment>) -> ClResult<Vec<RefreshedPayment>> {
 	let ids: Vec<i64> = rows.iter().map(|p| p.id).collect();
 	let allocations = store(app)?.allocations_for(&ids).await?;
 	let moved: HashSet<i64> =
@@ -742,7 +745,7 @@ async fn refresh_all(app: &App, rows: Vec<Payment>) -> ClResult<Vec<Payment>> {
 /// Both reads in one call so a page costs one read each rather than one per row; not re-asked
 /// of the gateway, unlike [`refresh_invoice`] — a list view is not a return leg and would be as
 /// many round trips as rows.
-pub async fn list(
+pub(crate) async fn list(
 	app: &App,
 	ctx: &Ctx,
 	filter: &crate::store::PaymentFilter<'_>,
@@ -755,7 +758,7 @@ pub async fn list(
 }
 
 /// [`list`] over every org, or one buyer org by uid: the operator's seller-side view.
-pub async fn operator_list(
+pub(crate) async fn operator_list(
 	app: &App,
 	ctx: &Ctx,
 	org: Option<&OrgId>,
@@ -778,7 +781,7 @@ pub async fn operator_list(
 /// The allocations of payments already read through [`payment`], [`for_invoice`] or [`start`],
 /// in one read for all of them. `ctx` is not re-checked: the rows were scoped by the call that
 /// produced them.
-pub async fn allocations_of(
+pub(crate) async fn allocations_of(
 	app: &App,
 	_ctx: &Ctx,
 	payments: &[Payment],
@@ -789,7 +792,7 @@ pub async fn allocations_of(
 
 /// One payment, re-asked of its gateway. `GET /api/payments/{uid}` — the return leg for a caller
 /// that holds the payment's own id, and what the invoice page calls once per live row.
-pub async fn payment(app: &App, ctx: &Ctx, uid: &PaymentId) -> ClResult<Payment> {
+pub(crate) async fn payment(app: &App, ctx: &Ctx, uid: &PaymentId) -> ClResult<Payment> {
 	let p = store(app)?
 		.payment_by_uid(Some(ctx.org()?), uid)
 		.await?
@@ -835,11 +838,11 @@ pub struct ManualPayment {
 /// [`crate::routes::operator`] gives: the bundle is the part a consumer may leave unmounted.
 /// The gate is also what makes reading `req.org_uid` off the wire legitimate — an operator
 /// is not confined to `ctx.org_id`.
-pub async fn manual(app: &App, ctx: &Ctx, req: ManualPayment) -> ClResult<Payment> {
+pub(crate) async fn manual(app: &App, ctx: &Ctx, req: ManualPayment) -> ClResult<Payment> {
 	mintworks_core::auth_mw::require_operator(app, ctx).await?;
 	mintworks_core::auth_mw::require_stepup(app, ctx).await?;
 	if req.amount.0 <= 0 {
-		return Err(pay(StatusCode::BAD_REQUEST, "E-PAY-AMOUNT", "amount must be positive"));
+		return Err(pay(StatusCode::BAD_REQUEST, E_AMOUNT, "amount must be positive"));
 	}
 	let bstore = store(app)?;
 	let org_id = bstore.org_id_by_uid(&req.org_uid).await?.ok_or(Error::NotFound)?;
@@ -887,7 +890,7 @@ pub async fn manual(app: &App, ctx: &Ctx, req: ManualPayment) -> ClResult<Paymen
 ///
 /// Allocated at `paid_on T12:00:00Z`: noon UTC is the same Budapest day in both seasons, which
 /// the cash-basis limits bucket `paid_at` by.
-pub async fn record_transfer(
+pub(crate) async fn record_transfer(
 	app: &App,
 	ctx: &Ctx,
 	invoice_uid: &InvoiceId,
@@ -896,7 +899,7 @@ pub async fn record_transfer(
 	request_id: Option<&str>,
 ) -> ClResult<Payment> {
 	mintworks_invoice::numbering::check_date(paid_on)?;
-	let invoice = Invoices::new(app.clone()).invoice(ctx, invoice_uid.as_str()).await?;
+	let invoice = Invoices::from_app(app)?.invoice(ctx, invoice_uid.as_str()).await?;
 	let istore = mintworks_invoice::service_api::store(app)?;
 	let seller = istore.seller_by_id(invoice.seller_id).await?.ok_or(Error::NotFound)?;
 	mintworks_core::auth_mw::require_role_on(app, ctx, seller.org_id, Role::Admin).await?;
@@ -911,20 +914,16 @@ pub async fn record_transfer(
 	if invoice.kind == mintworks_invoice::store::InvoiceKind::Storno
 		|| !matches!(invoice.status, InvoiceStatus::Issued | InvoiceStatus::Paid)
 	{
-		return Err(pay(
-			StatusCode::CONFLICT,
-			"E-PAY-NOT-PAYABLE",
-			"this invoice cannot take a payment",
-		));
+		return Err(pay(StatusCode::CONFLICT, E_NOT_PAYABLE, "this invoice cannot take a payment"));
 	}
 	mintworks_invoice::service_api::require_transfer(&invoice)?;
 	// Same-shape `YYYY-MM-DD` strings compare as dates; before the issue date is allowed.
 	if paid_on > mintworks_invoice::date_of(Timestamp::now())?.as_str() {
-		return Err(pay(StatusCode::BAD_REQUEST, "E-PAY-FUTURE", "paidOn cannot be in the future"));
+		return Err(pay(StatusCode::BAD_REQUEST, E_FUTURE, "paidOn cannot be in the future"));
 	}
 	let amount = amount.unwrap_or(invoice.gross - invoice.paid_amount);
 	if amount.0 <= 0 {
-		return Err(pay(StatusCode::BAD_REQUEST, "E-PAY-AMOUNT", "amount must be positive"));
+		return Err(pay(StatusCode::BAD_REQUEST, E_AMOUNT, "amount must be positive"));
 	}
 	outstanding_allows(app, &invoice, amount).await?;
 	let at = Timestamp::parse_rfc3339(&format!("{paid_on}T12:00:00Z"))
@@ -999,9 +998,9 @@ async fn replayed(
 	}
 }
 
-/// [`record_transfer`] from the wire: `POST /api/invoices/{uid}/payments/manual` and Rune's
+/// [`record_transfer`] from the wire: `POST /api/payments/manual` and Rune's
 /// `invoices::record_payment` both answer with the invoice this returns.
-pub async fn record_transfer_view(
+pub(crate) async fn record_transfer_view(
 	app: &App,
 	ctx: &Ctx,
 	invoice_uid: &InvoiceId,
@@ -1009,7 +1008,7 @@ pub async fn record_transfer_view(
 	paid_on: &str,
 	request_id: Option<&str>,
 ) -> ClResult<mintworks_invoice::FullInvoice> {
-	let inv = Invoices::new(app.clone());
+	let inv = Invoices::from_app(app)?;
 	let amount = match amount {
 		Some(w) => Some(mintworks_invoice::money_in(
 			w,
@@ -1024,7 +1023,7 @@ pub async fn record_transfer_view(
 
 /// The same refusals [`allocate_to`] makes, made against every line of a manual entry before
 /// any of it is written. Every one of them, because past `create_payment` a refusal is a
-/// committed `SUCCEEDED` payment nobody allocated — money only `A-PAY-UNALLOCATED` will
+/// committed `SUCCEEDED` payment nobody allocated — money only `A-BILLING-UNALLOCATED` will
 /// surface, 48 hours later.
 async fn check_allocations(app: &App, org_id: i64, req: &ManualPayment) -> ClResult<()> {
 	/// One transfer settling more invoices than this is a data-entry mistake, not a payment.
@@ -1042,12 +1041,12 @@ async fn check_allocations(app: &App, org_id: i64, req: &ManualPayment) -> ClRes
 		// Positive, not merely non-zero: a manual entry records money arriving. Reversing an
 		// allocation is `POST /api/admin/payments/{uid}/allocations`, where negatives stay legal.
 		if a.amount.0 <= 0 {
-			return Err(pay(StatusCode::BAD_REQUEST, "E-PAY-AMOUNT", "amount must be positive"));
+			return Err(pay(StatusCode::BAD_REQUEST, E_AMOUNT, "amount must be positive"));
 		}
 		if seen.contains(&a.invoice_uid.as_str()) {
 			return Err(pay(
 				StatusCode::CONFLICT,
-				"E-PAY-ALREADY-ALLOCATED",
+				E_ALREADY_ALLOCATED,
 				"this entry allocates to the same invoice twice",
 			));
 		}
@@ -1060,21 +1059,21 @@ async fn check_allocations(app: &App, org_id: i64, req: &ManualPayment) -> ClRes
 		if invoice.currency != req.currency || a.currency != req.currency {
 			return Err(pay(
 				StatusCode::BAD_REQUEST,
-				"E-PAY-CURRENCY",
+				E_CURRENCY,
 				"the payment and the invoice are in different currencies",
 			));
 		}
 		// `settle` matches only `ISSUED`/`PAID`, so a stornoed invoice came back from
-		// `allocate_to` as `E-PAY-ALLOC-EXCEEDS` — past the commit, and about the wrong thing.
+		// `allocate_to` as `E-BILLING-ALLOC-EXCEEDS` — past the commit, and about the wrong thing.
 		if invoice.status == InvoiceStatus::Stornoed {
-			return Err(pay(StatusCode::CONFLICT, "E-PAY-NOT-PAYABLE", "this invoice is stornoed"));
+			return Err(pay(StatusCode::CONFLICT, E_NOT_PAYABLE, "this invoice is stornoed"));
 		}
 		outstanding_allows(app, &invoice, a.amount).await?;
 	}
 	if total > req.amount.0 {
 		return Err(pay(
 			StatusCode::CONFLICT,
-			"E-PAY-ALLOC-EXCEEDS",
+			E_ALLOC_EXCEEDS,
 			"allocations would exceed the payment",
 		));
 	}
@@ -1085,7 +1084,7 @@ async fn check_allocations(app: &App, org_id: i64, req: &ManualPayment) -> ClRes
 /// allocation — there is no delete route, because removing the row would destroy the trail.
 ///
 /// **Operator-only and step-up**, as [`manual`] is.
-pub async fn allocate(
+pub(crate) async fn allocate(
 	app: &App,
 	ctx: &Ctx,
 	payment_uid: &PaymentId,
@@ -1139,7 +1138,7 @@ async fn invoice_ceiling(
 fn exceeds_outstanding(invoice: &mintworks_invoice::store::Invoice) -> Error {
 	Error::coded(
 		StatusCode::CONFLICT,
-		"E-PAY-ALLOC-EXCEEDS",
+		E_ALLOC_EXCEEDS,
 		format!(
 			"this invoice has {} outstanding of {}",
 			(invoice.gross - invoice.paid_amount).to_decimal_string(),
@@ -1164,7 +1163,7 @@ async fn allocate_to(
 	if invoice.currency != payment.currency || req.currency != payment.currency {
 		return Err(pay(
 			StatusCode::BAD_REQUEST,
-			"E-PAY-CURRENCY",
+			E_CURRENCY,
 			"the payment and the invoice are in different currencies",
 		));
 	}
@@ -1173,7 +1172,7 @@ async fn allocate_to(
 	if !ALLOCATABLE.contains(&payment.status) {
 		return Err(pay(
 			StatusCode::CONFLICT,
-			"E-PAY-STATE",
+			E_STATE,
 			"this payment has not arrived; only a settled one may be allocated",
 		));
 	}
@@ -1184,7 +1183,7 @@ async fn allocate_to(
 	if allocated + req.amount.0 > payment.amount.0 - payment.refunded_amount.0 {
 		return Err(pay(
 			StatusCode::CONFLICT,
-			"E-PAY-ALLOC-EXCEEDS",
+			E_ALLOC_EXCEEDS,
 			"allocations would exceed the payment",
 		));
 	}
@@ -1193,19 +1192,19 @@ async fn allocate_to(
 	let settled: i64 =
 		existing.iter().filter(|a| a.invoice_id == invoice.id).map(|a| a.amount.0).sum();
 	if req.amount.0 == 0 {
-		return Err(pay(StatusCode::BAD_REQUEST, "E-PAY-AMOUNT", "amount must not be zero"));
+		return Err(pay(StatusCode::BAD_REQUEST, E_AMOUNT, "amount must not be zero"));
 	}
 	if req.amount.0 > 0 && settled != 0 {
 		return Err(pay(
 			StatusCode::CONFLICT,
-			"E-PAY-ALREADY-ALLOCATED",
+			E_ALREADY_ALLOCATED,
 			"this payment already settles this invoice; reverse it with a negative amount",
 		));
 	}
 	if req.amount.0 < 0 && settled + req.amount.0 < 0 {
 		return Err(pay(
 			StatusCode::CONFLICT,
-			"E-PAY-ALLOC-EXCEEDS",
+			E_ALLOC_EXCEEDS,
 			"the reversal is larger than what this payment allocated to the invoice",
 		));
 	}
@@ -1235,7 +1234,7 @@ async fn allocate_to(
 		// call brought or a racing writer that took the headroom first.
 		return Err(pay(
 			StatusCode::CONFLICT,
-			"E-PAY-ALLOC-EXCEEDS",
+			E_ALLOC_EXCEEDS,
 			"the payment moved, the invoice is not payable, or the allocations would exceed it",
 		));
 	};

@@ -514,7 +514,7 @@ impl BillingStore for SqliteStore {
 		let tx = self.write_tx().await?;
 
 		// The ceiling is in the `WHERE`, not left to the table's `CHECK`: an over-refund has to
-		// come back as `false` the service turns into `E-PAY-AMOUNT`, not as a driver error.
+		// come back as `false` the service turns into `E-BILLING-AMOUNT`, not as a driver error.
 		// `refunded_amount = ?` makes the whole call a compare-and-set: the caller derived the
 		// gateway's idempotency key from that figure, so a second refund reading the same one
 		// would record a payout the gateway deduped into a single one.

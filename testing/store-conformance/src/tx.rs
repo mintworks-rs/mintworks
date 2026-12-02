@@ -5,18 +5,15 @@
 //! type, error wording included (`used after its transaction ended`,
 //! `a nested write_tx is already open`).
 //!
-//! `ObjectStore` is only the vehicle: it is the shortest store method that writes, and the
-//! `objects` tests cover it in its own right.
+//! `CoreStore::var_set`/`var_get` are only the vehicle: the shortest store methods that write and
+//! read back through whatever connection the handle's scope holds.
 
-use mintworks_core::objects::ObjectStore;
 use mintworks_core::prelude::*;
 use mintworks_core::store::{AuditEntry, CoreStore};
-use serde_json::json;
 
 use crate::{Harness, eventually, fresh};
 
-/// The fixture's org: `migrate` seeds the platform root at id 1, and `objects.org_id` needs
-/// nothing more than a live `orgs` row.
+/// The audit rows' org: `migrate` seeds the platform root at id 1.
 const ORG: i64 = 1;
 
 /// A fresh database plus the one account the audit rows reference.
@@ -53,38 +50,37 @@ async fn issued<H: Harness>(h: &H) -> i64 {
 /// transaction, and the outer transaction stays the unit of work.
 pub async fn a_write_through_a_bound_handle_joins_the_transaction<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-nested");
 	setup(&h).await;
 	let store = h.store();
 
-	// `object_put` opens its own `write_tx`. Given the handle `begin()` bound, that must be a
-	// `SAVEPOINT` inside the outer transaction, not a second `BEGIN IMMEDIATE` queueing behind the
-	// one writer connection until `acquire_timeout`.
+	// Given the handle `begin()` bound, the write must land on the outer transaction's connection,
+	// not queue for a second one behind the one writer until `acquire_timeout`.
 	{
 		let (tx, bound) = H::begin(store).await.unwrap();
-		bound.object_put(ORG, "booking", "bk_1", &json!({"a": 1}), &[]).await.unwrap();
+		bound.var_set("bk_1", "1").await.unwrap();
 		H::commit(tx).await.unwrap();
 	}
-	assert!(store.object_get(ORG, "booking", "bk_1").await.unwrap().is_some());
+	assert!(store.var_get("bk_1").await.unwrap().is_some());
 
 	// A write through the bound handle in a transaction that rolls back goes with it, even though
 	// the nested savepoint was released. Each binding is scoped: a bound handle keeps the writer
 	// connection checked out until it drops, so the next `begin()` would queue behind it.
 	{
 		let (tx, bound) = H::begin(store).await.unwrap();
-		bound.object_put(ORG, "booking", "bk_2", &json!({"a": 2}), &[]).await.unwrap();
+		bound.var_set("bk_2", "1").await.unwrap();
 		H::rollback(tx).await.unwrap();
 	}
-	assert!(store.object_get(ORG, "booking", "bk_2").await.unwrap().is_none());
+	assert!(store.var_get("bk_2").await.unwrap().is_none());
 }
 
 /// `tokio::join!` polls both futures on one task: inferring re-entrancy from the task would join
 /// the second write to the first's transaction, and a rollback of one would take the other.
 pub async fn two_writes_joined_on_one_task_do_not_share_a_transaction<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-joined");
 	setup(&h).await;
@@ -97,19 +93,16 @@ where
 			let (tx, bound) = H::begin(&holder).await.unwrap();
 			// Yield so the joined future is polled while this transaction is open.
 			tokio::task::yield_now().await;
-			bound
-				.object_put(ORG, "booking", "bk_held", &json!({"h": 1}), &[])
-				.await
-				.unwrap();
+			bound.var_set("bk_held", "1").await.unwrap();
 			H::rollback(tx).await.unwrap();
 		},
-		async move { waiter.object_put(ORG, "booking", "bk_other", &json!({"o": 2}), &[]).await }
+		async move { waiter.var_set("bk_other", "1").await }
 	);
 	other.unwrap();
 
-	assert!(store.object_get(ORG, "booking", "bk_held").await.unwrap().is_none());
+	assert!(store.var_get("bk_held").await.unwrap().is_none());
 	assert!(
-		store.object_get(ORG, "booking", "bk_other").await.unwrap().is_some(),
+		store.var_get("bk_other").await.unwrap().is_some(),
 		"the joined write was rolled back with the other transaction"
 	);
 }
@@ -123,7 +116,7 @@ where
 /// pooled `app.store`.
 pub async fn an_audit_row_raised_on_a_bound_handle_survives_a_rollback<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-audit-rollback");
 	setup(&h).await;
@@ -139,7 +132,7 @@ where
 /// attempt, so the rollback that undoes the mutation must take the row with it.
 pub async fn an_audit_row_written_on_a_bound_handle_rolls_back_with_it<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-audit-rolled-back");
 	setup(&h).await;
@@ -156,7 +149,7 @@ where
 /// autocommit, in no transaction at all, with nothing to notice.
 pub async fn a_write_through_a_bound_handle_after_commit_is_an_error<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-bound-after-commit");
 	setup(&h).await;
@@ -165,13 +158,10 @@ where
 	let (tx, bound) = H::begin(store).await.unwrap();
 	H::commit(tx).await.unwrap();
 
-	let err = bound
-		.object_put(ORG, "booking", "bk_late", &json!({ "late": 1 }), &[])
-		.await
-		.unwrap_err();
+	let err = bound.var_set("bk_late", "1").await.unwrap_err();
 	assert_eq!(err.parts().1, "E-CORE-INTERNAL", "{err:?}");
 	assert!(format!("{err:?}").contains("used after its transaction ended"), "{err:?}");
-	assert!(store.object_get(ORG, "booking", "bk_late").await.unwrap().is_none());
+	assert!(store.var_get("bk_late").await.unwrap().is_none());
 }
 
 /// The same rule on the drop path, where the rollback is spawned: the scope closes in `Drop`
@@ -179,7 +169,7 @@ where
 /// once the rollback has landed, into autocommit.
 pub async fn a_write_through_a_bound_handle_after_drop_is_an_error<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-bound-after-drop");
 	setup(&h).await;
@@ -188,13 +178,10 @@ where
 	let (tx, bound) = H::begin(store).await.unwrap();
 	drop(tx);
 
-	let err = bound
-		.object_put(ORG, "booking", "bk_dropped", &json!({ "a": 1 }), &[])
-		.await
-		.unwrap_err();
+	let err = bound.var_set("bk_dropped", "1").await.unwrap_err();
 	assert_eq!(err.parts().1, "E-CORE-INTERNAL", "{err:?}");
 	assert!(format!("{err:?}").contains("used after its transaction ended"), "{err:?}");
-	assert!(store.object_get(ORG, "booking", "bk_dropped").await.unwrap().is_none());
+	assert!(store.var_get("bk_dropped").await.unwrap().is_none());
 }
 
 /// A savepoint is a stack, so two scopes open at once under the same parent have no meaning:
@@ -202,7 +189,7 @@ where
 /// the first is left a working transaction.
 pub async fn a_second_nested_write_tx_is_rejected_not_stacked<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-sibling");
 	setup(&h).await;
@@ -216,38 +203,29 @@ where
 		(Err(a), Err(b)) => panic!("neither scope opened: {a:?} / {b:?}"),
 	};
 
-	H::tx_exec(
-		&live,
-		"INSERT INTO objects (org_id, type, uid, body, created_at, updated_at)
-		 VALUES (?, 'booking', 'bk_sib', '{}', 0, 0)",
-		&[json!(ORG)],
-	)
-	.await;
+	H::tx_exec(&live, "INSERT INTO vars (name, value) VALUES ('bk_sib', '1')", &[]).await;
 	H::commit(live).await.unwrap();
 	H::commit(tx).await.unwrap();
 
-	assert!(store.object_get(ORG, "booking", "bk_sib").await.unwrap().is_some());
+	assert!(store.var_get("bk_sib").await.unwrap().is_some());
 }
 
 /// A read through a bound handle must see the transaction's own uncommitted writes; a pooled
 /// reader is a different connection and cannot. Every read-modify-write inside `begin()` is one.
 pub async fn bound_handle_reads_its_own_writes<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-bound-reads");
 	setup(&h).await;
 	let store = h.store();
 
 	let (tx, bound) = H::begin(store).await.unwrap();
-	bound
-		.object_put(ORG, "booking", "bk_own", &json!({ "a": 1 }), &[])
-		.await
-		.unwrap();
+	bound.var_set("bk_own", "1").await.unwrap();
 
-	let seen = bound.object_get(ORG, "booking", "bk_own").await.unwrap();
-	assert_eq!(seen.map(|o| o.body), Some(json!({ "a": 1 })), "before the commit");
-	assert!(store.object_get(ORG, "booking", "bk_own").await.unwrap().is_none());
+	let seen = bound.var_get("bk_own").await.unwrap();
+	assert_eq!(seen.as_deref(), Some("1"), "before the commit");
+	assert!(store.var_get("bk_own").await.unwrap().is_none());
 
 	H::commit(tx).await.unwrap();
 }
@@ -256,7 +234,7 @@ where
 /// transaction: every later write in the process would block until `acquire_timeout`.
 pub async fn commit_returns_the_writer_connection<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-conn-returned");
 	setup(&h).await;
@@ -265,12 +243,10 @@ where
 	let (tx, bound) = H::begin(store).await.unwrap();
 	H::commit(tx).await.unwrap();
 
-	let write = tokio::time::timeout(
-		std::time::Duration::from_secs(5),
-		store.object_put(ORG, "booking", "bk_next", &json!({ "a": 1 }), &[]),
-	)
-	.await
-	.expect("the writer connection never came back");
+	let write =
+		tokio::time::timeout(std::time::Duration::from_secs(5), store.var_set("bk_next", "1"))
+			.await
+			.expect("the writer connection never came back");
 	write.unwrap();
 
 	// Kept alive across the write on purpose: that is the shape that wedged the pool.
@@ -281,7 +257,7 @@ where
 /// after its savepoint is released, and its writes would join the outer transaction.
 pub async fn nested_bound_handle_errors_after_release<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-nested-closed");
 	setup(&h).await;
@@ -291,27 +267,21 @@ where
 	let (inner, inner_bound) = H::begin(&bound).await.unwrap();
 	H::commit(inner).await.unwrap();
 
-	let err = inner_bound
-		.object_put(ORG, "booking", "bk_nested", &json!({ "a": 1 }), &[])
-		.await
-		.unwrap_err();
+	let err = inner_bound.var_set("bk_nested", "1").await.unwrap_err();
 	assert_eq!(err.parts().1, "E-CORE-INTERNAL", "{err:?}");
 
 	// The outer transaction is untouched by its inner scope ending.
-	bound
-		.object_put(ORG, "booking", "bk_outer", &json!({ "a": 2 }), &[])
-		.await
-		.unwrap();
+	bound.var_set("bk_outer", "1").await.unwrap();
 	H::commit(tx).await.unwrap();
-	assert!(store.object_get(ORG, "booking", "bk_outer").await.unwrap().is_some());
-	assert!(store.object_get(ORG, "booking", "bk_nested").await.unwrap().is_none());
+	assert!(store.var_get("bk_outer").await.unwrap().is_some());
+	assert!(store.var_get("bk_nested").await.unwrap().is_none());
 }
 
 /// `RELEASE` frees every savepoint nested inside it, so a dropped nested transaction must not
 /// leave a name behind for a later `ROLLBACK TO` to abort on.
 pub async fn dropped_nested_tx_does_not_poison_a_later_statement<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-stale-savepoint");
 	setup(&h).await;
@@ -323,19 +293,16 @@ where
 	H::commit(mid).await.unwrap();
 	drop(inner);
 
-	bound
-		.object_put(ORG, "booking", "bk_after", &json!({ "a": 1 }), &[])
-		.await
-		.unwrap();
+	bound.var_set("bk_after", "1").await.unwrap();
 	H::commit(tx).await.unwrap();
-	assert!(store.object_get(ORG, "booking", "bk_after").await.unwrap().is_some());
+	assert!(store.var_get("bk_after").await.unwrap().is_some());
 }
 
 /// Sibling scopes are legal one after another, and only one at a time: the rejection is about a
 /// scope still being *live*, not about one having been opened before.
 pub async fn nested_scopes_reopen_in_sequence<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-sequential-siblings");
 	setup(&h).await;
@@ -344,10 +311,7 @@ where
 	let (tx, bound) = H::begin(store).await.unwrap();
 	for uid in ["bk_a", "bk_b"] {
 		let (nested, nested_bound) = H::begin(&bound).await.unwrap();
-		nested_bound
-			.object_put(ORG, "booking", uid, &json!({ "a": 1 }), &[])
-			.await
-			.unwrap();
+		nested_bound.var_set(uid, "1").await.unwrap();
 		H::commit(nested).await.unwrap();
 	}
 
@@ -358,15 +322,15 @@ where
 	H::commit(live).await.unwrap();
 
 	H::commit(tx).await.unwrap();
-	assert!(store.object_get(ORG, "booking", "bk_a").await.unwrap().is_some());
-	assert!(store.object_get(ORG, "booking", "bk_b").await.unwrap().is_some());
+	assert!(store.var_get("bk_a").await.unwrap().is_some());
+	assert!(store.var_get("bk_b").await.unwrap().is_some());
 }
 
 /// Committing the outer transaction ends every scope inside it — its `COMMIT` released their
 /// savepoints — so a handle bound by a nested `begin()` must not go on writing in autocommit.
 pub async fn an_ancestor_commit_ends_the_scopes_inside_it<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-ancestor-commit");
 	setup(&h).await;
@@ -376,21 +340,18 @@ where
 	let (nested, nested_bound) = H::begin(&bound).await.unwrap();
 	H::commit(tx).await.unwrap();
 
-	let err = nested_bound
-		.object_put(ORG, "booking", "bk_orphan", &json!({ "a": 1 }), &[])
-		.await
-		.unwrap_err();
+	let err = nested_bound.var_set("bk_orphan", "1").await.unwrap_err();
 	assert_eq!(err.parts().1, "E-CORE-INTERNAL", "{err:?}");
 	assert!(format!("{err:?}").contains("used after its transaction ended"), "{err:?}");
 	drop(nested);
-	assert!(store.object_get(ORG, "booking", "bk_orphan").await.unwrap().is_none());
+	assert!(store.var_get("bk_orphan").await.unwrap().is_none());
 }
 
 /// The commit path flushes what it buffered, not only the drop path: `end` closes the scope
 /// before the flush awaits, so the two orders must both leave the row written.
 pub async fn commit_flushes_buffered_audit<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-audit-committed");
 	setup(&h).await;
@@ -405,7 +366,7 @@ where
 /// A transaction that ends by being dropped still flushes the detached rows it is holding.
 pub async fn dropped_tx_flushes_buffered_audit<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-audit-dropped");
 	setup(&h).await;
@@ -418,11 +379,11 @@ where
 }
 
 /// The ambient half of the mechanism: `scope_writes` joins every *pooled* handle on the task to
-/// one transaction, for the caller — a script's `tx::with` — that cannot hand a bound handle to
+/// one transaction, for the caller — a script's `tx::run` — that cannot hand a bound handle to
 /// what runs inside it.
 pub async fn a_pooled_handle_inside_scope_writes_joins_the_transaction<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-ambient-joins");
 	setup(&h).await;
@@ -432,15 +393,12 @@ where
 	// A separate handle, never told about `tx`: it is the task that carries the scope.
 	let pooled = store.clone();
 	H::scope_writes(&tx, async {
-		pooled
-			.object_put(ORG, "booking", "bk_amb", &json!({ "a": 1 }), &[])
-			.await
-			.unwrap();
+		pooled.var_set("bk_amb", "1").await.unwrap();
 	})
 	.await;
 	H::rollback(tx).await.unwrap();
 
-	assert!(store.object_get(ORG, "booking", "bk_amb").await.unwrap().is_none());
+	assert!(store.var_get("bk_amb").await.unwrap().is_none());
 }
 
 /// A bound handle names its transaction; the ambient scope is only the fallback for a handle
@@ -448,7 +406,7 @@ where
 /// savepoint follows the **savepoint**, and a pooled one follows the scope.
 pub async fn a_bound_handle_wins_over_the_ambient_scope<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-ambient-bound");
 	setup(&h).await;
@@ -458,23 +416,17 @@ where
 	let (inner, bound_inner) = H::begin(&bound_outer).await.unwrap();
 	let pooled = store.clone();
 	H::scope_writes(&outer, async move {
-		bound_inner
-			.object_put(ORG, "booking", "bk_bound", &json!({ "a": 1 }), &[])
-			.await
-			.unwrap();
+		bound_inner.var_set("bk_bound", "1").await.unwrap();
 		// Ended inside the scope: a savepoint is a stack, so the pooled write below could not
 		// open its own under `outer` while `inner` is still live.
 		H::rollback(inner).await.unwrap();
-		pooled
-			.object_put(ORG, "booking", "bk_ambient", &json!({ "a": 2 }), &[])
-			.await
-			.unwrap();
+		pooled.var_set("bk_ambient", "1").await.unwrap();
 	})
 	.await;
 	H::commit(outer).await.unwrap();
 
-	assert!(store.object_get(ORG, "booking", "bk_bound").await.unwrap().is_none());
-	assert!(store.object_get(ORG, "booking", "bk_ambient").await.unwrap().is_some());
+	assert!(store.var_get("bk_bound").await.unwrap().is_none());
+	assert!(store.var_get("bk_ambient").await.unwrap().is_some());
 }
 
 /// The scope is task-local, so a `tokio::spawn` inside it is a different task and gets a pooled
@@ -482,7 +434,7 @@ where
 /// most needs stated: its write outlives the scope's rollback.
 pub async fn a_spawned_task_does_not_inherit_the_ambient_scope<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-ambient-spawn");
 	setup(&h).await;
@@ -494,9 +446,7 @@ where
 	// value is itself a future is `clippy::async_yields_async`.
 	let mut handle = None;
 	H::scope_writes(&tx, async {
-		handle = Some(tokio::spawn(async move {
-			spawned.object_put(ORG, "booking", "bk_spawn", &json!({ "a": 1 }), &[]).await
-		}));
+		handle = Some(tokio::spawn(async move { spawned.var_set("bk_spawn", "1").await }));
 	})
 	.await;
 	let handle = handle.unwrap();
@@ -505,14 +455,14 @@ where
 	H::rollback(tx).await.unwrap();
 	handle.await.unwrap().unwrap();
 
-	assert!(store.object_get(ORG, "booking", "bk_spawn").await.unwrap().is_some());
+	assert!(store.var_get("bk_spawn").await.unwrap().is_some());
 }
 
 /// The scope ends with the future, not with the transaction: a pooled handle is back in
 /// autocommit afterwards rather than pointing at a transaction that has since gone stale.
 pub async fn the_ambient_scope_ends_with_the_future<H: Harness>()
 where
-	H::Store: ObjectStore + CoreStore,
+	H::Store: CoreStore,
 {
 	let h = fresh!(H, "tx-ambient-ends");
 	setup(&h).await;
@@ -520,20 +470,14 @@ where
 
 	let tx = H::write_tx(store).await.unwrap();
 	H::scope_writes(&tx, async {
-		store
-			.object_put(ORG, "booking", "bk_in", &json!({ "a": 1 }), &[])
-			.await
-			.unwrap();
+		store.var_set("bk_in", "1").await.unwrap();
 	})
 	.await;
 	H::rollback(tx).await.unwrap();
 
-	store
-		.object_put(ORG, "booking", "bk_out", &json!({ "a": 2 }), &[])
-		.await
-		.unwrap();
-	assert!(store.object_get(ORG, "booking", "bk_in").await.unwrap().is_none());
-	assert!(store.object_get(ORG, "booking", "bk_out").await.unwrap().is_some());
+	store.var_set("bk_out", "1").await.unwrap();
+	assert!(store.var_get("bk_in").await.unwrap().is_none());
+	assert!(store.var_get("bk_out").await.unwrap().is_some());
 }
 
 // vim: ts=4

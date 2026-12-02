@@ -80,17 +80,17 @@ pub trait MemoryStore: Send + Sync + 'static {
 	async fn docs_list(&self, space_id: i64) -> ClResult<Vec<Doc>>;
 	async fn doc_get(&self, space_id: i64, path: &str) -> ClResult<Option<Doc>>;
 	/// Hard-delete the doc, every version of it and its index row; `false` when there was none.
-	/// Inside an open `db::tx` block it joins that block.
+	/// Inside an open `tx::run` block it joins that block.
 	async fn doc_delete(&self, space_id: i64, path: &str) -> ClResult<bool>;
 	/// Hard-delete the space with its docs, versions and index rows. Returns the number of docs
-	/// removed. Inside an open `db::tx` block it joins that block.
+	/// removed. Inside an open `tx::run` block it joins that block.
 	async fn space_delete(&self, space_id: i64) -> ClResult<u64>;
 	/// `version: None` is the current one.
 	async fn version_get(&self, doc_id: i64, version: Option<i64>) -> ClResult<Option<Version>>;
 	/// Every version of the doc, oldest first.
 	async fn versions_list(&self, doc_id: i64) -> ClResult<Vec<Version>>;
 	/// Insert the next version, make it current and re-index the doc — atomically. Inside an open
-	/// `db::tx` block it joins that block. Existing versions are never modified.
+	/// `tx::run` block it joins that block. Existing versions are never modified.
 	async fn version_write(&self, new: &NewVersion<'_>) -> ClResult<Version>;
 	/// Current bodies containing every word of `query`, best match first; `query` is plain words,
 	/// not an index query language. `space_id: None` searches all of the org's spaces.

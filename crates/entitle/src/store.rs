@@ -114,7 +114,7 @@ pub trait EntitleStore: Send + Sync {
 
 	/// Check-and-debit in one transaction. `false` only when `!overdraw` and the balance is
 	/// short; a repeated `(org_id, idem_key)` with the same key and amount debits nothing and
-	/// answers `true`, with any other debit it is `E-ENT-IDEM` (409). Must be atomic
+	/// answers `true`, with any other debit it is `E-ENTITLE-IDEM` (409). Must be atomic
 	/// against a concurrent debit: two consumes never both pass the balance check.
 	async fn usage_debit(&self, debit: &Debit) -> ClResult<bool>;
 

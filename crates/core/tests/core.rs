@@ -456,6 +456,14 @@ impl CoreStore for PoolDown {
 	) -> Result<bool, Error> {
 		self.0.blob_release(blob_id, holder, by, at).await
 	}
+	async fn blob_release_holder_except(
+		&self,
+		holder: &str,
+		keep_blob_id: i64,
+		at: Timestamp,
+	) -> Result<(), Error> {
+		self.0.blob_release_holder_except(holder, keep_blob_id, at).await
+	}
 	async fn blob_refs(&self, blob_id: i64) -> Result<Vec<String>, Error> {
 		self.0.blob_refs(blob_id).await
 	}
@@ -1563,6 +1571,7 @@ async fn a_row_lands_with_the_actor_and_the_target() {
 		ses: None,
 		request_id: "req-1".to_owned(),
 		on_behalf_of: None,
+		escalated: false,
 		impersonated: false,
 	};
 	audit::log(&store, &ctx, "invoice", Some("inv_x"), "ISSUE", None).await;
@@ -1592,6 +1601,7 @@ async fn an_escalated_call_still_names_the_account_that_made_it() {
 		ses: None,
 		request_id: "req-1".to_owned(),
 		on_behalf_of: None,
+		escalated: false,
 		impersonated: false,
 	}
 	.as_system("checkout");
@@ -1619,6 +1629,7 @@ async fn a_second_escalation_keeps_the_account_the_first_one_recorded() {
 		ses: None,
 		request_id: "req-1".to_owned(),
 		on_behalf_of: None,
+		escalated: false,
 		impersonated: false,
 	}
 	.as_system("checkout")
@@ -1659,6 +1670,82 @@ async fn both_authorization_gates_refuse_an_anonymous_caller() {
 	let system = Ctx::system("nav_sweep");
 	assert!(require_operator(&app, &system).await.is_ok());
 	assert!(require_stepup(&app, &system).await.is_ok());
+}
+
+async fn authz_app(name: &str) -> (TmpDb, mintworks_core::App, SqliteStore) {
+	let db = TmpDb::new(name);
+	let sql = SqliteStore::open(&db.config()).await.unwrap();
+	sql.migrate(&[mintworks_store_sqlite::FRAMEWORK]).await.unwrap();
+	let app = AppBuilder::new()
+		.config(db.config())
+		.store(Arc::new(sql.clone()) as Arc<dyn CoreStore>)
+		.build()
+		.await
+		.unwrap();
+	(db, app, sql)
+}
+
+#[tokio::test]
+async fn an_escalated_public_ctx_stays_confined_to_its_org() {
+	use mintworks_core::auth_mw::{require_framework, require_role_on};
+	let (_db, app, _sql) = authz_app("escalated-public").await;
+	let root = app.store.root_org_id().await.unwrap();
+
+	let ctx = Ctx::public("x").with_org(root + 1).as_system("s");
+	assert!(ctx.is_escalated());
+	assert_eq!(require_framework(&ctx).unwrap_err().parts().1, "E-AUTH-FORBIDDEN");
+	assert!(matches!(require_role_on(&app, &ctx, root, Role::Admin).await, Err(Error::NotFound)));
+	assert!(!Ctx::system("job").as_system("s").is_escalated(), "escalation never confines a job");
+}
+
+#[tokio::test]
+async fn an_escalated_ctx_reads_no_other_accounts_setting() {
+	use mintworks_core::settings::{Scope, read_scoped};
+	static KEYS: &[SettingDef] = &[SettingDef::text("app.acct", "d", "test").scope(Scope::Account)];
+	let (db, store, _) = fresh("escalated-setting").await;
+	let app = AppBuilder::new().config(db.config()).store(store).settings(KEYS).build().await;
+	let app = app.unwrap();
+	let root = app.store.root_org_id().await.unwrap();
+
+	let esc = Ctx::public("x").with_org(root).as_system("s");
+	let got = read_scoped(&app, &esc, "app.acct", None, Some(999)).await;
+	assert!(matches!(got, Err(Error::NotFound)), "{got:?}");
+	assert!(
+		read_scoped(&app, &Ctx::system("job"), "app.acct", None, Some(999))
+			.await
+			.is_ok()
+	);
+}
+
+#[tokio::test]
+async fn a_key_holds_no_role_outside_the_org_it_was_minted_for() {
+	use mintworks_core::auth_mw::require_role_on;
+	let (_db, app, sql) = authz_app("key-other-org").await;
+	let root = app.store.root_org_id().await.unwrap();
+	sqlx::raw_sql(
+		"INSERT INTO accounts (id, uid, email, created_at) VALUES (900, 'acc_k', 'k@e.st', 0);
+		 INSERT INTO orgs (id, uid, parent_id, kind, name, owner_account_id, created_at)
+		 VALUES (901, 'org_a', NULL, 'SHARED', 'A', 900, 0);
+		 INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
+		 VALUES (901, 900, 'MEMBER', 0, 0);",
+	)
+	.execute(sql.write_pool())
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
+		 VALUES (?, 900, 'ADMIN', 0, 0)",
+	)
+	.bind(root)
+	.execute(sql.write_pool())
+	.await
+	.unwrap();
+	let key =
+		Ctx { actor: Actor::Key { account_id: 900, key_id: 1 }, ..Ctx::system("t") }.with_org(901);
+	let err = require_role_on(&app, &key, root, Role::Admin).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-CORE-NOTFOUND");
+	let user = Ctx { actor: Actor::User { account_id: 900 }, ..Ctx::system("t") };
+	assert!(require_role_on(&app, &user, root, Role::Admin).await.is_ok());
 }
 
 /// `Actor::System` has no `account_id`, so `source` is the only thing that says which of
@@ -3231,7 +3318,8 @@ async fn gc_removes_an_aged_unclaimed_blob_and_its_file() {
 	let (db, app, _sql) = blob_app("blob-gc").await;
 	let root = app.store.root_org_id().await.unwrap();
 	let ctx = Ctx::system("test");
-	let uid = Blobs::new(&app)
+	let uid = Blobs::from_app(&app)
+		.unwrap()
 		.put(&ctx, root, "gone".into(), "text/plain", None)
 		.await
 		.unwrap();
@@ -3250,7 +3338,7 @@ async fn gc_keeps_a_file_another_row_still_names() {
 	use mintworks_core::blob::{Blobs, blob_path, gc};
 	let (db, app, _sql) = blob_app("blob-gc-twin").await;
 	let root = app.store.root_org_id().await.unwrap();
-	let (ctx, blobs) = (Ctx::system("test"), Blobs::new(&app));
+	let (ctx, blobs) = (Ctx::system("test"), Blobs::from_app(&app).unwrap());
 	let old = blobs.put(&ctx, root, "twin".into(), "text/plain", None).await.unwrap();
 	let kept = blobs.put(&ctx, root, "twin".into(), "text/plain", None).await.unwrap();
 	let sha = app.store.blob_get(&kept).await.unwrap().unwrap().sha256;
@@ -3267,7 +3355,8 @@ async fn gc_restores_a_tomb_left_for_an_in_use_sha() {
 	use mintworks_core::blob::{Blobs, blob_path, gc};
 	let (db, app, _sql) = blob_app("blob-gc-tomb").await;
 	let root = app.store.root_org_id().await.unwrap();
-	let uid = Blobs::new(&app)
+	let uid = Blobs::from_app(&app)
+		.unwrap()
 		.put(&Ctx::system("test"), root, "buried".into(), "text/plain", None)
 		.await
 		.unwrap();
@@ -3304,7 +3393,8 @@ async fn blob_hook_exports_the_uploaders_blobs() {
 	.await
 	.unwrap();
 	let ctx = Ctx { actor: Actor::User { account_id: id }, ..Ctx::system("test") };
-	let uid = Blobs::new(&app)
+	let uid = Blobs::from_app(&app)
+		.unwrap()
 		.put(&ctx, root, "data".into(), "text/plain", Some("cv.txt"))
 		.await
 		.unwrap();
@@ -3327,7 +3417,7 @@ async fn put_over_the_org_quota_is_refused() {
 	use mintworks_core::blob::Blobs;
 	let (_db, app, _sql) = blob_app("blob-quota").await;
 	let root = app.store.root_org_id().await.unwrap();
-	let (ctx, blobs) = (Ctx::system("test"), Blobs::new(&app));
+	let (ctx, blobs) = (Ctx::system("test"), Blobs::from_app(&app).unwrap());
 	app.settings.set("blob.max_org_bytes", "1048576", None).await.unwrap();
 	let big = axum::body::Bytes::from(vec![0u8; 1_048_000]);
 	blobs.put(&ctx, root, big, "application/octet-stream", None).await.unwrap();
@@ -3343,7 +3433,7 @@ async fn a_claimed_upload_still_counts_toward_the_quota() {
 	use mintworks_core::blob::Blobs;
 	let (_db, app, _sql) = blob_app("blob-quota-claimed").await;
 	let root = app.store.root_org_id().await.unwrap();
-	let (ctx, blobs) = (Ctx::system("test"), Blobs::new(&app));
+	let (ctx, blobs) = (Ctx::system("test"), Blobs::from_app(&app).unwrap());
 	app.settings.set("blob.max_org_bytes", "1048576", None).await.unwrap();
 	let big = axum::body::Bytes::from(vec![0u8; 1_048_000]);
 	let uid = blobs.put(&ctx, root, big, "application/octet-stream", None).await.unwrap();
@@ -3375,7 +3465,8 @@ async fn gc_restores_a_buried_file_when_the_recheck_fails() {
 	use std::sync::atomic::Ordering;
 	let (db, app, flaky) = flaky_blob_app("blob-gc-recheck").await;
 	let root = app.store.root_org_id().await.unwrap();
-	let uid = Blobs::new(&app)
+	let uid = Blobs::from_app(&app)
+		.unwrap()
 		.put(&Ctx::system("test"), root, "kept".into(), "text/plain", None)
 		.await
 		.unwrap();
@@ -3409,7 +3500,7 @@ async fn a_sweep_that_fails_midway_leaves_files_for_the_tree_scan() {
 	use std::sync::atomic::Ordering;
 	let (db, app, flaky) = flaky_blob_app("blob-gc-batch").await;
 	let root = app.store.root_org_id().await.unwrap();
-	let (ctx, blobs) = (Ctx::system("test"), Blobs::new(&app));
+	let (ctx, blobs) = (Ctx::system("test"), Blobs::from_app(&app).unwrap());
 	let a = blobs.put(&ctx, root, "one".into(), "text/plain", None).await.unwrap();
 	let b = blobs.put(&ctx, root, "two".into(), "text/plain", None).await.unwrap();
 	age_blob(&app, &a).await;
@@ -3439,7 +3530,7 @@ async fn gc_reaps_an_old_file_no_row_names_and_keeps_a_named_one() {
 	use mintworks_core::blob::{Blobs, blob_path, gc};
 	let (db, app, _sql) = blob_app("blob-gc-orphan").await;
 	let root = app.store.root_org_id().await.unwrap();
-	let (ctx, blobs) = (Ctx::system("test"), Blobs::new(&app));
+	let (ctx, blobs) = (Ctx::system("test"), Blobs::from_app(&app).unwrap());
 	let orphan = blobs.put(&ctx, root, "orphan".into(), "text/plain", None).await.unwrap();
 	let kept = blobs.put(&ctx, root, "kept".into(), "text/plain", None).await.unwrap();
 	blobs.claim(&ctx, kept.as_str(), "h").await.unwrap();
@@ -3464,7 +3555,8 @@ async fn put_replaces_a_truncated_file() {
 	let path = blob_path(&db.config().data_dir, &sha_of(b"whole")).unwrap();
 	std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 	std::fs::write(&path, b"w").unwrap();
-	Blobs::new(&app)
+	Blobs::from_app(&app)
+		.unwrap()
 		.put(&Ctx::system("test"), root, "whole".into(), "text/plain", None)
 		.await
 		.unwrap();
@@ -3480,7 +3572,8 @@ async fn a_failed_file_write_leaves_no_row() {
 	let blocker = std::path::Path::new(&db.config().data_dir).join("blobs").join(&sha[0..2]);
 	std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
 	std::fs::write(&blocker, b"").unwrap();
-	Blobs::new(&app)
+	Blobs::from_app(&app)
+		.unwrap()
 		.put(&Ctx::system("test"), root, "nowhere".into(), "text/plain", None)
 		.await
 		.unwrap_err();

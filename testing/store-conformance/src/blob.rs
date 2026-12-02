@@ -116,6 +116,32 @@ where
 	assert!(!store.blob_sha_in_use("dd44").await.unwrap());
 }
 
+/// One holder on three blobs: releasing all but one drops the others' refs and stamps them,
+/// keeps the kept one held, and leaves another holder's ref on a released blob alone.
+pub async fn releasing_a_holder_except_one_keeps_only_that<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-except");
+	let store = h.store();
+	let (keep, keep_uid) = put(&h, "ee01", None, 100).await;
+	let (old, old_uid) = put(&h, "ee02", None, 100).await;
+	let (shared, shared_uid) = put(&h, "ee03", None, 100).await;
+	for id in [keep, old, shared] {
+		store.blob_claim(id, "doc:1", None, Timestamp(110)).await.unwrap();
+	}
+	store.blob_claim(shared, "other", None, Timestamp(110)).await.unwrap();
+
+	store.blob_release_holder_except("doc:1", keep, Timestamp(200)).await.unwrap();
+	store.blob_release_holder_except("doc:1", keep, Timestamp(300)).await.unwrap();
+	assert_eq!(store.blob_refs(keep).await.unwrap(), ["doc:1"]);
+	assert_eq!(unref_at(&h, &keep_uid).await, None);
+	assert!(store.blob_refs(old).await.unwrap().is_empty());
+	assert_eq!(unref_at(&h, &old_uid).await, Some(Timestamp(200)));
+	assert_eq!(store.blob_refs(shared).await.unwrap(), ["other"]);
+	assert_eq!(unref_at(&h, &shared_uid).await, None);
+}
+
 /// A claim on a blob the sweep already deleted is `NotFound`, never a generic FK failure.
 pub async fn claiming_a_swept_blob_is_not_found<H: Harness>()
 where

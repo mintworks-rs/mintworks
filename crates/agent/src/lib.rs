@@ -3,20 +3,21 @@
 //! DB, each run driving the LLM through tool calls and recording what it streamed as events.
 #![forbid(unsafe_code)]
 
-pub mod compact;
-pub mod hook;
+mod compact;
+mod hook;
 pub mod ids;
-pub mod pool;
-pub mod routes;
-pub mod run;
-pub mod service;
-pub mod skills;
-pub mod store;
-pub mod tool;
-pub mod tools;
+mod pool;
+mod routes;
+mod run;
+mod service;
+mod skills;
+mod store;
+mod tool;
+mod tools;
 
 pub use hook::AgentHook;
 pub use pool::{Admitted, E_BUSY, Live, RunPool};
+pub use routes::runs;
 pub use run::{E_LIMIT, RunSpec};
 pub use service::{Agent, E_CONFIG};
 pub use skills::Skills;
@@ -24,12 +25,58 @@ pub use store::{
 	AgentRunStore, EventKind, Message, NewMessage, NewRun, Run, RunEvent, RunStatus, Thread,
 	ThreadStore,
 };
+pub use tool::shown;
 pub use tool::{Access, SpaceGrant, Tool, ToolRun, Tools};
+pub use tools::SKILL_READ;
 pub use tools::memory_tools;
 
-/// Registers the [`ids`] prefixes. Stores, settings and hooks stay the application's to register.
-pub fn install(builder: mintworks_core::AppBuilder) -> mintworks_core::AppBuilder {
+/// What [`install`] takes: the skills loaded from `<app-dir>/skills`, the app-DB thread store and
+/// the org lookup the lifecycle hooks need before an `App` exists.
+pub struct AgentConfig {
+	pub skills: Skills,
+	pub threads: std::sync::Arc<dyn ThreadStore>,
+	pub orgs: std::sync::Arc<dyn mintworks_auth::store::AuthStore>,
+}
+
+/// Registers [`SETTINGS`], the [`RunPool`], the skills, the thread store, the [`AgentHook`] on
+/// `AccountExport` (section `"agent"`) / `AccountErase` / `OrgDeleted`, the boot sweep that ends
+/// a previous process's live runs `interrupted`, and the [`ids`] prefixes. The
+/// `Arc<dyn AgentRunStore>` extension and the `Tools` stay the application's.
+pub fn install(
+	builder: mintworks_core::AppBuilder,
+	cfg: AgentConfig,
+) -> mintworks_core::AppBuilder {
+	use mintworks_auth::hooks::{AccountErase, AccountExport, ExportInput, OrgDeleted};
+	use mintworks_core::app::RouterScopeExt;
+	use std::sync::Arc;
+	let hook = Arc::new(AgentHook { threads: Arc::clone(&cfg.threads), orgs: cfg.orgs });
+	let (ex, er, od) = (Arc::clone(&hook), Arc::clone(&hook), hook);
 	builder
+		.bundle("agent.runs", |g| routes::runs(g).scope("agent"))
+		.settings(SETTINGS)
+		.extension(RunPool::default())
+		.extension(Arc::new(cfg.skills))
+		.extension(cfg.threads)
+		.hook::<AccountExport, _, _>(move |_, _, input: ExportInput| {
+			let h = Arc::clone(&ex);
+			async move { input.section("agent", h.export(&input.account).await?) }
+		})
+		.hook::<AccountErase, _, _>(move |_, _, acc| {
+			let h = Arc::clone(&er);
+			async move { h.erase(&acc).await }
+		})
+		// Logged, not returned: an `Err` would skip the implementations after this one.
+		.hook::<OrgDeleted, _, _>(move |_, _, org| {
+			let h = Arc::clone(&od);
+			async move {
+				if let Err(e) = h.org_deleted(&org).await {
+					tracing::error!(org = org.as_str(), "agent org_deleted: {}", e);
+				}
+				Ok(())
+			}
+		})
+		// No silent resume: whatever a previous process left live ends `interrupted`.
+		.on_init(|app: mintworks_core::App| async move { pool::sweep(&app).await.map(|_| ()) })
 		.id_prefix(ids::RunId::PREFIX, "mintworks-agent")
 		.id_prefix(ids::ThreadId::PREFIX, "mintworks-agent")
 }

@@ -22,7 +22,7 @@ required mail settings `EMAIL_FROM` / `EMAIL_SMTP_HOST` (activation mail goes th
 | `LLM_API_KEY_DEEPSEEK` | DeepSeek API key. The `research` profile is `deepseek:deepseek-flash`; base URL and price are compiled into `main.rn` |
 | `SEARCH_PROVIDER=jina` | selects Jina search; the fetcher is already Jina by `mintworks` default |
 | `SEARCH_API_KEY_JINA` | Jina key, shared by search and fetch. Reader fetch works keyless; search may not |
-| `DEPLOYMENT_ENV=test` | the providers' **real sandboxes**, never fakes. Fakes exist only inside `mintworks test` (`app.test_default`) |
+| `DEPLOYMENT_ENV=test` | the providers' **real sandboxes**, never fakes. Fakes exist only inside `mintworks test` (`app.test_setting`) |
 
 Each org gets a €1 LLM budget (`BUDGET_MICRO_EUR` in `main.rn`), set on its first thread. Past
 it, a run ends with an `error` event carrying the `errCode`, which the chat shows.

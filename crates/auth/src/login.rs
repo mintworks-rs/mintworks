@@ -89,7 +89,7 @@ pub async fn login(
 ) -> ClResult<Response> {
 	let ctx = Ctx::public("auth.login").with_ip(ip);
 	let credentials = Credentials { email: req.email, password: req.password, pow: req.pow };
-	match Auth::new(app).login(&ctx, &credentials).await? {
+	match Auth::from_app(&app)?.login(&ctx, &credentials).await? {
 		LoginOutcome::Signed(tokens) => token::respond(*tokens),
 		LoginOutcome::TotpRequired { totp_token } => Ok(totp_response(totp_token)),
 	}
@@ -274,7 +274,7 @@ pub async fn login_totp(
 	Json(req): Json<TotpRequest>,
 ) -> ClResult<Response> {
 	let ctx = Ctx::public("auth.login.totp").with_ip(ip);
-	let tokens = Auth::new(app)
+	let tokens = Auth::from_app(&app)?
 		.login_totp(&ctx, &req.totp_token, req.code.as_deref(), req.recovery_code.as_deref())
 		.await?;
 	token::respond(tokens)
@@ -299,7 +299,7 @@ pub async fn refresh(
 		return Ok(StatusCode::NO_CONTENT.into_response());
 	};
 	let ctx = Ctx::public("auth.refresh").with_ip(ip);
-	match Auth::new(app).refresh(&ctx, &presented).await {
+	match Auth::from_app(&app)?.refresh(&ctx, &presented).await {
 		Ok(tokens) => token::respond(tokens),
 		Err(e) => {
 			// A refused cookie is dropped so the next boot is a 204, not another counted 401.

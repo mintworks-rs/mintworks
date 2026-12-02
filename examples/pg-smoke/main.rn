@@ -6,8 +6,8 @@
 
 pub fn main(app) {
 	// `email.*` is `.required()`; a suite has no `.env`, and the harness sends no mail.
-	app.test_default("email.from", "noreply@pg-smoke.test");
-	app.test_default("email.smtp.host", "localhost");
+	app.test_setting("email.from", "noreply@pg-smoke.test");
+	app.test_setting("email.smtp.host", "localhost");
 
 	// The partial unique index lets a soft-deleted sku be reused; the CHECK refuses a negative price.
 	app.migration(1, "CREATE TABLE items (
@@ -61,11 +61,11 @@ pub async fn item_delete(ctx, req) {
 	Ok(#{ rows })
 }
 
-/// The upsert's `RETURNING` and the locking read both need `db::tx`: outside it `db::query` runs
+/// The upsert's `RETURNING` and the locking read both need `tx::run`: outside it `db::query` runs
 /// `READ ONLY`.
 pub async fn counter_bump(ctx, req) {
 	let name = `${req.path.name}`;
-	db::tx(ctx, async |ctx| {
+	tx::run(ctx, async |ctx| {
 		let up = db::query(ctx,
 			"INSERT INTO counters (name, n) VALUES ($1, 1)
 			 ON CONFLICT (name) DO UPDATE SET n = counters.n + 1 RETURNING n", [name.clone()]).await?;

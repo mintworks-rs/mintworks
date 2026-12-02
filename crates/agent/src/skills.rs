@@ -140,7 +140,7 @@ impl Skills {
 	pub fn read(&self, name: &str, path: Option<&str>, lang: &str) -> Result<SkillFile, ReadError> {
 		let skill = self.0.get(name).ok_or_else(|| ReadError::NoSkill(name.to_owned()))?;
 		let path = path.unwrap_or(BODY);
-		let lang = mintworks_llm::prompts::lang_code(lang);
+		let lang = mintworks_llm::lang_code(lang);
 		let (served, content) = [lang.as_str(), "en"]
 			.into_iter()
 			.find_map(|l| skill.files.get(&(path.to_owned(), l.to_owned())).map(|c| (l, c)))

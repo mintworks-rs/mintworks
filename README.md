@@ -5,7 +5,7 @@
 **An embeddable back office for Rust and Rune applications.**
 
 Mintworks is a workspace of Rust library crates that an application embeds to get accounts and
-tenants, invoicing with Hungarian NAV Online Számla reporting, payments, entitlements and
+orgs, invoicing with Hungarian NAV Online Számla reporting, payments, entitlements and
 subscriptions, email, PDF rendering, background jobs and, optionally, an LLM agent harness. An
 application is written either in Rust against the service handles, or in Rune and served by the
 `mintworks` binary with no Rust file of its own. It is **not** an ERP product, not a hosted
@@ -18,7 +18,7 @@ service and not a web framework: it is the back office you build one on.
 - **One place decides access.** Authorization lives in the service handles and is derived from
   the caller's identity, never from which middleware a request passed. Route handlers only
   parse, call one method and serialize, and Rune scripts go through the same handles. Another
-  tenant's object is "not found", never "forbidden", so its existence does not leak.
+  org's object is "not found", never "forbidden", so its existence does not leak.
 - **Stateless tokens without stale power.** Sessions are JWTs, but every privileged request
   re-reads role, membership and token epoch from the database. Destructive actions require a
   fresh re-authentication. API keys are scoped and revocable. Passwords are Argon2-hashed, TOTP
@@ -57,7 +57,7 @@ service and not a web framework: it is the back office you build one on.
 | Package | What it is |
 |---|---|
 | `mintworks-core` | Shared foundation: errors and wire envelope, value types, ids, money, config and secrets, settings, jobs, rate limiting, audit log |
-| `mintworks-auth` | Accounts, tenants, memberships, API keys, TOTP and consent |
+| `mintworks-auth` | Accounts, orgs, memberships, API keys, TOTP and consent |
 | `mintworks-email` | Handlebars email templates and retrying SMTP delivery |
 | `mintworks-invoice` | Invoicing: fixed-point money, VAT groups, numbering and PDFs |
 | `mintworks-pdf` | Typst document rendering: a sandboxed World over a template set |
@@ -112,7 +112,6 @@ The booking example needs a few deployment values. Put them in
 DEPLOYMENT_ENV=test
 LISTEN=127.0.0.1:8082
 BASE_URL=http://localhost:8082
-APP_BASE_URL=http://localhost:8082
 DB_PATH=./data/quickstart.db
 EMAIL_FROM=noreply@example.com
 EMAIL_SMTP_HOST=localhost

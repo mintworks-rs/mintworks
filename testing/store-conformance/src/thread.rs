@@ -3,7 +3,7 @@
 //! alone. Org confinement lives in `mintworks_agent::Agent`, not here.
 
 use mintworks_agent::ids::ThreadId;
-use mintworks_agent::store::{NewMessage, ThreadStore};
+use mintworks_agent::{NewMessage, ThreadStore};
 
 use crate::{AppDbHarness, TestModule, fresh_db};
 

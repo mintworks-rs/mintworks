@@ -27,7 +27,7 @@ use mintworks_billing::provider::{
 	StartPayment, StartedPayment,
 };
 use mintworks_billing::store::{BillingStore, PaymentFilter, RefundRecord, store as billing_store};
-use mintworks_billing::{Allocation, ManualPayment, StartRequest, allocate, webhook};
+use mintworks_billing::{Allocation, ManualPayment, StartRequest, webhook};
 use mintworks_core::error::{Retry, StatusCode};
 use mintworks_core::{App, AppBuilder, config::Config, ctx::Ctx, prelude::*};
 use mintworks_invoice::ids::{InvoiceId, SellerId};
@@ -322,12 +322,12 @@ impl PaymentProvider for Stub {
 		match *self.fetch_failure.lock().unwrap() {
 			Some(Retry::Backoff) => Err(Error::coded_retry(
 				StatusCode::BAD_GATEWAY,
-				"E-PAY-PROVIDER-DOWN",
+				"E-BILLING-PROVIDER-DOWN",
 				"stub: throttled for 60s after HTTP 429",
 			)),
 			Some(Retry::Never) => Err(Error::coded(
 				StatusCode::BAD_GATEWAY,
-				"E-PAY-PROVIDER-DOWN",
+				"E-BILLING-PROVIDER-DOWN",
 				"stub: HTTP 400 with no readable error document",
 			)),
 			None => Ok(self.state),
@@ -486,7 +486,7 @@ async fn service_on(db: &TmpDb, stub: Stub, builder: AppBuilder) -> (App, Invoic
 		.await
 		.unwrap();
 
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	(app, invoices, store)
 }
 
@@ -547,20 +547,21 @@ async fn ping(app: &App, body: &'static str) -> StatusCode {
 }
 
 async fn start_payment(app: &App, invoice: &Invoice) -> mintworks_billing::Payment {
-	allocate::start(
-		app,
-		&ctx(),
-		&invoice.uid,
-		StartRequest {
-			provider: "stub".into(),
-			request_id: None,
-			return_url: "https://app.invalid/done".into(),
-			locale: None,
-		},
-	)
-	.await
-	.unwrap()
-	.0
+	mintworks_billing::Billing::from_app(app)
+		.unwrap()
+		.start(
+			&ctx(),
+			&invoice.uid,
+			StartRequest {
+				provider: "stub".into(),
+				request_id: None,
+				return_url: "https://app.invalid/done".into(),
+				locale: None,
+			},
+		)
+		.await
+		.unwrap()
+		.0
 }
 
 /// The gateway retries, so two copies of the same ping may be in flight at once. The guard
@@ -652,26 +653,27 @@ async fn a_partial_payment_leaves_the_invoice_unpaid() {
 	let (app, invoices, store) = service(&db, PaymentState::Succeeded).await;
 	let inv = issued(&app, &invoices, &store).await;
 
-	let payment = allocate::manual(
-		&app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "TRANSFER".into(),
-			amount: Money(GROSS - 1),
-			currency: inv.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: Some("NAV-2026-0001".into()),
-			note: None,
-			allocations: vec![Allocation {
-				invoice_uid: inv.uid.clone(),
+	let payment = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "TRANSFER".into(),
 				amount: Money(GROSS - 1),
-				currency: CurrencyCode::huf(),
-			}],
-		},
-	)
-	.await
-	.unwrap();
+				currency: inv.currency.clone(),
+				received_at: Timestamp::now(),
+				ext_ref: Some("NAV-2026-0001".into()),
+				note: None,
+				allocations: vec![Allocation {
+					invoice_uid: inv.uid.clone(),
+					amount: Money(GROSS - 1),
+					currency: CurrencyCode::huf(),
+				}],
+			},
+		)
+		.await
+		.unwrap();
 
 	let part = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!(part.paid_amount, Money(GROSS - 1));
@@ -680,20 +682,21 @@ async fn a_partial_payment_leaves_the_invoice_unpaid() {
 
 	// The remaining fillér cannot be allocated: it is more than the payment has left. The
 	// ceiling is checked before the `(payment_id, invoice_id)` duplicate, so both hold here
-	// and `E-PAY-ALLOC-EXCEEDS` is the one raised.
-	let err = allocate::allocate(
-		&app,
-		&ctx(),
-		&payment.uid,
-		&Allocation {
-			invoice_uid: inv.uid.clone(),
-			amount: Money(1),
-			currency: CurrencyCode::huf(),
-		},
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-ALLOC-EXCEEDS", .. }), "{err:?}");
+	// and `E-BILLING-ALLOC-EXCEEDS` is the one raised.
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(
+			&ctx(),
+			&payment.uid,
+			&Allocation {
+				invoice_uid: inv.uid.clone(),
+				amount: Money(1),
+				currency: CurrencyCode::huf(),
+			},
+		)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-ALLOC-EXCEEDS", .. }), "{err:?}");
 }
 
 /// One transfer covering two invoices is two `settle` calls against one `payments` row, and
@@ -705,33 +708,34 @@ async fn one_payment_settles_two_invoices() {
 	let first = issued(&app, &invoices, &store).await;
 	let second = issued(&app, &invoices, &store).await;
 
-	let payment = allocate::manual(
-		&app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "TRANSFER".into(),
-			amount: Money(GROSS * 2),
-			currency: first.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: None,
-			note: None,
-			allocations: vec![
-				Allocation {
-					invoice_uid: first.uid.clone(),
-					amount: Money(GROSS),
-					currency: CurrencyCode::huf(),
-				},
-				Allocation {
-					invoice_uid: second.uid.clone(),
-					amount: Money(GROSS),
-					currency: CurrencyCode::huf(),
-				},
-			],
-		},
-	)
-	.await
-	.unwrap();
+	let payment = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "TRANSFER".into(),
+				amount: Money(GROSS * 2),
+				currency: first.currency.clone(),
+				received_at: Timestamp::now(),
+				ext_ref: None,
+				note: None,
+				allocations: vec![
+					Allocation {
+						invoice_uid: first.uid.clone(),
+						amount: Money(GROSS),
+						currency: CurrencyCode::huf(),
+					},
+					Allocation {
+						invoice_uid: second.uid.clone(),
+						amount: Money(GROSS),
+						currency: CurrencyCode::huf(),
+					},
+				],
+			},
+		)
+		.await
+		.unwrap();
 
 	let bstore = billing_store(&app).unwrap();
 	assert_eq!(bstore.allocations(payment.id).await.unwrap().len(), 2);
@@ -742,19 +746,20 @@ async fn one_payment_settles_two_invoices() {
 	}
 
 	// Allocating past what arrived is refused before anything is written.
-	let err = allocate::allocate(
-		&app,
-		&ctx(),
-		&payment.uid,
-		&Allocation {
-			invoice_uid: first.uid.clone(),
-			amount: Money(1),
-			currency: CurrencyCode::huf(),
-		},
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-ALLOC-EXCEEDS", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(
+			&ctx(),
+			&payment.uid,
+			&Allocation {
+				invoice_uid: first.uid.clone(),
+				amount: Money(1),
+				currency: CurrencyCode::huf(),
+			},
+		)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-ALLOC-EXCEEDS", .. }), "{err:?}");
 }
 
 /// A draft has no final `gross` and `settle` refuses it outright, so the money arriving is what
@@ -823,12 +828,20 @@ async fn recording_a_payment_is_operator_only() {
 	};
 
 	let user = Ctx { actor: mintworks_core::ctx::Actor::User { account_id: 1 }, ..ctx() };
-	let err = allocate::manual(&app, &user, entry()).await.unwrap_err();
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(&user, entry())
+		.await
+		.unwrap_err();
 	assert!(matches!(err, Error::Coded { code: "E-AUTH-FORBIDDEN", .. }), "{err:?}");
 	assert_eq!(store.invoice_by_id(inv.id).await.unwrap().unwrap().paid_amount, Money::ZERO);
 
 	// `require_operator` grants `System` unconditionally, so the webhook path is unaffected.
-	allocate::manual(&app, &ctx(), entry()).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(&ctx(), entry())
+		.await
+		.unwrap();
 	assert_eq!(store.invoice_by_id(inv.id).await.unwrap().unwrap().status, InvoiceStatus::Paid);
 }
 
@@ -841,19 +854,20 @@ async fn a_gateway_that_refuses_leaves_no_zombie() {
 		service_with(&db, Stub { fail_start: true, ..Stub::new(PaymentState::Pending) }).await;
 	let inv = issued(&app, &invoices, &store).await;
 
-	allocate::start(
-		&app,
-		&ctx(),
-		&inv.uid,
-		StartRequest {
-			provider: "stub".into(),
-			request_id: Some("req-dead".into()),
-			return_url: "https://app.invalid/done".into(),
-			locale: None,
-		},
-	)
-	.await
-	.unwrap_err();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(
+			&ctx(),
+			&inv.uid,
+			StartRequest {
+				provider: "stub".into(),
+				request_id: Some("req-dead".into()),
+				return_url: "https://app.invalid/done".into(),
+				locale: None,
+			},
+		)
+		.await
+		.unwrap_err();
 
 	let payment = billing_store(&app)
 		.unwrap()
@@ -876,19 +890,20 @@ async fn an_off_date_draft_is_refused_before_the_gateway() {
 	let patch = InvoicePatch { due_date: Patch::Value(tomorrow), ..Default::default() };
 	invoices.patch(&ctx(), d.uid.as_str(), &patch).await.unwrap();
 
-	let err = allocate::start(
-		&app,
-		&ctx(),
-		&d.uid,
-		StartRequest {
-			provider: "stub".into(),
-			request_id: Some("req-dates".into()),
-			return_url: "https://app.invalid/done".into(),
-			locale: None,
-		},
-	)
-	.await
-	.unwrap_err();
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(
+			&ctx(),
+			&d.uid,
+			StartRequest {
+				provider: "stub".into(),
+				request_id: Some("req-dates".into()),
+				return_url: "https://app.invalid/done".into(),
+				locale: None,
+			},
+		)
+		.await
+		.unwrap_err();
 	assert!(matches!(err, Error::Coded { code: "E-INV-CARD-DATES", .. }), "{err:?}");
 
 	assert!(seen.lock().unwrap().is_none(), "the gateway was called");
@@ -906,19 +921,20 @@ async fn a_card_payment_on_a_closed_sellers_draft_is_refused_before_the_gateway(
 	let d = draft(&invoices).await;
 	assert!(store.set_seller_closed(d.seller_id, Some(Timestamp::now())).await.unwrap());
 
-	let err = allocate::start(
-		&app,
-		&ctx(),
-		&d.uid,
-		StartRequest {
-			provider: "stub".into(),
-			request_id: Some("req-closed".into()),
-			return_url: "https://app.invalid/done".into(),
-			locale: None,
-		},
-	)
-	.await
-	.unwrap_err();
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(
+			&ctx(),
+			&d.uid,
+			StartRequest {
+				provider: "stub".into(),
+				request_id: Some("req-closed".into()),
+				return_url: "https://app.invalid/done".into(),
+				locale: None,
+			},
+		)
+		.await
+		.unwrap_err();
 	assert!(matches!(err, Error::Coded { code: "E-INV-SELLER-CLOSED", .. }), "{err:?}");
 
 	assert!(seen.lock().unwrap().is_none(), "the gateway was called");
@@ -953,7 +969,11 @@ async fn hand_allocating_a_transfer_draft_does_not_lock_it() {
 			currency: CurrencyCode::huf(),
 		}],
 	};
-	let err = allocate::manual(&app, &ctx(), entry).await.unwrap_err();
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(&ctx(), entry)
+		.await
+		.unwrap_err();
 	assert!(matches!(err, Error::Coded { code: "E-INV-EMPTY", .. }), "{err:?}");
 	assert_eq!(store.invoice_by_id(d.id).await.unwrap().unwrap().status, InvoiceStatus::Draft);
 }
@@ -967,14 +987,22 @@ async fn payments_are_readable_back_from_the_invoice() {
 	let inv = issued(&app, &invoices, &store).await;
 	let payment = start_payment(&app, &inv).await;
 
-	let found = allocate::for_invoice(&app, &ctx(), &inv.uid).await.unwrap();
+	let found = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.for_invoice(&ctx(), &inv.uid)
+		.await
+		.unwrap();
 	assert_eq!(found.len(), 1);
 	assert_eq!(found[0].id, payment.id);
 	assert_eq!(found[0].redirect_url.as_deref(), Some("https://stub.invalid/pay"));
 
 	// Another org's invoice is absent, never forbidden.
 	let other = Ctx::system("test").with_org(2);
-	let err = allocate::for_invoice(&app, &other, &inv.uid).await.unwrap_err();
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.for_invoice(&other, &inv.uid)
+		.await
+		.unwrap_err();
 	assert!(matches!(err, Error::NotFound), "{err:?}");
 }
 
@@ -1002,7 +1030,11 @@ async fn a_non_member_cannot_start_a_payment() {
 	let as_account =
 		|id| Ctx { actor: mintworks_core::ctx::Actor::User { account_id: id }, ..ctx() };
 
-	let err = allocate::start(&app, &as_account(2), &inv.uid, req()).await.unwrap_err();
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(&as_account(2), &inv.uid, req())
+		.await
+		.unwrap_err();
 	assert!(matches!(err, Error::Coded { code: "E-AUTH-FORBIDDEN", .. }), "{err:?}");
 
 	// A plain MEMBER of the buyer org is enough: paying is not an administrative act.
@@ -1014,7 +1046,11 @@ async fn a_non_member_cannot_start_a_payment() {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
-	allocate::start(&app, &as_account(2), &inv.uid, req()).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(&as_account(2), &inv.uid, req())
+		.await
+		.unwrap();
 }
 
 /// `payments.request_id` is UNIQUE, so a retried start answers with the payment it already
@@ -1031,20 +1067,40 @@ async fn a_retried_start_reuses_the_payment() {
 		return_url: "https://app.invalid/done".into(),
 		locale: None,
 	};
-	let (first, url) = allocate::start(&app, &ctx(), &inv.uid, req()).await.unwrap();
+	let (first, url) = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(&ctx(), &inv.uid, req())
+		.await
+		.unwrap();
 	assert!(url.is_some());
-	let (again, retry_url) = allocate::start(&app, &ctx(), &inv.uid, req()).await.unwrap();
+	let (again, retry_url) = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(&ctx(), &inv.uid, req())
+		.await
+		.unwrap();
 	assert_eq!(again.id, first.id);
 	// A retry answering with no URL leaves a customer who went back on a draft with nothing
 	// to click.
 	assert_eq!(retry_url, url, "the stored redirect, so the payment can be resumed");
 
 	// An unregistered gateway is the caller's mistake, not a 404 on the invoice.
-	let err =
-		allocate::start(&app, &ctx(), &inv.uid, StartRequest { provider: "nope".into(), ..req() })
-			.await
-			.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-PROVIDER", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(&ctx(), &inv.uid, StartRequest { provider: "nope".into(), ..req() })
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-PROVIDER", .. }), "{err:?}");
+
+	// Once that payment paid the invoice, a retry still answers it, not E-BILLING-NOT-PAYABLE.
+	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
+	let paid = store.invoice_by_id(inv.id).await.unwrap().unwrap();
+	assert_eq!(paid.status, InvoiceStatus::Paid);
+	let (settled, _) = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(&ctx(), &inv.uid, req())
+		.await
+		.unwrap();
+	assert_eq!(settled.id, first.id);
 }
 
 /// A stored card recurrence pays a draft payer-absent: it issues and settles it, and a
@@ -1056,7 +1112,12 @@ async fn a_recurring_charge_settles_a_draft_and_is_idempotent() {
 	let inv = draft(&invoices).await;
 	let charge = |uid: InvoiceId| {
 		let app = app.clone();
-		async move { allocate::charge_recurring(&app, &ctx(), &uid, "stub", "tok", "rec-a").await }
+		async move {
+			mintworks_billing::Billing::from_app(&app)
+				.unwrap()
+				.charge_recurring(&ctx(), &uid, "stub", "tok", "rec-a")
+				.await
+		}
 	};
 
 	let first = charge(inv.uid.clone()).await.unwrap();
@@ -1068,7 +1129,7 @@ async fn a_recurring_charge_settles_a_draft_and_is_idempotent() {
 
 	let other = draft(&invoices).await;
 	let err = charge(other.uid.clone()).await.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-NOT-PAYABLE", .. }), "{err:?}");
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-NOT-PAYABLE", .. }), "{err:?}");
 }
 
 #[tokio::test]
@@ -1077,10 +1138,28 @@ async fn a_recurring_charge_refuses_a_user_caller() {
 	let (app, invoices, _store) = service(&db, PaymentState::Succeeded).await;
 	let inv = draft(&invoices).await;
 	let user = ctx().as_user(1);
-	let err = allocate::charge_recurring(&app, &user, &inv.uid, "stub", "tok", "rec-u")
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.charge_recurring(&user, &inv.uid, "stub", "tok", "rec-u")
 		.await
 		.unwrap_err();
 	assert!(matches!(err, Error::Coded { code: "E-AUTH-FORBIDDEN", .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn the_framework_only_billing_methods_refuse_a_user_caller() {
+	let db = TmpDb::new("framework-only-user");
+	let (app, invoices, _store) = service(&db, PaymentState::Succeeded).await;
+	let d = draft(&invoices).await;
+	let payment = start_payment(&app, &d).await;
+	let billing = mintworks_billing::Billing::from_app(&app).unwrap();
+	let user = ctx().as_user(1);
+	let forbidden = |err: Error| matches!(err, Error::Coded { code: "E-AUTH-FORBIDDEN", .. });
+	assert!(forbidden(billing.sweep(&user).await.unwrap_err()));
+	assert!(forbidden(billing.aging(&user, None, 10).await.unwrap_err()));
+	assert!(forbidden(billing.refresh(&user, &payment).await.unwrap_err()));
+	let err = billing.apply_state(&user, &payment, PaymentState::Succeeded).await.unwrap_err();
+	assert!(forbidden(err));
 }
 
 /// A sandbox gateway cannot POST to a developer's `localhost`, so no callback ever arrives.
@@ -1093,7 +1172,11 @@ async fn a_returning_payer_settles_a_draft_with_no_callback() {
 	let payment = start_payment(&app, &d).await;
 
 	// No `ping`: the gateway never reached us.
-	let rows = allocate::refresh_invoice(&app, &ctx(), &d.uid).await.unwrap();
+	let rows = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refresh_invoice(&ctx(), &d.uid)
+		.await
+		.unwrap();
 	assert_eq!(rows.len(), 1);
 	assert_eq!(rows[0].status, PaymentState::Succeeded);
 
@@ -1120,12 +1203,20 @@ async fn reading_the_invoice_does_not_ask_the_gateway() {
 	let d = draft(&invoices).await;
 	start_payment(&app, &d).await;
 
-	let rows = allocate::for_invoice(&app, &ctx(), &d.uid).await.unwrap();
+	let rows = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.for_invoice(&ctx(), &d.uid)
+		.await
+		.unwrap();
 	assert_eq!(rows.len(), 1);
 	assert_eq!(rows[0].status, PaymentState::Pending, "the read settled the payment");
 	assert!(asked.lock().unwrap().is_empty(), "a poll called the gateway");
 
-	let rows = allocate::refresh_invoice(&app, &ctx(), &d.uid).await.unwrap();
+	let rows = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refresh_invoice(&ctx(), &d.uid)
+		.await
+		.unwrap();
 	assert_eq!(rows[0].status, PaymentState::Succeeded);
 	assert_eq!(asked.lock().unwrap().len(), 1, "the return leg asks once per live row");
 }
@@ -1142,7 +1233,11 @@ async fn a_throttled_gateway_leaves_the_payment_read_answering_the_stored_row() 
 	let payment = start_payment(&app, &d).await;
 	*failure.lock().unwrap() = Some(Retry::Backoff);
 
-	let read = allocate::payment(&app, &ctx(), &payment.uid).await.unwrap();
+	let read = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.payment(&ctx(), &payment.uid)
+		.await
+		.unwrap();
 	assert_eq!(read.status, PaymentState::Pending, "the stored row is what renders");
 }
 
@@ -1167,7 +1262,11 @@ async fn a_started_payment_locks_the_draft_and_a_dead_one_releases_it() {
 			"{label}"
 		);
 
-		allocate::apply_state(&app, &payment, dead).await.unwrap();
+		mintworks_billing::Billing::from_app(&app)
+			.unwrap()
+			.apply_state(&mintworks_core::ctx::Ctx::system("test"), &payment, dead)
+			.await
+			.unwrap();
 		let inv = store.invoice_by_id(d.id).await.unwrap().unwrap();
 		assert_eq!(inv.status, InvoiceStatus::Draft, "{label}");
 		assert!(inv.number.is_none(), "{label}: no number was spent");
@@ -1179,7 +1278,11 @@ async fn a_started_payment_locks_the_draft_and_a_dead_one_releases_it() {
 	let inv = issued(&app, &invoices, &store).await;
 	let payment = start_payment(&app, &inv).await;
 	assert_eq!(store.invoice_by_id(inv.id).await.unwrap().unwrap().status, InvoiceStatus::Issued);
-	allocate::apply_state(&app, &payment, PaymentState::Failed).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &payment, PaymentState::Failed)
+		.await
+		.unwrap();
 	assert_eq!(store.invoice_by_id(inv.id).await.unwrap().unwrap().status, InvoiceStatus::Issued);
 }
 
@@ -1193,7 +1296,11 @@ async fn a_terminal_payment_is_not_re_asked() {
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
 
 	let before = billing_store(&app).unwrap().payment(payment.id).await.unwrap().unwrap();
-	allocate::refresh_invoice(&app, &ctx(), &inv.uid).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refresh_invoice(&ctx(), &inv.uid)
+		.await
+		.unwrap();
 
 	let after = billing_store(&app).unwrap().payment(payment.id).await.unwrap().unwrap();
 	assert_eq!(after.status, PaymentState::Succeeded);
@@ -1267,19 +1374,20 @@ async fn another_orgs_request_id_discloses_nothing() {
 	let (app, invoices, store) = service(&db, PaymentState::Pending).await;
 	let mine = issued(&app, &invoices, &store).await;
 
-	let (first, _) = allocate::start(
-		&app,
-		&ctx(),
-		&mine.uid,
-		StartRequest {
-			provider: "stub".into(),
-			request_id: Some("req-shared".into()),
-			return_url: "https://app.invalid/done".into(),
-			locale: None,
-		},
-	)
-	.await
-	.unwrap();
+	let (first, _) = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(
+			&ctx(),
+			&mine.uid,
+			StartRequest {
+				provider: "stub".into(),
+				request_id: Some("req-shared".into()),
+				return_url: "https://app.invalid/done".into(),
+				locale: None,
+			},
+		)
+		.await
+		.unwrap();
 
 	// A second org, with its own default billing party and its own issued invoice.
 	sqlx::query(
@@ -1334,19 +1442,20 @@ async fn another_orgs_request_id_discloses_nothing() {
 
 	// `UNIQUE (org_id, request_id)`, so org B's own `"req-shared"` is its own payment —
 	// a global key gave B a permanent conflict on a key it had never used, and a probe for A's.
-	let (theirs_payment, _) = allocate::start(
-		&app,
-		&other_ctx,
-		&theirs.uid,
-		StartRequest {
-			provider: "stub".into(),
-			request_id: Some("req-shared".into()),
-			return_url: "https://app.invalid/done".into(),
-			locale: None,
-		},
-	)
-	.await
-	.unwrap();
+	let (theirs_payment, _) = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(
+			&other_ctx,
+			&theirs.uid,
+			StartRequest {
+				provider: "stub".into(),
+				request_id: Some("req-shared".into()),
+				return_url: "https://app.invalid/done".into(),
+				locale: None,
+			},
+		)
+		.await
+		.unwrap();
 	assert_ne!(theirs_payment.id, first.id, "a separate payment, not org 1's");
 	assert_eq!(theirs_payment.org_id, 2);
 
@@ -1372,19 +1481,20 @@ async fn another_orgs_request_id_discloses_nothing() {
 	);
 
 	// The same org twice is still a conflict: that is what makes the start idempotent.
-	let err = allocate::start(
-		&app,
-		&other_ctx,
-		&theirs.uid,
-		StartRequest {
-			provider: "stub".into(),
-			request_id: Some("req-shared".into()),
-			return_url: "https://app.invalid/done".into(),
-			locale: None,
-		},
-	)
-	.await
-	.unwrap();
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(
+			&other_ctx,
+			&theirs.uid,
+			StartRequest {
+				provider: "stub".into(),
+				request_id: Some("req-shared".into()),
+				return_url: "https://app.invalid/done".into(),
+				locale: None,
+			},
+		)
+		.await
+		.unwrap();
 	assert_eq!(err.0.id, theirs_payment.id, "the retry finds the payment it already made");
 }
 
@@ -1409,11 +1519,19 @@ async fn a_request_id_belongs_to_one_invoice() {
 		)
 	};
 	let (uid, r) = req(&first.uid);
-	allocate::start(&app, &ctx(), &uid, r).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(&ctx(), &uid, r)
+		.await
+		.unwrap();
 
 	let (uid, r) = req(&second.uid);
-	let err = allocate::start(&app, &ctx(), &uid, r).await.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-NOT-PAYABLE", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(&ctx(), &uid, r)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-NOT-PAYABLE", .. }), "{err:?}");
 }
 
 /// The gateway sends the payer wherever `returnUrl` points, so a checkout naming a foreign one
@@ -1424,37 +1542,39 @@ async fn a_foreign_return_url_is_refused() {
 	let (app, invoices, store) = service(&db, PaymentState::Pending).await;
 	let inv = issued(&app, &invoices, &store).await;
 
-	let err = allocate::start(
-		&app,
-		&ctx(),
-		&inv.uid,
-		StartRequest {
-			provider: "stub".into(),
-			request_id: None,
-			return_url: "https://evil.example/".into(),
-			locale: None,
-		},
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-RETURN-URL", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(
+			&ctx(),
+			&inv.uid,
+			StartRequest {
+				provider: "stub".into(),
+				request_id: None,
+				return_url: "https://evil.example/".into(),
+				locale: None,
+			},
+		)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-RETURN-URL", .. }), "{err:?}");
 
 	// A bare `starts_with` passes this, and the gateway sends the payer there after they
 	// have paid.
-	let err = allocate::start(
-		&app,
-		&ctx(),
-		&inv.uid,
-		StartRequest {
-			provider: "stub".into(),
-			request_id: None,
-			return_url: "https://app.invalid.evil.example/".into(),
-			locale: None,
-		},
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-RETURN-URL", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(
+			&ctx(),
+			&inv.uid,
+			StartRequest {
+				provider: "stub".into(),
+				request_id: None,
+				return_url: "https://app.invalid.evil.example/".into(),
+				locale: None,
+			},
+		)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-RETURN-URL", .. }), "{err:?}");
 
 	// Refused before the row, so no `payments` row owns a `request_id` on its way out.
 	assert!(
@@ -1509,25 +1629,26 @@ async fn a_payment_that_never_arrived_cannot_be_allocated() {
 	let payment = start_payment(&app, &inv).await;
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
 
-	let err = allocate::allocate(
-		&app,
-		&ctx(),
-		&payment.uid,
-		&Allocation {
-			invoice_uid: inv.uid.clone(),
-			amount: Money(GROSS),
-			currency: CurrencyCode::huf(),
-		},
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-STATE", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(
+			&ctx(),
+			&payment.uid,
+			&Allocation {
+				invoice_uid: inv.uid.clone(),
+				amount: Money(GROSS),
+				currency: CurrencyCode::huf(),
+			},
+		)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-STATE", .. }), "{err:?}");
 	let untouched = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!(untouched.status, InvoiceStatus::Issued);
 	assert_eq!(untouched.paid_amount, Money::ZERO);
 }
 
-/// The correction `E-PAY-ALREADY-ALLOCATED`'s own message instructs an operator to make. There
+/// The correction `E-BILLING-ALREADY-ALLOCATED`'s own message instructs an operator to make. There
 /// is no delete route, so without this a mis-allocation was uncorrectable — and the block had no
 /// floor, so a negative against an invoice with no allocation drove `paid_amount` below zero.
 #[tokio::test]
@@ -1536,44 +1657,46 @@ async fn a_negative_allocation_reverses_a_settlement() {
 	let (app, invoices, store) = service(&db, PaymentState::Succeeded).await;
 	let inv = issued(&app, &invoices, &store).await;
 
-	let payment = allocate::manual(
-		&app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "TRANSFER".into(),
-			// Twice the invoice, so the `E-PAY-ALLOC-EXCEEDS` ceiling is never what answers a
-			// second positive allocation — the duplicate check is what does.
-			amount: Money(GROSS * 2),
-			currency: inv.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: None,
-			note: None,
-			allocations: vec![Allocation {
-				invoice_uid: inv.uid.clone(),
-				amount: Money(GROSS),
-				currency: CurrencyCode::huf(),
-			}],
-		},
-	)
-	.await
-	.unwrap();
+	let payment = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "TRANSFER".into(),
+				// Twice the invoice, so the `E-BILLING-ALLOC-EXCEEDS` ceiling is never what answers a
+				// second positive allocation — the duplicate check is what does.
+				amount: Money(GROSS * 2),
+				currency: inv.currency.clone(),
+				received_at: Timestamp::now(),
+				ext_ref: None,
+				note: None,
+				allocations: vec![Allocation {
+					invoice_uid: inv.uid.clone(),
+					amount: Money(GROSS),
+					currency: CurrencyCode::huf(),
+				}],
+			},
+		)
+		.await
+		.unwrap();
 	assert_eq!(store.invoice_by_id(inv.id).await.unwrap().unwrap().status, InvoiceStatus::Paid);
 
 	// The conflict the reversal exists to let an operator correct.
-	let err = allocate::allocate(
-		&app,
-		&ctx(),
-		&payment.uid,
-		&Allocation {
-			invoice_uid: inv.uid.clone(),
-			amount: Money(1),
-			currency: CurrencyCode::huf(),
-		},
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-ALREADY-ALLOCATED", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(
+			&ctx(),
+			&payment.uid,
+			&Allocation {
+				invoice_uid: inv.uid.clone(),
+				amount: Money(1),
+				currency: CurrencyCode::huf(),
+			},
+		)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-ALREADY-ALLOCATED", .. }), "{err:?}");
 
 	let alloc = |amount: i64| Allocation {
 		invoice_uid: inv.uid.clone(),
@@ -1582,23 +1705,37 @@ async fn a_negative_allocation_reverses_a_settlement() {
 	};
 
 	// Zero is the link row's own amount, so it is never a correction anybody meant to make.
-	let err = allocate::allocate(&app, &ctx(), &payment.uid, &alloc(0)).await.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-AMOUNT", .. }), "{err:?}");
-
-	// More than this payment put on the invoice is refused, so the sum cannot go negative.
-	let err = allocate::allocate(&app, &ctx(), &payment.uid, &alloc(-GROSS - 1))
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(&ctx(), &payment.uid, &alloc(0))
 		.await
 		.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-ALLOC-EXCEEDS", .. }), "{err:?}");
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-AMOUNT", .. }), "{err:?}");
 
-	allocate::allocate(&app, &ctx(), &payment.uid, &alloc(-GROSS)).await.unwrap();
+	// More than this payment put on the invoice is refused, so the sum cannot go negative.
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(&ctx(), &payment.uid, &alloc(-GROSS - 1))
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-ALLOC-EXCEEDS", .. }), "{err:?}");
+
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(&ctx(), &payment.uid, &alloc(-GROSS))
+		.await
+		.unwrap();
 	let back = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!(back.paid_amount, Money::ZERO);
 	assert!(back.paid_at.is_none());
 	assert_eq!(back.status, InvoiceStatus::Issued, "the status walks back with the sum");
 
 	// And now it is unallocated again, so a positive one is legal a second time.
-	allocate::allocate(&app, &ctx(), &payment.uid, &alloc(GROSS)).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(&ctx(), &payment.uid, &alloc(GROSS))
+		.await
+		.unwrap();
 	assert_eq!(store.invoice_by_id(inv.id).await.unwrap().unwrap().status, InvoiceStatus::Paid);
 }
 
@@ -1612,7 +1749,9 @@ async fn a_manual_transfer_survives_a_later_allocation_and_refund() {
 	let today = mintworks_invoice::date_of(Timestamp::now()).unwrap();
 	let half = Money(GROSS / 2);
 
-	allocate::record_transfer(&app, &ctx(), &inv.uid, Some(half), &today, None)
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.record_transfer(&ctx(), &inv.uid, Some(half), &today, None)
 		.await
 		.unwrap();
 	let payment = start_payment(&app, &inv).await;
@@ -1620,7 +1759,11 @@ async fn a_manual_transfer_survives_a_later_allocation_and_refund() {
 	let paid = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!((paid.status, paid.paid_amount), (InvoiceStatus::Paid, Money(GROSS)));
 
-	mintworks_billing::refund(&app, &ctx(), &payment.uid, None, None).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, None, None)
+		.await
+		.unwrap();
 	let back = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!((back.status, back.paid_amount), (InvoiceStatus::Issued, half));
 }
@@ -1637,9 +1780,10 @@ async fn two_concurrent_transfers_both_count() {
 	let (a, b) = (Money(GROSS / 2), Money(GROSS - GROSS / 2));
 	let c = ctx();
 
+	let bill = mintworks_billing::Billing::from_app(&app).unwrap();
 	let (ra, rb) = tokio::join!(
-		allocate::record_transfer(&app, &c, &inv.uid, Some(a), &today, None),
-		allocate::record_transfer(&app, &c, &inv.uid, Some(b), &today, None),
+		bill.record_transfer(&c, &inv.uid, Some(a), &today, None),
+		bill.record_transfer(&c, &inv.uid, Some(b), &today, None),
 	);
 	ra.unwrap();
 	rb.unwrap();
@@ -1649,19 +1793,34 @@ async fn two_concurrent_transfers_both_count() {
 
 	let code = |r: ClResult<mintworks_billing::Payment>| r.unwrap_err().parts().1.to_owned();
 	assert_eq!(
-		code(allocate::record_transfer(&app, &c, &inv.uid, None, &today, None).await),
-		"E-PAY-AMOUNT"
+		code(
+			mintworks_billing::Billing::from_app(&app)
+				.unwrap()
+				.record_transfer(&c, &inv.uid, None, &today, None)
+				.await
+		),
+		"E-BILLING-AMOUNT"
 	);
 	let other = issued(&app, &invoices, &store).await;
 	let later = mintworks_invoice::date_of(Timestamp(Timestamp::now().0 + 2 * 86_400)).unwrap();
 	assert_eq!(
-		code(allocate::record_transfer(&app, &c, &other.uid, None, &later, None).await),
-		"E-PAY-FUTURE"
+		code(
+			mintworks_billing::Billing::from_app(&app)
+				.unwrap()
+				.record_transfer(&c, &other.uid, None, &later, None)
+				.await
+		),
+		"E-BILLING-FUTURE"
 	);
 	let st = invoices.storno(&c, other.uid.as_str(), "t").await.unwrap();
 	assert_eq!(
-		code(allocate::record_transfer(&app, &c, &st.uid, None, &today, None).await),
-		"E-PAY-NOT-PAYABLE"
+		code(
+			mintworks_billing::Billing::from_app(&app)
+				.unwrap()
+				.record_transfer(&c, &st.uid, None, &today, None)
+				.await
+		),
+		"E-BILLING-NOT-PAYABLE"
 	);
 }
 
@@ -1682,14 +1841,18 @@ async fn two_concurrent_full_transfers_pay_once() {
 	let today = mintworks_invoice::date_of(Timestamp::now()).unwrap();
 	let c = ctx();
 
+	let bill = mintworks_billing::Billing::from_app(&app).unwrap();
 	let (ra, rb) = tokio::join!(
-		allocate::record_transfer(&app, &c, &inv.uid, None, &today, None),
-		allocate::record_transfer(&app, &c, &inv.uid, None, &today, None),
+		bill.record_transfer(&c, &inv.uid, None, &today, None),
+		bill.record_transfer(&c, &inv.uid, None, &today, None),
 	);
 	let errs: Vec<_> = [ra, rb].into_iter().filter_map(Result::err).collect();
 	assert_eq!(errs.len(), 1, "{errs:?}");
 	// Refused in `settle` when both read before either committed, up front otherwise.
-	assert!(matches!(errs[0].parts().1, "E-PAY-ALLOC-EXCEEDS" | "E-PAY-AMOUNT"), "{errs:?}");
+	assert!(
+		matches!(errs[0].parts().1, "E-BILLING-ALLOC-EXCEEDS" | "E-BILLING-AMOUNT"),
+		"{errs:?}"
+	);
 	let paid = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!(paid.paid_amount, Money(GROSS));
 	assert_eq!(payment_count(&store).await, 1, "a refused transfer left a payment behind");
@@ -1705,10 +1868,14 @@ async fn a_retried_transfer_is_recorded_once() {
 	let today = mintworks_invoice::date_of(Timestamp::now()).unwrap();
 	let c = ctx();
 
-	let first = allocate::record_transfer(&app, &c, &inv.uid, None, &today, Some("rt-1"))
+	let first = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.record_transfer(&c, &inv.uid, None, &today, Some("rt-1"))
 		.await
 		.unwrap();
-	let again = allocate::record_transfer(&app, &c, &inv.uid, None, &today, Some("rt-1"))
+	let again = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.record_transfer(&c, &inv.uid, None, &today, Some("rt-1"))
 		.await
 		.unwrap();
 	assert_eq!(first.uid, again.uid);
@@ -1716,7 +1883,9 @@ async fn a_retried_transfer_is_recorded_once() {
 	assert_eq!(store.invoice_by_id(inv.id).await.unwrap().unwrap().paid_amount, Money(GROSS));
 
 	let other = issued(&app, &invoices, &store).await;
-	let err = allocate::record_transfer(&app, &c, &other.uid, None, &today, Some("rt-1"))
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.record_transfer(&c, &other.uid, None, &today, Some("rt-1"))
 		.await
 		.unwrap_err();
 	assert_eq!(err.parts().1, "E-CORE-CONFLICT", "{err:?}");
@@ -1732,7 +1901,9 @@ async fn a_full_refund_walks_the_invoice_back() {
 	let payment = start_payment(&app, &inv).await;
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
 
-	let back = mintworks_billing::refund(&app, &ctx(), &payment.uid, None, Some("goodwill".into()))
+	let back = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, None, Some("goodwill".into()))
 		.await
 		.unwrap();
 	assert_eq!(back.status, PaymentState::Refunded);
@@ -1772,7 +1943,11 @@ async fn settled_and_refunded_events_name_the_payers_org() {
 	let inv = issued(&app, &invoices, &store).await;
 	let payment = start_payment(&app, &inv).await;
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
-	mintworks_billing::refund(&app, &ctx(), &payment.uid, None, None).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, None, None)
+		.await
+		.unwrap();
 
 	for want in ["billing.payment_settled", "billing.payment_refunded"] {
 		let (kind, org, json) = rx.recv().await.unwrap();
@@ -1800,7 +1975,9 @@ async fn a_second_partial_refund_reports_the_first_as_refunded_before() {
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
 	let part = Some((Money(100), inv.currency.clone()));
 	for _ in 0..2 {
-		mintworks_billing::refund(&app, &ctx(), &payment.uid, part.clone(), None)
+		mintworks_billing::Billing::from_app(&app)
+			.unwrap()
+			.refund(&ctx(), &payment.uid, part.clone(), None)
 			.await
 			.unwrap();
 	}
@@ -1830,7 +2007,13 @@ async fn a_failed_org_read_settles_and_refunds_nothing() {
 	fail.store(false, Ordering::SeqCst);
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
 	fail.store(true, Ordering::SeqCst);
-	assert!(mintworks_billing::refund(&app, &ctx(), &payment.uid, None, None).await.is_err());
+	assert!(
+		mintworks_billing::Billing::from_app(&app)
+			.unwrap()
+			.refund(&ctx(), &payment.uid, None, None)
+			.await
+			.is_err()
+	);
 	let p = bstore.payment_by_uid(None, &payment.uid).await.unwrap().unwrap();
 	assert_eq!(p.refunded_amount, Money::ZERO);
 	assert!(keys.lock().unwrap().is_empty(), "no payout");
@@ -1845,51 +2028,44 @@ async fn refunding_an_overpayment_leaves_the_invoice_settled() {
 	let (app, invoices, store) = service(&db, PaymentState::Succeeded).await;
 	let inv = issued(&app, &invoices, &store).await;
 
-	let payment = allocate::manual(
-		&app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "TRANSFER".into(),
-			amount: Money(GROSS * 2),
-			currency: inv.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: None,
-			note: None,
-			allocations: vec![Allocation {
-				invoice_uid: inv.uid.clone(),
-				amount: Money(GROSS),
-				currency: CurrencyCode::huf(),
-			}],
-		},
-	)
-	.await
-	.unwrap();
+	let payment = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "TRANSFER".into(),
+				amount: Money(GROSS * 2),
+				currency: inv.currency.clone(),
+				received_at: Timestamp::now(),
+				ext_ref: None,
+				note: None,
+				allocations: vec![Allocation {
+					invoice_uid: inv.uid.clone(),
+					amount: Money(GROSS),
+					currency: CurrencyCode::huf(),
+				}],
+			},
+		)
+		.await
+		.unwrap();
 
-	let back = mintworks_billing::refund(
-		&app,
-		&ctx(),
-		&payment.uid,
-		Some((Money(GROSS), CurrencyCode::huf())),
-		None,
-	)
-	.await
-	.unwrap();
+	let back = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, Some((Money(GROSS), CurrencyCode::huf())), None)
+		.await
+		.unwrap();
 	assert_eq!(back.refunded_amount, Money(GROSS));
 	let still = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!(still.status, InvoiceStatus::Paid);
 	assert_eq!(still.paid_amount, Money(GROSS), "only the overpayment went back");
 
 	// The remainder has nowhere else to come from, so now the allocation reverses.
-	mintworks_billing::refund(
-		&app,
-		&ctx(),
-		&payment.uid,
-		Some((Money(GROSS), CurrencyCode::huf())),
-		None,
-	)
-	.await
-	.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, Some((Money(GROSS), CurrencyCode::huf())), None)
+		.await
+		.unwrap();
 	let walked = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!(walked.status, InvoiceStatus::Issued);
 	assert_eq!(walked.paid_amount, Money::ZERO, "never negative");
@@ -1905,50 +2081,48 @@ async fn refunded_money_cannot_be_allocated_again() {
 	let a = issued(&app, &invoices, &store).await;
 	let b = issued(&app, &invoices, &store).await;
 
-	let payment = allocate::manual(
-		&app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "TRANSFER".into(),
-			amount: Money(GROSS),
-			currency: a.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: None,
-			note: None,
-			allocations: vec![Allocation {
-				invoice_uid: a.uid.clone(),
+	let payment = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "TRANSFER".into(),
 				amount: Money(GROSS),
+				currency: a.currency.clone(),
+				received_at: Timestamp::now(),
+				ext_ref: None,
+				note: None,
+				allocations: vec![Allocation {
+					invoice_uid: a.uid.clone(),
+					amount: Money(GROSS),
+					currency: CurrencyCode::huf(),
+				}],
+			},
+		)
+		.await
+		.unwrap();
+
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, Some((Money(GROSS / 2), CurrencyCode::huf())), None)
+		.await
+		.unwrap();
+
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(
+			&ctx(),
+			&payment.uid,
+			&Allocation {
+				invoice_uid: b.uid.clone(),
+				amount: Money(GROSS / 2),
 				currency: CurrencyCode::huf(),
-			}],
-		},
-	)
-	.await
-	.unwrap();
-
-	mintworks_billing::refund(
-		&app,
-		&ctx(),
-		&payment.uid,
-		Some((Money(GROSS / 2), CurrencyCode::huf())),
-		None,
-	)
-	.await
-	.unwrap();
-
-	let err = allocate::allocate(
-		&app,
-		&ctx(),
-		&payment.uid,
-		&Allocation {
-			invoice_uid: b.uid.clone(),
-			amount: Money(GROSS / 2),
-			currency: CurrencyCode::huf(),
-		},
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-ALLOC-EXCEEDS", .. }), "{err:?}");
+			},
+		)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-ALLOC-EXCEEDS", .. }), "{err:?}");
 	assert_eq!(store.invoice_by_id(b.id).await.unwrap().unwrap().paid_amount, Money::ZERO);
 }
 
@@ -1962,15 +2136,11 @@ async fn a_partial_refund_leaves_the_status_alone() {
 	let payment = start_payment(&app, &inv).await;
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
 
-	let back = mintworks_billing::refund(
-		&app,
-		&ctx(),
-		&payment.uid,
-		Some((Money(1_000), CurrencyCode::huf())),
-		None,
-	)
-	.await
-	.unwrap();
+	let back = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, Some((Money(1_000), CurrencyCode::huf())), None)
+		.await
+		.unwrap();
 	assert_eq!(back.status, PaymentState::Succeeded);
 	assert_eq!(back.refunded_amount, Money(1_000));
 	assert_eq!(
@@ -1990,34 +2160,28 @@ async fn a_refund_that_cannot_be_made_is_refused() {
 	let payment = start_payment(&app, &inv).await;
 
 	// Still `PENDING`: no callback has landed, so there is nothing to give back.
-	let err = mintworks_billing::refund(&app, &ctx(), &payment.uid, None, None)
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, None, None)
 		.await
 		.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-STATE", .. }), "{err:?}");
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-STATE", .. }), "{err:?}");
 
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
 
-	let err = mintworks_billing::refund(
-		&app,
-		&ctx(),
-		&payment.uid,
-		Some((Money(GROSS + 1), CurrencyCode::huf())),
-		None,
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-AMOUNT", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, Some((Money(GROSS + 1), CurrencyCode::huf())), None)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-AMOUNT", .. }), "{err:?}");
 
-	let err = mintworks_billing::refund(
-		&app,
-		&ctx(),
-		&payment.uid,
-		Some((Money(1_000), CurrencyCode::huf())),
-		None,
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-CAPABILITY", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, Some((Money(1_000), CurrencyCode::huf())), None)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-CAPABILITY", .. }), "{err:?}");
 
 	// Nothing was written by any of the three.
 	assert_eq!(
@@ -2051,9 +2215,17 @@ async fn the_dunning_sweep_mails_each_step_once() {
 			.unwrap()
 	};
 
-	mintworks_billing::dunning::sweep(&app).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.sweep(&mintworks_core::ctx::Ctx::system("test"))
+		.await
+		.unwrap();
 	assert_eq!(queued().await, 1);
-	mintworks_billing::dunning::sweep(&app).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.sweep(&mintworks_core::ctx::Ctx::system("test"))
+		.await
+		.unwrap();
 	assert_eq!(queued().await, 1, "the dedup_key is the record that this step went out");
 
 	let key: String = sqlx::query_scalar("SELECT dedup_key FROM jobs WHERE kind = 'SEND_EMAIL'")
@@ -2084,7 +2256,11 @@ async fn the_dunning_sweep_mails_each_step_once() {
 
 	// An empty schedule disables dunning outright, which is what `settings.rs` documents.
 	app.settings.set("dunning.schedule_days", "", None).await.unwrap();
-	mintworks_billing::dunning::sweep(&app).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.sweep(&mintworks_core::ctx::Ctx::system("test"))
+		.await
+		.unwrap();
 	assert_eq!(queued().await, 1);
 }
 
@@ -2108,18 +2284,23 @@ async fn unallocated_money_raises_an_alert() {
 		allocations,
 	};
 
-	let settled = allocate::manual(
-		&app,
-		&ctx(),
-		entry(vec![Allocation {
-			invoice_uid: inv.uid.clone(),
-			amount: Money(GROSS),
-			currency: CurrencyCode::huf(),
-		}]),
-	)
-	.await
-	.unwrap();
-	let loose = allocate::manual(&app, &ctx(), entry(Vec::new())).await.unwrap();
+	let settled = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			entry(vec![Allocation {
+				invoice_uid: inv.uid.clone(),
+				amount: Money(GROSS),
+				currency: CurrencyCode::huf(),
+			}]),
+		)
+		.await
+		.unwrap();
+	let loose = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(&ctx(), entry(Vec::new()))
+		.await
+		.unwrap();
 
 	// Inside the 48 h window, so neither is old enough yet.
 	assert!(mintworks_billing::alerts(app.clone()).await.unwrap().is_empty());
@@ -2136,7 +2317,7 @@ async fn unallocated_money_raises_an_alert() {
 
 	let alerts = mintworks_billing::alerts(app.clone()).await.unwrap();
 	assert_eq!(alerts.len(), 1);
-	assert_eq!(alerts[0].code, "A-PAY-UNALLOCATED");
+	assert_eq!(alerts[0].code, "A-BILLING-UNALLOCATED");
 	assert_eq!(alerts[0].count, 1, "the settled one is covered by its allocation");
 	assert!(alerts[0].since.is_some());
 }
@@ -2238,7 +2419,9 @@ async fn a_partial_that_later_succeeds_settles() {
 	let row = bstore.payment(payment.id).await.unwrap().unwrap();
 	assert_eq!(row.status, PaymentState::PartiallySucceeded);
 
-	mintworks_billing::apply_state(&app, &row, PaymentState::Succeeded)
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &row, PaymentState::Succeeded)
 		.await
 		.unwrap();
 
@@ -2283,26 +2466,27 @@ async fn a_part_paid_invoice_sends_a_balancing_item() {
 	let inv = issued(&app, &invoices, &store).await;
 
 	let part = Money(GROSS / 4);
-	allocate::manual(
-		&app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "TRANSFER".into(),
-			amount: part,
-			currency: inv.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: None,
-			note: None,
-			allocations: vec![Allocation {
-				invoice_uid: inv.uid.clone(),
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "TRANSFER".into(),
 				amount: part,
-				currency: CurrencyCode::huf(),
-			}],
-		},
-	)
-	.await
-	.unwrap();
+				currency: inv.currency.clone(),
+				received_at: Timestamp::now(),
+				ext_ref: None,
+				note: None,
+				allocations: vec![Allocation {
+					invoice_uid: inv.uid.clone(),
+					amount: part,
+					currency: CurrencyCode::huf(),
+				}],
+			},
+		)
+		.await
+		.unwrap();
 
 	// Rounded up to the whole forint, as every HUF charge is.
 	let remainder = Money(GROSS - part.0);
@@ -2329,52 +2513,55 @@ async fn an_allocation_cannot_exceed_the_invoice() {
 	let (app, invoices, store) = service(&db, PaymentState::Succeeded).await;
 	let inv = issued(&app, &invoices, &store).await;
 
-	let payment = allocate::manual(
-		&app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "TRANSFER".into(),
-			amount: Money(GROSS * 2),
-			currency: inv.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: None,
-			note: None,
-			allocations: Vec::new(),
-		},
-	)
-	.await
-	.unwrap();
+	let payment = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "TRANSFER".into(),
+				amount: Money(GROSS * 2),
+				currency: inv.currency.clone(),
+				received_at: Timestamp::now(),
+				ext_ref: None,
+				note: None,
+				allocations: Vec::new(),
+			},
+		)
+		.await
+		.unwrap();
 
-	let err = allocate::allocate(
-		&app,
-		&ctx(),
-		&payment.uid,
-		&Allocation {
-			invoice_uid: inv.uid.clone(),
-			amount: Money(GROSS * 2),
-			currency: CurrencyCode::huf(),
-		},
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-ALLOC-EXCEEDS", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(
+			&ctx(),
+			&payment.uid,
+			&Allocation {
+				invoice_uid: inv.uid.clone(),
+				amount: Money(GROSS * 2),
+				currency: CurrencyCode::huf(),
+			},
+		)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-ALLOC-EXCEEDS", .. }), "{err:?}");
 	assert_eq!(store.invoice_by_id(inv.id).await.unwrap().unwrap().paid_amount, Money::ZERO);
 
 	// One `price_round_step` of tolerance, which is what the HUF charge round-up needs: the
 	// surplus a card payment deliberately carries still has to be allocatable.
-	allocate::allocate(
-		&app,
-		&ctx(),
-		&payment.uid,
-		&Allocation {
-			invoice_uid: inv.uid.clone(),
-			amount: Money(GROSS + 70),
-			currency: CurrencyCode::huf(),
-		},
-	)
-	.await
-	.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(
+			&ctx(),
+			&payment.uid,
+			&Allocation {
+				invoice_uid: inv.uid.clone(),
+				amount: Money(GROSS + 70),
+				currency: CurrencyCode::huf(),
+			},
+		)
+		.await
+		.unwrap();
 	let paid = store.invoice_by_id(inv.id).await.unwrap().unwrap();
 	assert_eq!(paid.paid_amount, Money(GROSS + 70));
 	assert_eq!(paid.status, InvoiceStatus::Paid);
@@ -2391,26 +2578,23 @@ async fn a_mismatched_currency_is_refused() {
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
 
 	let eur = CurrencyCode::parse("EUR").unwrap();
-	let err = mintworks_billing::refund(
-		&app,
-		&ctx(),
-		&payment.uid,
-		Some((Money(1_000), eur.clone())),
-		None,
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-CURRENCY", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, Some((Money(1_000), eur.clone())), None)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-CURRENCY", .. }), "{err:?}");
 
-	let err = allocate::allocate(
-		&app,
-		&ctx(),
-		&payment.uid,
-		&Allocation { invoice_uid: inv.uid.clone(), amount: Money(1_000), currency: eur },
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-CURRENCY", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(
+			&ctx(),
+			&payment.uid,
+			&Allocation { invoice_uid: inv.uid.clone(), amount: Money(1_000), currency: eur },
+		)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-CURRENCY", .. }), "{err:?}");
 
 	assert_eq!(
 		billing_store(&app)
@@ -2425,7 +2609,7 @@ async fn a_mismatched_currency_is_refused() {
 }
 
 /// The gateway pays out before anything records it. When `record_refund` then answers `false`
-/// the money is gone and nothing says so — `A-PAY-REFUND-UNRECORDED` is what reaches a human.
+/// the money is gone and nothing says so — `A-BILLING-REFUND-UNRECORDED` is what reaches a human.
 #[tokio::test]
 async fn an_unrecorded_payout_raises_an_alert() {
 	let db = TmpDb::new("refund-unrecorded");
@@ -2440,20 +2624,16 @@ async fn an_unrecorded_payout_raises_an_alert() {
 	// `record_refund` then refuses it — the window two concurrent partial refunds create.
 	*sabotage.lock().unwrap() = Some(store.clone());
 
-	let err = mintworks_billing::refund(
-		&app,
-		&ctx(),
-		&payment.uid,
-		Some((Money(1_000), CurrencyCode::huf())),
-		None,
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-STATE", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, Some((Money(1_000), CurrencyCode::huf())), None)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-STATE", .. }), "{err:?}");
 
 	let alerts = mintworks_billing::alerts(app.clone()).await.unwrap();
 	assert!(
-		alerts.iter().any(|a| a.code == "A-PAY-REFUND-UNRECORDED"),
+		alerts.iter().any(|a| a.code == "A-BILLING-REFUND-UNRECORDED"),
 		"the discrepancy has to reach an operator: {alerts:?}"
 	);
 }
@@ -2480,16 +2660,12 @@ async fn a_retried_refund_reuses_its_idempotency_key() {
 			.execute(store.write_pool())
 			.await
 			.unwrap();
-		let err = mintworks_billing::refund(
-			&app,
-			&ctx(),
-			&payment.uid,
-			Some((Money(1_000), CurrencyCode::huf())),
-			None,
-		)
-		.await
-		.unwrap_err();
-		assert!(matches!(err, Error::Coded { code: "E-PAY-STATE", .. }), "{err:?}");
+		let err = mintworks_billing::Billing::from_app(&app)
+			.unwrap()
+			.refund(&ctx(), &payment.uid, Some((Money(1_000), CurrencyCode::huf())), None)
+			.await
+			.unwrap_err();
+		assert!(matches!(err, Error::Coded { code: "E-BILLING-STATE", .. }), "{err:?}");
 	}
 
 	let keys = keys.lock().unwrap().clone();
@@ -2524,7 +2700,11 @@ async fn the_dunning_sweep_reminds_every_overdue_invoice() {
 		);
 	}
 
-	mintworks_billing::dunning::sweep(&app).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.sweep(&mintworks_core::ctx::Ctx::system("test"))
+		.await
+		.unwrap();
 
 	for id in ids {
 		let n: i64 = sqlx::query_scalar(
@@ -2551,7 +2731,11 @@ async fn a_locally_expired_payment_the_gateway_captured_still_settles() {
 	// The sweep gave up on it an hour past its own deadline, and the invoice unlocked.
 	let bstore = billing_store(&app).unwrap();
 	let row = bstore.payment(payment.id).await.unwrap().unwrap();
-	allocate::apply_state(&app, &row, PaymentState::Expired).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &row, PaymentState::Expired)
+		.await
+		.unwrap();
 	assert_eq!(
 		store.invoice_by_id(d.id).await.unwrap().unwrap().status,
 		InvoiceStatus::Draft,
@@ -2560,7 +2744,11 @@ async fn a_locally_expired_payment_the_gateway_captured_still_settles() {
 
 	// The gateway answers late, with the money actually taken.
 	let row = bstore.payment(payment.id).await.unwrap().unwrap();
-	allocate::apply_state(&app, &row, PaymentState::Succeeded).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &row, PaymentState::Succeeded)
+		.await
+		.unwrap();
 
 	assert_eq!(bstore.payment(payment.id).await.unwrap().unwrap().status, PaymentState::Succeeded);
 	let paid = store.invoice_by_id(d.id).await.unwrap().unwrap();
@@ -2692,7 +2880,11 @@ async fn a_stale_cancellation_does_not_unlock_an_invoice_a_newer_payment_holds()
 	// The old local give-up: cancelled and the cart handed back.
 	let bstore = billing_store(&app).unwrap();
 	let row = bstore.payment(first.id).await.unwrap().unwrap();
-	allocate::apply_state(&app, &row, PaymentState::Canceled).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &row, PaymentState::Canceled)
+		.await
+		.unwrap();
 	assert_eq!(store.invoice_by_id(d.id).await.unwrap().unwrap().status, InvoiceStatus::Draft);
 
 	// A second attempt re-locks the same draft, and this one is still live.
@@ -2706,7 +2898,11 @@ async fn a_stale_cancellation_does_not_unlock_an_invoice_a_newer_payment_holds()
 		.await
 		.unwrap();
 	let row = bstore.payment(first.id).await.unwrap().unwrap();
-	allocate::apply_state(&app, &row, PaymentState::Canceled).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &row, PaymentState::Canceled)
+		.await
+		.unwrap();
 
 	assert_eq!(
 		store.invoice_by_id(d.id).await.unwrap().unwrap().status,
@@ -2729,7 +2925,11 @@ async fn a_canceled_payment_the_gateway_now_captures_still_settles() {
 	// A local give-up: cancelled locally, nothing told the gateway, cart editable again.
 	let bstore = billing_store(&app).unwrap();
 	let row = bstore.payment(payment.id).await.unwrap().unwrap();
-	allocate::apply_state(&app, &row, PaymentState::Canceled).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &row, PaymentState::Canceled)
+		.await
+		.unwrap();
 	assert_eq!(store.invoice_by_id(d.id).await.unwrap().unwrap().status, InvoiceStatus::Draft);
 
 	// The v12 upgrade, applied to the one row.
@@ -2742,7 +2942,11 @@ async fn a_canceled_payment_the_gateway_now_captures_still_settles() {
 	assert_eq!(row.status, PaymentState::Pending);
 
 	// The gateway is asked again and says the money was taken after all.
-	allocate::apply_state(&app, &row, PaymentState::Succeeded).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &row, PaymentState::Succeeded)
+		.await
+		.unwrap();
 
 	assert_eq!(bstore.payment(payment.id).await.unwrap().unwrap().status, PaymentState::Succeeded);
 	let paid = store.invoice_by_id(d.id).await.unwrap().unwrap();
@@ -2776,19 +2980,20 @@ async fn a_started_payment_carries_its_expiry() {
 	let (app, invoices, store) =
 		service_with(&db, Stub { fail_start: true, ..Stub::new(PaymentState::Pending) }).await;
 	let inv = issued(&app, &invoices, &store).await;
-	allocate::start(
-		&app,
-		&ctx(),
-		&inv.uid,
-		StartRequest {
-			provider: "stub".into(),
-			request_id: Some("req-refused".into()),
-			return_url: "https://app.invalid/done".into(),
-			locale: None,
-		},
-	)
-	.await
-	.unwrap_err();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(
+			&ctx(),
+			&inv.uid,
+			StartRequest {
+				provider: "stub".into(),
+				request_id: Some("req-refused".into()),
+				return_url: "https://app.invalid/done".into(),
+				locale: None,
+			},
+		)
+		.await
+		.unwrap_err();
 	let refused = billing_store(&app)
 		.unwrap()
 		.payment_by_request_id(ORG, "req-refused")
@@ -2845,22 +3050,27 @@ async fn a_hand_allocated_partial_does_not_settle_the_wrong_invoice() {
 	let payment = start_payment(&app, &b).await;
 	assert_eq!(ping(&app, PROVIDER_REF).await, StatusCode::OK);
 
-	allocate::allocate(
-		&app,
-		&ctx(),
-		&payment.uid,
-		&Allocation {
-			invoice_uid: a.uid.clone(),
-			amount: Money(300),
-			currency: CurrencyCode::huf(),
-		},
-	)
-	.await
-	.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.allocate(
+			&ctx(),
+			&payment.uid,
+			&Allocation {
+				invoice_uid: a.uid.clone(),
+				amount: Money(300),
+				currency: CurrencyCode::huf(),
+			},
+		)
+		.await
+		.unwrap();
 
 	let bstore = billing_store(&app).unwrap();
 	let row = bstore.payment(payment.id).await.unwrap().unwrap();
-	allocate::apply_state(&app, &row, PaymentState::Succeeded).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &row, PaymentState::Succeeded)
+		.await
+		.unwrap();
 
 	assert_eq!(bstore.payment(payment.id).await.unwrap().unwrap().status, PaymentState::Succeeded);
 	let allocated: i64 =
@@ -3020,29 +3230,30 @@ async fn a_refund_refused_for_two_invoices_never_reaches_the_gateway() {
 		let (app, ctx, uid, invoice_uid) =
 			(app.clone(), ctx(), payment.uid.clone(), invoice.uid.clone());
 		async move {
-			allocate::allocate(
-				&app,
-				&ctx,
-				&uid,
-				&Allocation { invoice_uid, amount: Money(amount), currency: CurrencyCode::huf() },
-			)
-			.await
-			.unwrap();
+			mintworks_billing::Billing::from_app(&app)
+				.unwrap()
+				.allocate(
+					&ctx,
+					&uid,
+					&Allocation {
+						invoice_uid,
+						amount: Money(amount),
+						currency: CurrencyCode::huf(),
+					},
+				)
+				.await
+				.unwrap();
 		}
 	};
 	mv(&first, -1).await;
 	mv(&second, 1).await;
 
-	let err = mintworks_billing::refund(
-		&app,
-		&ctx(),
-		&payment.uid,
-		Some((Money(10), CurrencyCode::huf())),
-		None,
-	)
-	.await
-	.unwrap_err();
-	assert!(matches!(err, Error::Coded { code: "E-PAY-STATE", .. }), "{err:?}");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, Some((Money(10), CurrencyCode::huf())), None)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::Coded { code: "E-BILLING-STATE", .. }), "{err:?}");
 	assert!(keys.lock().unwrap().is_empty(), "the gateway must not have been asked to pay out");
 }
 
@@ -3056,26 +3267,27 @@ async fn a_partial_capture_refunds_only_what_was_recorded() {
 	let (app, invoices, store) = service(&db, PaymentState::Succeeded).await;
 	let inv = issued(&app, &invoices, &store).await;
 
-	let payment = allocate::manual(
-		&app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "CARD".into(),
-			amount: Money(1_000),
-			currency: inv.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: None,
-			note: None,
-			allocations: vec![Allocation {
-				invoice_uid: inv.uid.clone(),
-				amount: Money(400),
-				currency: CurrencyCode::huf(),
-			}],
-		},
-	)
-	.await
-	.unwrap();
+	let payment = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "CARD".into(),
+				amount: Money(1_000),
+				currency: inv.currency.clone(),
+				received_at: Timestamp::now(),
+				ext_ref: None,
+				note: None,
+				allocations: vec![Allocation {
+					invoice_uid: inv.uid.clone(),
+					amount: Money(400),
+					currency: CurrencyCode::huf(),
+				}],
+			},
+		)
+		.await
+		.unwrap();
 	sqlx::query("UPDATE payments SET status = 'PARTIALLY_SUCCEEDED' WHERE id = ?")
 		.bind(payment.id)
 		.execute(store.write_pool())
@@ -3085,18 +3297,14 @@ async fn a_partial_capture_refunds_only_what_was_recorded() {
 	let refund = |amount: i64| {
 		let (app, ctx, uid) = (app.clone(), ctx(), payment.uid.clone());
 		async move {
-			mintworks_billing::refund(
-				&app,
-				&ctx,
-				&uid,
-				Some((Money(amount), CurrencyCode::huf())),
-				None,
-			)
-			.await
+			mintworks_billing::Billing::from_app(&app)
+				.unwrap()
+				.refund(&ctx, &uid, Some((Money(amount), CurrencyCode::huf())), None)
+				.await
 		}
 	};
 	let err = refund(500).await.unwrap_err();
-	assert_eq!(err.parts().1, "E-PAY-AMOUNT", "400 arrived, not 1 000");
+	assert_eq!(err.parts().1, "E-BILLING-AMOUNT", "400 arrived, not 1 000");
 
 	let back = refund(400).await.unwrap();
 	assert_eq!(back.status, PaymentState::Refunded, "all of what arrived went back");
@@ -3115,52 +3323,49 @@ async fn a_transfer_refund_that_lost_the_race_is_a_conflict() {
 	let (app, invoices, store) = service_with(&db, stub).await;
 	let inv = issued(&app, &invoices, &store).await;
 
-	let payment = allocate::manual(
-		&app,
-		&ctx(),
-		ManualPayment {
-			org_uid: OrgId::from_trusted(ORG_UID.to_string()),
-			kind: "TRANSFER".into(),
-			amount: Money(GROSS),
-			currency: inv.currency.clone(),
-			received_at: Timestamp::now(),
-			ext_ref: None,
-			note: None,
-			allocations: vec![Allocation {
-				invoice_uid: inv.uid.clone(),
+	let payment = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(
+			&ctx(),
+			ManualPayment {
+				org_uid: OrgId::from_trusted(ORG_UID.to_string()),
+				kind: "TRANSFER".into(),
 				amount: Money(GROSS),
-				currency: CurrencyCode::huf(),
-			}],
-		},
-	)
-	.await
-	.unwrap();
+				currency: inv.currency.clone(),
+				received_at: Timestamp::now(),
+				ext_ref: None,
+				note: None,
+				allocations: vec![Allocation {
+					invoice_uid: inv.uid.clone(),
+					amount: Money(GROSS),
+					currency: CurrencyCode::huf(),
+				}],
+			},
+		)
+		.await
+		.unwrap();
 	assert!(payment.provider.is_none(), "a transfer has no gateway");
 
 	// The other request books the whole refund while this one holds the row it read.
 	*race.lock().unwrap() = Some(GROSS);
-	let err = mintworks_billing::refund(
-		&app,
-		&ctx(),
-		&payment.uid,
-		Some((Money(GROSS), CurrencyCode::huf())),
-		None,
-	)
-	.await
-	.unwrap_err();
-	assert_eq!(err.parts().1, "E-PAY-STATE");
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.refund(&ctx(), &payment.uid, Some((Money(GROSS), CurrencyCode::huf())), None)
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-BILLING-STATE");
 
 	// And no alert: nothing paid out, so there is no discrepancy for an operator to clear.
 	let alerts = mintworks_billing::alerts(app.clone()).await.unwrap();
 	assert!(
-		!alerts.iter().any(|a| a.code == "A-PAY-REFUND-UNRECORDED"),
+		!alerts.iter().any(|a| a.code == "A-BILLING-REFUND-UNRECORDED"),
 		"a payout that never happened is not a discrepancy: {alerts:?}"
 	);
 	let _ = store;
 }
 
 /// `require_stepup` sat in the two operator **handlers** while `routes.rs` says handlers decide
-/// nothing, so `mintworks_billing::refund` and `allocate::allocate` moved money for a token that
+/// nothing, so `Billing::refund` and `Billing::allocate` moved money for a token that
 /// had presented no credential. `manual` had no step-up at all, although it creates a `SUCCEEDED`
 /// payment and drives invoices to `PAID`. Both gates are service-side now, and this drives the
 /// handles, never the router.
@@ -3207,14 +3412,30 @@ async fn the_operator_and_step_up_gates_are_in_the_service() {
 		allocations: vec![],
 	};
 	assert_eq!(
-		allocate::manual(&app, &user, entry()).await.unwrap_err().parts().1,
+		mintworks_billing::Billing::from_app(&app)
+			.unwrap()
+			.manual(&user, entry())
+			.await
+			.unwrap_err()
+			.parts()
+			.1,
 		"E-AUTH-FORBIDDEN"
 	);
 	assert_eq!(
-		allocate::manual(&app, &stale, entry()).await.unwrap_err().parts().1,
+		mintworks_billing::Billing::from_app(&app)
+			.unwrap()
+			.manual(&stale, entry())
+			.await
+			.unwrap_err()
+			.parts()
+			.1,
 		"E-AUTH-STEPUP"
 	);
-	let payment = allocate::manual(&app, &fresh, entry()).await.unwrap();
+	let payment = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.manual(&fresh, entry())
+		.await
+		.unwrap();
 
 	let one = Allocation {
 		invoice_uid: inv.uid.clone(),
@@ -3223,7 +3444,12 @@ async fn the_operator_and_step_up_gates_are_in_the_service() {
 	};
 	let alloc = |ctx: &Ctx| {
 		let (app, ctx, uid, req) = (app.clone(), ctx.clone(), payment.uid.clone(), one.clone());
-		async move { allocate::allocate(&app, &ctx, &uid, &req).await }
+		async move {
+			mintworks_billing::Billing::from_app(&app)
+				.unwrap()
+				.allocate(&ctx, &uid, &req)
+				.await
+		}
 	};
 	assert_eq!(alloc(&user).await.unwrap_err().parts().1, "E-AUTH-FORBIDDEN");
 	assert_eq!(alloc(&stale).await.unwrap_err().parts().1, "E-AUTH-STEPUP");
@@ -3231,7 +3457,12 @@ async fn the_operator_and_step_up_gates_are_in_the_service() {
 
 	let refund = |ctx: &Ctx| {
 		let (app, ctx, uid) = (app.clone(), ctx.clone(), payment.uid.clone());
-		async move { mintworks_billing::refund(&app, &ctx, &uid, None, None).await }
+		async move {
+			mintworks_billing::Billing::from_app(&app)
+				.unwrap()
+				.refund(&ctx, &uid, None, None)
+				.await
+		}
 	};
 	assert_eq!(refund(&user).await.unwrap_err().parts().1, "E-AUTH-FORBIDDEN");
 	assert_eq!(refund(&stale).await.unwrap_err().parts().1, "E-AUTH-STEPUP");
@@ -3273,7 +3504,11 @@ async fn an_expired_payment_leaves_the_draft_in_place() {
 	let (app, invoices, store) = service(&db, PaymentState::Expired).await;
 	let d = draft(&invoices).await;
 	let payment = start_payment(&app, &d).await;
-	allocate::apply_state(&app, &payment, PaymentState::Expired).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &payment, PaymentState::Expired)
+		.await
+		.unwrap();
 
 	let inv = store.invoice_by_id(d.id).await.unwrap().expect("the draft survives expiry");
 	assert_eq!(inv.status, InvoiceStatus::Draft);
@@ -3347,23 +3582,41 @@ async fn the_operator_lists_and_refreshes_every_orgs_payments() {
 		return_url: "https://app.invalid/done".into(),
 		locale: None,
 	};
-	allocate::start(&app, &other_ctx, &theirs.uid, request).await.unwrap();
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.start(&other_ctx, &theirs.uid, request)
+		.await
+		.unwrap();
 
 	let op = Ctx::system("test").with_org(ROOT);
 	let filter = PaymentFilter { limit: 10, ..Default::default() };
-	let (rows, _, buyers) = allocate::operator_list(&app, &op, None, &filter).await.unwrap();
+	let (rows, _, buyers) = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.operator_list(&op, None, &filter)
+		.await
+		.unwrap();
 	assert_eq!(rows.len(), 2, "every org's payment");
 	assert_eq!(buyers[&2].org_name, "Masik");
 	assert_eq!(buyers[&ORG].org_uid.as_str(), ORG_UID);
 	let org = OrgId::from_trusted("org_other".into());
-	let (rows, _, buyers) = allocate::operator_list(&app, &op, Some(&org), &filter).await.unwrap();
+	let (rows, _, buyers) = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.operator_list(&op, Some(&org), &filter)
+		.await
+		.unwrap();
 	assert_eq!(rows.iter().map(|p| p.org_id).collect::<Vec<_>>(), [2]);
 	assert_eq!(buyers.len(), 1);
 
-	let refreshed = allocate::operator_refresh_invoice(&app, &op, &theirs.uid).await.unwrap();
+	let refreshed = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.operator_refresh_invoice(&op, &theirs.uid)
+		.await
+		.unwrap();
 	assert_eq!(refreshed.len(), 1);
 	assert!(refreshed[0].live && !refreshed[0].moved, "PENDING, nothing allocated");
-	let err = allocate::operator_refresh_invoice(&app, &ctx_user(), &theirs.uid)
+	let err = mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.operator_refresh_invoice(&ctx_user(), &theirs.uid)
 		.await
 		.unwrap_err();
 	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");

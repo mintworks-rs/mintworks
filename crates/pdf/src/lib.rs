@@ -16,9 +16,9 @@ mod hook;
 pub mod ids;
 mod job;
 mod markdown;
-pub mod routes;
-pub mod service;
-pub mod store;
+mod routes;
+mod service;
+mod store;
 mod world;
 
 pub use hook::DocumentHook;
@@ -26,14 +26,28 @@ pub use job::{KIND_RENDER_DOC, register};
 pub use markdown::to_typst;
 pub use routes::routes;
 pub use service::{DocView, Documents};
-pub use store::{Document, DocumentStore};
+pub use store::{Document, DocumentStore, blob_holder};
 #[doc(hidden)]
 pub use typst_layout::PagedDocument;
 pub use world::Files;
 
-/// Registers the [`ids`] prefix. The store, hook and job stay the application's to register.
-pub fn install(builder: mintworks_core::AppBuilder) -> mintworks_core::AppBuilder {
-	builder.id_prefix(ids::DocId::PREFIX, "mintworks-pdf")
+/// What [`install`] takes: the directory `RENDER_DOC` payload directories resolve under.
+pub struct PdfConfig {
+	pub root: PathBuf,
+}
+
+/// Registers the `RENDER_DOC` handler and the [`ids`] prefix. The `Arc<dyn DocumentStore>`
+/// extension and the [`DocumentHook`] stay the application's: this crate cannot name
+/// `mintworks-auth`'s hook points.
+pub fn install(builder: mintworks_core::AppBuilder, cfg: PdfConfig) -> mintworks_core::AppBuilder {
+	use mintworks_core::app::RouterScopeExt;
+	builder
+		.bundle("pdf.documents", |_| routes::routes().scope("pdf"))
+		.jobs(move |runner, app| {
+			let docs = app.extensions.get::<std::sync::Arc<dyn DocumentStore>>().cloned();
+			register(runner, app, cfg.root, docs);
+		})
+		.id_prefix(ids::DocId::PREFIX, "mintworks-pdf")
 }
 
 /// `render` without the export, for layout tests; not API.
@@ -110,22 +124,9 @@ pub fn load_dir(dir: &Path) -> ClResult<Files> {
 	Ok(files)
 }
 
-/// `{data_dir}/documents/{sha[0..2]}/{sha[2..4]}/{sha}.pdf`. Content-addressed, so the
-/// stored hash is both the location and the integrity check and there is no path column.
-pub fn doc_path(data_dir: &str, sha256: &str) -> ClResult<PathBuf> {
-	mintworks_core::blob::sha_path(data_dir, "documents", sha256, ".pdf")
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn doc_path_fans_out_on_the_hash() {
-		let p = doc_path("/data", "abcdef").unwrap();
-		assert_eq!(p, PathBuf::from("/data/documents/ab/cd/abcdef.pdf"));
-		assert!(doc_path("/data", "abc").is_err());
-	}
 
 	#[test]
 	fn imports_resolve_within_the_set() {

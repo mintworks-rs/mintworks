@@ -33,7 +33,7 @@ pub struct Message {
 	pub reply_to: Option<String>,
 	pub cc: Vec<String>,
 	/// Overrides `Smtp::from_name` for this mail only — applied in `build`, so the pooled
-	/// transport (keyed on `Smtp`) is not rebuilt per tenant.
+	/// transport (keyed on `Smtp`) is not rebuilt per org.
 	pub from_name: Option<String>,
 }
 
@@ -352,15 +352,15 @@ mod tests {
 				"application/pdf".to_owned(),
 				b"%PDF-1.7".to_vec(),
 			)],
-			reply_to: Some("office@tenant.example".to_owned()),
-			from_name: Some("  Tenant Kft\r\nBcc: x@y.z ".to_owned()),
+			reply_to: Some("office@org.example".to_owned()),
+			from_name: Some("  Acme Kft\r\nBcc: x@y.z ".to_owned()),
 			..plain.clone()
 		};
 		let out = formatted(&rich);
 		assert!(out.contains("multipart/mixed") && out.contains("multipart/alternative"), "{out}");
 		assert!(out.contains("filename=\"invoice.pdf\""), "{out}");
 		assert!(out.contains("Content-Type: application/pdf"), "{out}");
-		assert!(out.contains("Reply-To: office@tenant.example"), "{out}");
+		assert!(out.contains("Reply-To: office@org.example"), "{out}");
 		// lettre RFC 2047-encodes a name containing ':', so read it back from the header.
 		let from: lettre::message::Mailboxes = build(&rich, &smtp())
 			.unwrap()
@@ -369,7 +369,7 @@ mod tests {
 			.unwrap()
 			.into();
 		let from = from.into_single().unwrap();
-		assert_eq!(from.name.as_deref(), Some("Tenant KftBcc: x@y.z"));
+		assert_eq!(from.name.as_deref(), Some("Acme KftBcc: x@y.z"));
 		assert_eq!(from.email.to_string(), "billing@example.com");
 		assert!(!out.contains("Global Name") && !out.contains("\r\nBcc:"), "{out}");
 

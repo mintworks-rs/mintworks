@@ -729,7 +729,7 @@ where
 }
 
 /// The ceiling is in the `WHERE`, not left to the table's `CHECK`: an over-refund comes back as
-/// `false` the service turns into `E-PAY-AMOUNT`, never as a driver error.
+/// `false` the service turns into `E-BILLING-AMOUNT`, never as a driver error.
 pub async fn a_refund_past_the_payment_is_refused<H: Harness>()
 where
 	H::Store: BillingStore + InvoiceStore,

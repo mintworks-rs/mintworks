@@ -114,7 +114,7 @@ pub async fn jobs_enqueue_takes_declared_kinds_and_dedups() {
 	assert_eq!(r.body.again, (), "the key is taken");
 	assert!(r.body.undeclared_refused);
 	assert!(r.body.periodic_refused);
-	assert!(r.body.in_db_tx_refused);
+	assert!(r.body.rolled_back_enqueue_undone);
 	Ok(())
 }
 

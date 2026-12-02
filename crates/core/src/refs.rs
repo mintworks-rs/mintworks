@@ -251,6 +251,7 @@ pub struct Preview {
 }
 
 /// The refs service handle.
+#[derive(Clone)]
 pub struct Refs {
 	app: App,
 	store: Arc<dyn RefStore>,

@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-pub mod store;
+mod store;
 
 use std::sync::Arc;
 
@@ -26,6 +26,12 @@ pub const E_CEILING: &str = "E-SPEND-CEILING";
 /// No `Arc<dyn SpendStore>` was registered on the app.
 pub const E_CONFIG: &str = "E-SPEND-CONFIG";
 
+/// Registers [`SETTINGS`] and the alert source. The `Arc<dyn SpendStore>` extension stays the
+/// application's.
+pub fn install(builder: mintworks_core::AppBuilder, _cfg: ()) -> mintworks_core::AppBuilder {
+	builder.settings(SETTINGS).alerts(alerts)
+}
+
 pub static SETTINGS: &[SettingDef] = &[
 	SettingDef::int(
 		"spend.daily_ceiling_micro_eur",
@@ -40,6 +46,29 @@ pub static SETTINGS: &[SettingDef] = &[
 	)
 	.range(0, i64::MAX),
 ];
+
+/// The ledger `ctx` may read, grouped per `q`: an `Operator` or unescalated `System` ctx the deployment-wide
+/// one (or `q.org_id` as given), anyone else only `ctx.org_id`'s and only as its Admin or Owner.
+///
+/// # Errors
+/// `E-AUTH-FORBIDDEN` below Admin or for a non-member; `E-SPEND-CONFIG` with no store.
+pub async fn usage_for(
+	app: &App,
+	ctx: &mintworks_core::Ctx,
+	mut q: UsageQuery,
+) -> ClResult<Vec<UsageGroup>> {
+	if ctx.is_escalated()
+		|| !matches!(
+			ctx.actor,
+			mintworks_core::Actor::Operator { .. } | mintworks_core::Actor::System { .. }
+		) {
+		let org = ctx.org()?;
+		mintworks_core::auth_mw::require_role_on(app, ctx, org, mintworks_core::store::Role::Admin)
+			.await?;
+		q.org_id = Some(org);
+	}
+	store(app)?.usage_grouped(&q).await
+}
 
 /// The registered `Arc<dyn SpendStore>`; without one no paid call may run, since it could not be
 /// recorded.

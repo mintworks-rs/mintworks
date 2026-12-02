@@ -115,7 +115,9 @@ pub async fn request(
 	Json(req): Json<RequestBody>,
 ) -> ClResult<StatusCode> {
 	let ctx = Ctx::public("auth.password.reset-request").with_ip(ip);
-	Auth::new(app).request_password_reset(&ctx, &req.email, Some(&req.pow)).await?;
+	Auth::from_app(&app)?
+		.request_password_reset(&ctx, &req.email, Some(&req.pow))
+		.await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -127,7 +129,7 @@ pub async fn reset(
 	Json(req): Json<ResetBody>,
 ) -> ClResult<Response> {
 	let ctx = Ctx::public("auth.password.reset").with_ip(ip);
-	match Auth::new(app)
+	match Auth::from_app(&app)?
 		.reset_password(
 			&ctx,
 			&req.token,
@@ -149,7 +151,7 @@ pub async fn change(
 	ctx: Ctx,
 	Json(req): Json<ChangeBody>,
 ) -> ClResult<Response> {
-	let tokens = Auth::new(app)
+	let tokens = Auth::from_app(&app)?
 		.change_password(&ctx, req.current_password, req.code.as_deref(), req.new_password)
 		.await?;
 	token::respond(tokens)

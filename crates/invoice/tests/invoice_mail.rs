@@ -122,8 +122,14 @@ impl Fx {
 
 	async fn with_pdf(&self, inv: &Invoice) {
 		self.sql(&format!(
-			"INSERT INTO invoice_documents (invoice_id, kind, sha256, bytes, template_version, rendered_at)
-			 VALUES ({}, 'PDF', 'f00d', 1, 't', 0)",
+			"INSERT INTO blobs (uid, org_id, sha256, mime, size, created_at)
+			 VALUES ('blb_{:026}', {}, 'f00d', 'application/pdf', 1, 0)",
+			inv.id, inv.org_id
+		))
+		.await;
+		self.sql(&format!(
+			"INSERT INTO invoice_documents (invoice_id, kind, blob_id, template_version, rendered_at)
+			 VALUES ({0}, 'PDF', (SELECT id FROM blobs WHERE uid = 'blb_{0:026}'), 't', 0)",
 			inv.id
 		))
 		.await;
@@ -181,7 +187,7 @@ async fn fixture(name: &str) -> Fx {
 		.unwrap();
 	let fx = Fx {
 		_db: db,
-		inv: Invoices::new(app.clone()),
+		inv: Invoices::from_app(&app).unwrap(),
 		app,
 		store,
 		sys: Ctx::system("test").with_org(ORG),

@@ -121,18 +121,18 @@ export const ERRORS_EN: ErrorDict = {
 	'E-INV-CASH-DATES': 'A cash invoice is dated and paid on the day it is issued.',
 	'E-INV-METHOD-UNSUPPORTED': 'Choose bank transfer or cash.',
 
-	// --- E-PAY-* ---
-	'E-PAY-PROVIDER': 'Unknown or disabled payment provider.',
-	'E-PAY-PROVIDER-DOWN': 'The payment provider is unreachable. Please try again.',
-	'E-PAY-CAPABILITY': 'The payment provider does not support that.',
-	'E-PAY-STATE': 'Not possible in the payment’s current state.',
-	'E-PAY-AMOUNT': 'Invalid amount.',
-	'E-PAY-CURRENCY': 'The payment currency must match the invoice.',
-	'E-PAY-ROUNDING': 'This currency only accepts whole units.',
-	'E-PAY-ALLOC-EXCEEDS': 'That would allocate more than the payment covers.',
-	'E-PAY-ALREADY-ALLOCATED': 'This payment is already allocated to that invoice.',
-	'E-PAY-NOT-PAYABLE': 'This invoice cannot be paid.',
-	'E-PAY-RETURN-URL': 'Invalid return address.',
+	// --- E-BILLING-* ---
+	'E-BILLING-PROVIDER': 'Unknown or disabled payment provider.',
+	'E-BILLING-PROVIDER-DOWN': 'The payment provider is unreachable. Please try again.',
+	'E-BILLING-CAPABILITY': 'The payment provider does not support that.',
+	'E-BILLING-STATE': 'Not possible in the payment’s current state.',
+	'E-BILLING-AMOUNT': 'Invalid amount.',
+	'E-BILLING-CURRENCY': 'The payment currency must match the invoice.',
+	'E-BILLING-ROUNDING': 'This currency only accepts whole units.',
+	'E-BILLING-ALLOC-EXCEEDS': 'That would allocate more than the payment covers.',
+	'E-BILLING-ALREADY-ALLOCATED': 'This payment is already allocated to that invoice.',
+	'E-BILLING-NOT-PAYABLE': 'This invoice cannot be paid.',
+	'E-BILLING-RETURN-URL': 'Invalid return address.',
 
 	// --- E-NAV-* ---
 	'E-NAV-CREDENTIALS': 'The tax authority rejected our credentials.',
@@ -175,29 +175,28 @@ export const ERRORS_EN: ErrorDict = {
 		'We could not confirm what the tax authority holds. An operator must settle this filing.',
 	'E-NAV-UNKNOWN-STATUS': 'The tax authority reported a status we do not recognise.',
 
-	// --- E-ENT-* (crates/entitle/src/service.rs) ---
-	'E-ENT-UNKNOWN': 'Unknown entitlement.',
-	'E-ENT-DENIED': 'Your plan does not include this. Upgrade to use it.',
-	'E-ENT-EXHAUSTED': 'You have used up your allowance. Upgrade or top up to continue.',
-	'E-ENT-IDEM': 'This request was already made with different details.',
+	// --- E-ENTITLE-* (crates/entitle/src/service.rs) ---
+	'E-ENTITLE-UNKNOWN': 'Unknown entitlement.',
+	'E-ENTITLE-DENIED': 'Your plan does not include this. Upgrade to use it.',
+	'E-ENTITLE-EXHAUSTED': 'You have used up your allowance. Upgrade or top up to continue.',
+	'E-ENTITLE-IDEM': 'This request was already made with different details.',
 
-	// --- E-PLAN-* (crates/plans/src/{quote,subscribe}.rs) ---
-	'E-PLAN-NO-PRICE': 'This plan has no price in that currency.',
-	'E-PLAN-QUOTE-EXPIRED': 'The quote has expired. Please review the price again.',
-	'E-PLAN-QUOTE-STALE': 'Your subscription changed since the quote. Please review the price again.',
-	'E-PLAN-COUPON-INVALID': 'That coupon is not valid.',
-	'E-PLAN-FAMILY-MISMATCH': 'That plan cannot replace your current one; subscribe to it separately.',
-	'E-PLAN-CHANGE-INVALID': 'That is not a change this subscription can make.',
-	'E-PLAN-FAMILY-LIVE': 'You already have a subscription to this plan.',
-	'E-PLAN-TRIAL-USED': 'The free trial has already been used.',
-	'E-PLAN-PAYMENT-OPEN': 'A payment is in progress on this subscription.',
+	// --- E-PLANS-* (crates/plans/src/{quote,subscribe}.rs) ---
+	'E-PLANS-NO-PRICE': 'This plan has no price in that currency.',
+	'E-PLANS-QUOTE-EXPIRED': 'The quote has expired. Please review the price again.',
+	'E-PLANS-QUOTE-STALE': 'Your subscription changed since the quote. Please review the price again.',
+	'E-PLANS-COUPON-INVALID': 'That coupon is not valid.',
+	'E-PLANS-FAMILY-MISMATCH': 'That plan cannot replace your current one; subscribe to it separately.',
+	'E-PLANS-CHANGE-INVALID': 'That is not a change this subscription can make.',
+	'E-PLANS-FAMILY-LIVE': 'You already have a subscription to this plan.',
+	'E-PLANS-TRIAL-USED': 'The free trial has already been used.',
+	'E-PLANS-PAYMENT-OPEN': 'A payment is in progress on this subscription.',
 
 	// --- E-SCRIPT-* (crates/script/src/{error,api,lib}.rs) ---
 	'E-SCRIPT-COMPILE': 'The application script failed to compile.',
 	'E-SCRIPT-BUDGET': 'The application script ran out of budget.',
 	'E-SCRIPT-TIMEOUT': 'The application script timed out.',
 	'E-SCRIPT-RUNTIME': 'The application script failed.',
-	'E-SCRIPT-INIT-ONLY': 'That is only allowed while the application starts up.',
 	'E-SCRIPT-TX-TIMEOUT': 'The database transaction timed out.',
 	'E-SCRIPT-TX-REMOTE': 'The application script failed.',
 	'E-SCRIPT-TOOLARGE': 'That upload is too large.',

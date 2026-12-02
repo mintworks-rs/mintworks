@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The script's own PostgreSQL database — a **separate database** from the framework store's.
 //!
-//! `mintworks-script`'s `db::query` / `db::exec` / `db::tx` reach this and nothing else, so an
-//! app-profile script cannot read or write any framework table. Isolation is the separate
-//! database, not grants inside a shared one, so a superuser or server-file role behind
-//! `APP_DB_URL` is refused on first connect.
+//! `mintworks-script`'s `db::query` / `db::exec` and `tx::run`'s app-DB half reach this and
+//! nothing else, so an app-profile script cannot read or write any framework table. Isolation is
+//! the separate database, not grants inside a shared one, so a superuser or server-file role
+//! behind `APP_DB_URL` is refused on first connect.
 //!
 //! A leaf like `mintworks-appdb-sqlite`: it names `mintworks-script` (whose trait it implements)
 //! and `mintworks-core`, never a store adapter.
 #![forbid(unsafe_code)]
 
 /// Runs `$body` with `$c: &mut PgConnection` in a transaction of its own, or in savepoint `$sp`
-/// of the open `db::tx` block, so a content-module write inside a block commits with it.
+/// of the open `tx::run` block, so a content-module write inside a block commits with it.
 #[cfg(feature = "ai")]
 macro_rules! write_tx {
 	($db:expr, $sp:literal, |$c:ident| $body:expr) => {{
@@ -123,7 +123,7 @@ impl PgAppDb {
 		migrate::run(&pools.writer, modules).await
 	}
 
-	/// The connection the statements about to run should use: the open `db::tx` block's, so a
+	/// The connection the statements about to run should use: the open `tx::run` block's, so a
 	/// read inside a block sees its own uncommitted writes, else one leased from a pool.
 	async fn conn(&self, write: bool) -> ClResult<Conn> {
 		if let Some(held) = tx::ambient() {
@@ -219,10 +219,10 @@ impl AppDb for PgAppDb {
 	async fn query(&self, sql: &str, args: &[Json], max_rows: usize) -> ClResult<Vec<Json>> {
 		if self::sql::returning_dml(sql) {
 			self::sql::allowed(sql, &["INSERT", "UPDATE", "DELETE"])?;
-			// Only a `db::tx` block holds a writer; outside one `query` stays read-only.
+			// Only a `tx::run` block holds a writer; outside one `query` stays read-only.
 			let Some(held) = tx::ambient() else {
 				return Err(mintworks_script::error::db(
-					"a RETURNING write through db::query needs db::tx",
+					"a RETURNING write through db::query needs tx::run",
 				));
 			};
 			let mut held = held.lock_owned().await;
@@ -231,7 +231,7 @@ impl AppDb for PgAppDb {
 		}
 		self::sql::allowed(sql, &["SELECT", "WITH"])?;
 		let mut conn = self.conn(false).await?;
-		// Inside `db::tx`: the block's connection, not read-only, so `FOR UPDATE` works.
+		// Inside `tx::run`: the block's connection, not read-only, so `FOR UPDATE` works.
 		let Conn::Pooled(pooled) = &mut conn else {
 			return tx::statement(conn.get(), async |c| fetch_capped(c, sql, args, max_rows).await)
 				.await;

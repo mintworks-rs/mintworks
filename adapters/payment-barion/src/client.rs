@@ -213,7 +213,7 @@ impl BarionProvider {
 	fn throttled(why: &str) -> Error {
 		Error::coded_retry(
 			StatusCode::BAD_GATEWAY,
-			"E-PAY-PROVIDER-DOWN",
+			mintworks_billing::E_PROVIDER_DOWN,
 			format!("barion: throttled for {why}"),
 		)
 	}
@@ -277,7 +277,7 @@ impl BarionProvider {
 		}
 	}
 
-	/// A transport failure is the gateway's, not the caller's: `E-PAY-PROVIDER-DOWN`, 502, with
+	/// A transport failure is the gateway's, not the caller's: `E-BILLING-PROVIDER-DOWN`, 502, with
 	/// the path already logged by `mintworks_core::http` (the query string is dropped there — this
 	/// adapter puts its POS key in one).
 	///
@@ -289,19 +289,25 @@ impl BarionProvider {
 		match e {
 			Error::Unavailable(_) => Error::coded_retry(
 				StatusCode::BAD_GATEWAY,
-				"E-PAY-PROVIDER-DOWN",
+				mintworks_billing::E_PROVIDER_DOWN,
 				format!("barion: {e}"),
 			),
-			_ => {
-				Error::coded(StatusCode::BAD_GATEWAY, "E-PAY-PROVIDER-DOWN", format!("barion: {e}"))
-			}
+			_ => Error::coded(
+				StatusCode::BAD_GATEWAY,
+				mintworks_billing::E_PROVIDER_DOWN,
+				format!("barion: {e}"),
+			),
 		}
 	}
 
 	/// A reply that parsed but says something impossible. Not an outage: the gateway answered,
 	/// and a retry gets the same answer.
 	fn fault(what: &str) -> Error {
-		Error::coded(StatusCode::BAD_GATEWAY, "E-PAY-PROVIDER-DOWN", format!("barion: {what}"))
+		Error::coded(
+			StatusCode::BAD_GATEWAY,
+			mintworks_billing::E_PROVIDER_DOWN,
+			format!("barion: {what}"),
+		)
 	}
 
 	/// `mintworks_core::http` returns the status rather than judging it, so this is where it is
@@ -325,7 +331,7 @@ impl BarionProvider {
 			tracing::warn!(%status, why = %e, "barion reply did not parse");
 			Error::coded_retry(
 				StatusCode::BAD_GATEWAY,
-				"E-PAY-PROVIDER-DOWN",
+				mintworks_billing::E_PROVIDER_DOWN,
 				if status.is_success() {
 					"barion: unreadable reply".to_owned()
 				} else {
@@ -491,7 +497,7 @@ impl PaymentProvider for BarionProvider {
 			.ok_or_else(|| {
 				Error::coded(
 					StatusCode::BAD_REQUEST,
-					"E-PAY-PROVIDER",
+					mintworks_billing::E_PROVIDER,
 					"barion: callback names no payment",
 				)
 			})

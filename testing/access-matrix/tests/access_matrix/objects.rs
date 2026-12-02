@@ -26,7 +26,7 @@ use mintworks_pdf::DocumentStore;
 use mintworks_pdf::ids::DocId;
 use mintworks_plans::PlanStore;
 use mintworks_plans::ids::{OfferId, SubscriptionId};
-use mintworks_plans::store::{
+use mintworks_plans::{
 	Interval, NewOffer, OfferKind, OfferPrice, PayMethod, SubStatus, Subscription,
 };
 use mintworks_store_sqlite::SqliteStore;
@@ -36,9 +36,6 @@ use crate::fixture::{Fixture, on_rt};
 /// Every seeded account's password; its argon2 hash is computed once, in `Fixture.pwd_hash`.
 pub const PASSWORD: &str = "matrix-password-1";
 
-/// The content every seeded document points at (`doc_path` is content-addressed).
-const DOC_SHA: &str = "00000000000000000000000000000000000000000000000000000000000000d0";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OrgTag {
 	Root,
@@ -46,7 +43,7 @@ pub enum OrgTag {
 	A,
 	/// SHARED child of A, no seller: the customer org.
 	A1,
-	/// SHARED, has a seller: the cross-tenant twin.
+	/// SHARED, has a seller: the cross-org twin.
 	B,
 	/// SHARED, suspended after its member's token is minted.
 	S,
@@ -154,7 +151,7 @@ impl ObjKind {
 		ObjKind::Run,
 	];
 
-	/// Kinds that belong to no tenant: seeded under the root whatever org is asked for.
+	/// Kinds that belong to no org: seeded under the root whatever org is asked for.
 	pub fn global(self) -> bool {
 		matches!(self, ObjKind::Offer | ObjKind::Account | ObjKind::Legal | ObjKind::Provider)
 	}
@@ -335,7 +332,7 @@ async fn service(store: &SqliteStore, org_id: i64) -> mintworks_invoice::Service
 		.unwrap()
 }
 
-async fn offer(store: &SqliteStore, org_id: i64, code: &str) -> mintworks_plans::store::Offer {
+async fn offer(store: &SqliteStore, org_id: i64, code: &str) -> mintworks_plans::Offer {
 	let svc = service(store, org_id).await;
 	store
 		.offer_upsert(&NewOffer {
@@ -360,7 +357,8 @@ async fn offer(store: &SqliteStore, org_id: i64, code: &str) -> mintworks_plans:
 }
 
 async fn draft(app: &App, org_id: i64) -> mintworks_invoice::Invoice {
-	Invoices::new(app.clone())
+	Invoices::from_app(app)
+		.unwrap()
 		.draft(
 			&Ctx::system("matrix").with_org(org_id),
 			&NewDraft {
@@ -512,14 +510,17 @@ pub async fn make(fx: &Fixture, kind: ObjKind, org: OrgTag) -> Obj {
 		ObjKind::Document => {
 			let uid = DocId::generate();
 			store.document_insert(o.id, &uid, "matrix", &rand()).await.unwrap();
-			let path = mintworks_pdf::doc_path(&fx.app.config.data_dir, DOC_SHA).unwrap();
-			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-			std::fs::write(&path, b"%PDF-1.4 matrix").unwrap();
-			store.document_rendered(&uid, DOC_SHA, 15).await.unwrap();
+			let blobs = mintworks_core::blob::Blobs::from_app(&fx.app).unwrap();
+			let sys = Ctx::system("matrix");
+			let pdf = axum::body::Bytes::from_static(b"%PDF-1.4 matrix");
+			let blob = blobs.put(&sys, o.id, pdf, "application/pdf", None).await.unwrap();
+			let holder = mintworks_pdf::blob_holder(&uid);
+			blobs.claim(&sys, blob.as_str(), &holder).await.unwrap();
+			assert!(store.document_rendered(&uid, &blob).await.unwrap());
 			uid.into_string()
 		}
 		ObjKind::SellerLogo => {
-			let blobs = mintworks_core::blob::Blobs::new(&fx.app);
+			let blobs = mintworks_core::blob::Blobs::from_app(&fx.app).unwrap();
 			let sys = Ctx::system("matrix").with_org(o.id);
 			let png = axum::body::Bytes::from(format!("png {}", rand()).into_bytes());
 			let uid = blobs.put(&sys, o.id, png, "image/png", None).await.unwrap().to_string();

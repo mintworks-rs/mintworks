@@ -26,11 +26,11 @@ application directory and not beside this README. A fresh checkout needs one hol
 `MASTER_KEY` (32 bytes base64, never auto-generated), `DB_PATH`, `DATA_DIR`, `LISTEN`,
 `BASE_URL`, `DIST_DIR`, the two required mail settings
 `EMAIL_FROM` and `EMAIL_SMTP_HOST`, `DEPLOYMENT_ENV` (`test` or `production` — which NAV system
-tenants file with). The `nav.software_*` identity of this invoicing programme, which the `nav`
+orgs file with). The `nav.software_*` identity of this invoicing programme, which the `nav`
 feature requires, is compiled into `app/main.rn` for `DEPLOYMENT_ENV=test` only; for production,
 fill in the `NAV_SOFTWARE_PROD` template there or set `NAV_SOFTWARE_*` to the identity NAV
 registered. The global
-`NAV_LOGIN`/`NAV_TECH_PASSWORD`/`NAV_SIGN_KEY`/`NAV_EXCHANGE_KEY` only matter for a root-org seller; tenants
+`NAV_LOGIN`/`NAV_TECH_PASSWORD`/`NAV_SIGN_KEY`/`NAV_EXCHANGE_KEY` only matter for a root-org seller; orgs
 store their own. The copy in `app/` documents each one.
 
 **Upgrading from the seeded version:** the `APP_SELLER_*` values and `APP_NAV_LOGIN` are no
@@ -98,8 +98,8 @@ another's rows; a failing case exits 1.
 | file | |
 |---|---|
 | `main.rn` | the whole served surface — mounts and routes — plus the shared helpers |
-| `invoices.rn` | the draft lifecycle, the summary, and one `tx::with` block that drafts and issues together |
-| `projects.rn` | the script-declared `project` type and the `invoice.ext` link to it |
+| `invoices.rn` | the draft lifecycle, the summary, and one `tx::run` block that drafts and issues together |
+| `projects.rn` | the `project` table and the `invoice_project` link to it, over `db::` SQL |
 | `tests.rn` | `#[test] pub async fn` cases: onboarding, the mounted CRUD surfaces, the full cycle, the project link, the org boundary |
 | `../frontend/` | the back-office SPA, on `@mintworks/client` |
 
@@ -107,21 +107,15 @@ Services and billing parties have no source of their own: `invoice.org_services`
 `invoice.org_parties` serve `/api/services` and `/api/billing-parties` already, both keyed by
 uid, and a wrapper over them would only be a second spelling of the same rows.
 
-## Projects — the object store, without a migration
+## Projects — app tables, without a migration
 
-`main.rn` declares two object types, and that declaration is the whole schema:
+`main.rn` declares two `app.table`s, `project` and `invoice_project`, and that declaration is the
+whole schema. They live in the app DB, a file separate from the framework's, and are reconciled
+additively at startup — a script author writes no migration and bumps no version. `projects.rn`
+reads and writes them with `db::` SQL (SQLite's dialect), every statement scoped by `db::org(ctx)`.
 
-```rune
-app.object_type("project",     #{ prefix: "prj", paths: ["$.partyUid"] });
-app.object_type("invoice.ext", #{ paths: ["$.projectUid"] });
-```
-
-The declared paths are reconciled at startup — a script author writes no migration and bumps no
-version — and `objects::query` refuses a path that was not declared rather than answering with an
-empty page.
-
-An invoice is linked to a project by an `invoice.ext` row keyed by the invoice's **own uid**, not
-by a field on the invoice. Ext data is a side table, so the link is still writable once the
+An invoice is linked to a project by an `invoice_project` row keyed by the invoice's **own uid**,
+not by a field on the invoice. The link is a side table, so it is still writable once the
 invoice is `ISSUED` and immutable. Listing a project's invoices is one index query for the
-membership plus one `invoices::invoice` fetch per uid: there is no bulk fetch-by-uid, so a page of
+membership plus one `invoice::invoice` fetch per uid: there is no bulk fetch-by-uid, so a page of
 50 costs 51 round trips against the store.

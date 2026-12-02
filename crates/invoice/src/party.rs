@@ -76,7 +76,7 @@ pub async fn list(
 	Query(q): Query<PartyQuery>,
 ) -> ClResult<Json<Page<ListedParty>>> {
 	let filter = PartyFilter::parse(q.q.as_deref(), q.sort.as_deref(), q.offset, q.limit)?;
-	let (items, total) = Invoices::new(app).list_parties_page(&ctx, &filter).await?;
+	let (items, total) = Invoices::from_app(&app)?.list_parties_page(&ctx, &filter).await?;
 	Ok(Json(Page { items, next_cursor: None, total: Some(total) }))
 }
 
@@ -86,7 +86,7 @@ pub async fn get(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<Json<BillingParty>> {
-	Ok(Json(Invoices::new(app).party(&ctx, &uid).await?))
+	Ok(Json(Invoices::from_app(&app)?.party(&ctx, &uid).await?))
 }
 
 /// `POST /api/billing-parties`
@@ -95,7 +95,7 @@ pub async fn create(
 	ctx: Ctx,
 	Json(body): Json<PartyPatch>,
 ) -> ClResult<(StatusCode, Json<BillingParty>)> {
-	let party = Invoices::new(app).create_party(&ctx, &body).await?;
+	let party = Invoices::from_app(&app)?.create_party(&ctx, &body).await?;
 	Ok((StatusCode::CREATED, Json(party)))
 }
 
@@ -106,7 +106,7 @@ pub async fn patch(
 	Path(uid): Path<String>,
 	Json(body): Json<PartyPatch>,
 ) -> ClResult<Json<BillingParty>> {
-	Ok(Json(Invoices::new(app).update_party(&ctx, &uid, &body).await?))
+	Ok(Json(Invoices::from_app(&app)?.update_party(&ctx, &uid, &body).await?))
 }
 
 /// `DELETE /api/billing-parties/{uid}` — a hard delete. Issued invoices are unaffected: they
@@ -116,7 +116,7 @@ pub async fn delete(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<StatusCode> {
-	Invoices::new(app).delete_party(&ctx, &uid).await?;
+	Invoices::from_app(&app)?.delete_party(&ctx, &uid).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 

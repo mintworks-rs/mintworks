@@ -50,7 +50,9 @@ use axum::http::StatusCode;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use mintworks_core::app::App;
-use mintworks_core::auth_mw::{require_member_role_on, require_operator, require_role};
+use mintworks_core::auth_mw::{
+	require_framework, require_member_role_on, require_operator, require_role,
+};
 use mintworks_core::ctx::{Actor, Ctx};
 use mintworks_core::hooks::{emit, run};
 use mintworks_core::prelude::*;
@@ -64,6 +66,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account::{AccountDetail, AccountDetailOrg, AccountPatch, HandleBody};
 use crate::consent::ConsentBody;
+use crate::ids::OauthIdentityId;
 use crate::org::{
 	AccountRoles, InviteCodeOpts, MemberBody, MemberRoles, OrgDetail, OrgPatch, OrgPeer,
 	OrgSummary, SwitchResponse,
@@ -308,22 +311,61 @@ fn refuse_impersonation(ctx: &Ctx) -> ClResult<()> {
 /// configurable, size this from it — or move the permit into the adapter, which knows it.
 static EXPORTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+/// [`Auth::account_views`] answers at most this many uids per call.
+pub const MAX_ACCOUNT_VIEWS: usize = 500;
+
+/// [`Auth::me_view`]'s answer.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeView {
+	pub uid: AccountId,
+	pub email: String,
+	pub lang: String,
+	pub display_name: Option<String>,
+	pub handle: Option<String>,
+	pub app_roles: Vec<String>,
+	pub created_at: i64,
+}
+
+/// What [`Auth::identity_by_uid`] / [`Auth::identity_by_id`] answer.
+#[derive(Debug, Clone)]
+pub struct AccountIdentity {
+	pub id: i64,
+	pub uid: AccountId,
+	pub email: String,
+	pub locale: String,
+}
+
+impl AccountIdentity {
+	fn of(a: Account) -> Self {
+		Self { id: a.id, uid: a.uid, email: a.email, locale: a.locale }
+	}
+}
+
+/// One row of [`Auth::account_views`]; `email` only for a caller entitled to it.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountView {
+	pub uid: AccountId,
+	pub display_name: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub email: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Auth {
 	app: App,
-	/// Resolved once here rather than on each `self.store()?` call: `App` is immutable after
-	/// `build()`, so the extension map cannot answer differently later.
-	store: Option<Arc<dyn AuthStore>>,
+	store: Arc<dyn AuthStore>,
 }
 
 impl Auth {
-	pub fn new(app: App) -> Self {
-		let store = app.extensions.get::<Arc<dyn AuthStore>>().cloned();
-		Self { app, store }
+	/// `E-CORE-INTERNAL` when the application registered no `Arc<dyn AuthStore>`.
+	pub fn from_app(app: &App) -> ClResult<Self> {
+		Ok(Self { app: app.clone(), store: routes::store(app)? })
 	}
 
-	fn store(&self) -> ClResult<Arc<dyn AuthStore>> {
-		self.store.clone().ok_or_else(routes::no_store)
+	fn store(&self) -> Arc<dyn AuthStore> {
+		Arc::clone(&self.store)
 	}
 
 	/// The account this call acts as. `Actor::System` has none, which is why every method
@@ -338,7 +380,7 @@ impl Auth {
 		})?;
 		// Deliberately no `login::ensure_usable`: a consumer creating an org from Rust acts
 		// for a still-`PENDING` account. A method that must not serve one says so itself.
-		self.store()?.account_by_id(id).await?.ok_or_else(forbidden)
+		self.store().account_by_id(id).await?.ok_or_else(forbidden)
 	}
 
 	/// `ctx.org_id` resolved to the row, plus the caller's re-read role in it.
@@ -360,7 +402,7 @@ impl Auth {
 	async fn active_org(&self, ctx: &Ctx) -> ClResult<Org> {
 		// The *subject* is the org, so one the caller cannot see reads as absent, never as
 		// forbidden. Lacking the role in an org is the different case.
-		let org = self.store()?.org_by_id(ctx.org()?).await?.ok_or(Error::NotFound)?;
+		let org = self.store().org_by_id(ctx.org()?).await?.ok_or(Error::NotFound)?;
 		if org.status != OrgStatus::Active {
 			return Err(Error::coded(
 				StatusCode::FORBIDDEN,
@@ -397,7 +439,7 @@ impl Auth {
 	/// a stranger cannot tell a suspended org from any other. `org_role` counts no membership on
 	/// a suspended org, so only a `System` ctx, which skips that check, sees `E-AUTH-SUSPENDED`.
 	pub async fn member_on(&self, ctx: &Ctx, org_uid: &OrgId, min: Role) -> ClResult<Org> {
-		let org = self.store()?.org_by_uid(org_uid).await?.ok_or(Error::NotFound)?;
+		let org = self.store().org_by_uid(org_uid).await?.ok_or(Error::NotFound)?;
 		require_member_role_on(&self.app, ctx, org.id, min).await?;
 		if org.status != OrgStatus::Active {
 			return Err(Error::coded(
@@ -425,7 +467,7 @@ impl Auth {
 		let Some(id) = ctx.org_id else {
 			return Ok(None);
 		};
-		let org = self.store()?.org_by_id(id).await?.ok_or_else(forbidden)?;
+		let org = self.store().org_by_id(id).await?.ok_or_else(forbidden)?;
 		// The effective role, not a direct membership row's: a direct `MEMBER` who inherits
 		// `OWNER` would otherwise report `MEMBER` here while `GET /api/org` says `OWNER`. A
 		// direct-but-unaccepted row cannot occur — `ctx.org_id` is only ever an accepted org.
@@ -513,7 +555,7 @@ impl Auth {
 		if !register::is_locale(&locale) {
 			return Err(Error::validation("unsupported locale"));
 		}
-		let store = self.store()?;
+		let store = self.store();
 
 		// Consent is checked before the account exists, so a client holding a superseded
 		// document version cannot register at all.
@@ -608,7 +650,7 @@ impl Auth {
 		purpose: TokenPurpose,
 		token: &str,
 	) -> ClResult<TokenCheck> {
-		let store = self.store()?;
+		let store = self.store();
 		match purpose {
 			TokenPurpose::Activate => {
 				let account = activate::open(&self.app, store.as_ref(), token).await?;
@@ -682,24 +724,9 @@ impl Auth {
 		}
 	}
 
-	/// `auth.registration`, or `closed` while the deprecated `AUTH_REGISTRATION_OPEN` is off
-	/// and the setting was left at `open`.
+	/// `auth.registration`.
 	pub(crate) async fn registration_mode(app: &App) -> ClResult<String> {
-		static WARNED: std::sync::Once = std::sync::Once::new();
-		let mode = app.settings.text("auth.registration").await?;
-		// ponytail: one release of the old variable; delete it with the next release.
-		let old = std::env::var("AUTH_REGISTRATION_OPEN").unwrap_or_default();
-		let old = old.trim().to_lowercase();
-		if old.is_empty() {
-			return Ok(mode);
-		}
-		WARNED.call_once(|| {
-			tracing::warn!("AUTH_REGISTRATION_OPEN is deprecated; set AUTH_REGISTRATION instead");
-		});
-		if mode == "open" && matches!(old.as_str(), "0" | "false" | "no" | "off") {
-			return Ok("closed".to_owned());
-		}
-		Ok(mode)
+		app.settings.text("auth.registration").await
 	}
 
 	/// Verify a password and, unless a confirmed second factor intervenes, mint a session.
@@ -731,7 +758,7 @@ impl Auth {
 			self.require_pow(ctx, "login", req.pow.as_ref()).await?;
 		}
 
-		let store = self.store()?;
+		let store = self.store();
 		let account = store.account_by_email(&email).await?;
 
 		let Some(account) = account else {
@@ -769,7 +796,7 @@ impl Auth {
 		account: &Account,
 		via: &str,
 	) -> ClResult<LoginOutcome> {
-		let store = self.store()?;
+		let store = self.store();
 		if let Some(totp_token) = login::totp_ticket(&self.app, store.as_ref(), account).await? {
 			return Ok(LoginOutcome::TotpRequired { totp_token: Some(totp_token) });
 		}
@@ -791,7 +818,58 @@ impl Auth {
 		Ok(LoginOutcome::Signed(Box::new(self.issue_tokens(account).await?)))
 	}
 
-	/// Sign in with an identity an OAuth provider vouched for ([`oauth::oauth_exchange`]).
+	/// Begins an OAuth flow: the provider's authorize URL and the state `Set-Cookie` value.
+	/// `next` is reduced to a same-origin path, and a `ref` over 128 bytes is dropped.
+	pub async fn oauth_start(
+		&self,
+		ctx: &Ctx,
+		provider: &str,
+		ref_code: Option<String>,
+		next: Option<String>,
+		mode: oauth::Mode,
+	) -> ClResult<(String, String)> {
+		oauth::oauth_start(&self.app, ctx, provider, ref_code, next, mode).await
+	}
+
+	/// Completes a flow from its callback's `code`/`state` and the state cookie: the identity
+	/// and what the cookie carried.
+	pub async fn oauth_exchange(
+		&self,
+		ctx: &Ctx,
+		provider: &str,
+		code: &str,
+		state: &str,
+		cookie: &str,
+	) -> ClResult<(oauth::ExternalIdentity, oauth::Carried)> {
+		oauth::oauth_exchange(&self.app, ctx, provider, code, state, cookie).await
+	}
+
+	/// The caller's linked OAuth identities, oldest first.
+	pub async fn oauth_identities(&self, ctx: &Ctx) -> ClResult<Vec<oauth::IdentityView>> {
+		oauth::oauth_identities(&self.app, ctx).await
+	}
+
+	/// Starts a link-mode flow for the caller (step-up first): the authorize URL and the state
+	/// `Set-Cookie`.
+	///
+	/// # Errors
+	/// The step-up refusals, then `404 E-AUTH-OAUTH-PROVIDER`.
+	pub async fn oauth_connect(
+		&self,
+		ctx: &Ctx,
+		provider: &str,
+		next: Option<String>,
+	) -> ClResult<(String, String)> {
+		oauth::oauth_connect(&self.app, ctx, provider, next).await
+	}
+
+	/// Unlinks one of the caller's identities unless it is the account's last way to sign in.
+	/// Another account's uid is `E-CORE-NOTFOUND`.
+	pub async fn oauth_unlink(&self, ctx: &Ctx, uid: &OauthIdentityId) -> ClResult<()> {
+		oauth::oauth_unlink(&self.app, ctx, uid).await
+	}
+
+	/// Sign in with an identity an OAuth provider vouched for ([`Auth::oauth_exchange`]).
 	///
 	/// A known identity signs its account in. Otherwise a verified email links the identity to
 	/// the account holding that address, or registers a new one under `auth.registration` with
@@ -815,7 +893,7 @@ impl Auth {
 		if let oauth::Mode::Link(_) = carried.mode {
 			return Err(Error::internal("oauth: link mode is not supported"));
 		}
-		let store = self.store()?;
+		let store = self.store();
 		let (account, identity_id) = if let Some(found) =
 			store.oauth_identity_by_subject(&ident.provider, &ident.subject).await?
 		{
@@ -882,7 +960,7 @@ impl Auth {
 		register::validate(email)?;
 		let mode = Self::registration_mode(&self.app).await?;
 		let pending_ref = register::registration_ref(&self.app, &mode, ref_code, email).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let new = NewAccount {
 			email: email.to_owned(),
 			pwd_hash: None,
@@ -917,13 +995,166 @@ impl Auth {
 		token::issue(&self.app, account, Some(Timestamp::now().0)).await
 	}
 
+	// ------------------------------------------------------------ account views
+
+	/// The acting account as a script sees it: identity, profile and app roles. The `acc_` uid is
+	/// the app's identity key, never the internal id, which a core-DB restore can renumber.
+	///
+	/// # Errors
+	/// `E-AUTH-TOKEN` for an actor with no account (`System`).
+	pub async fn me_view(&self, ctx: &Ctx) -> ClResult<MeView> {
+		let a = self.actor_account(ctx).await?;
+		let app_roles = self.store().account_roles(&a.uid).await?;
+		Ok(MeView {
+			uid: a.uid,
+			email: a.email,
+			lang: a.locale,
+			display_name: a.name,
+			handle: a.handle,
+			app_roles,
+			created_at: a.created_at.0,
+		})
+	}
+
+	/// The given accounts' public view. Unknown uids and, outside `Operator`/`System`, accounts
+	/// with no accepted membership in `ctx.org_id` are dropped alike; `email` is filled only for
+	/// `Operator`, `System` and an org Admin/Owner, as [`Self::members`] is admin-only.
+	///
+	/// # Errors
+	/// `E-CORE-VALIDATION` past [`MAX_ACCOUNT_VIEWS`] uids; no org on a member ctx.
+	pub async fn account_views(&self, ctx: &Ctx, uids: &[AccountId]) -> ClResult<Vec<AccountView>> {
+		if uids.len() > MAX_ACCOUNT_VIEWS {
+			return Err(Error::validation(format!(
+				"at most {MAX_ACCOUNT_VIEWS} accounts per call"
+			)));
+		}
+		let store = self.store();
+		let mut rows = store.accounts_by_uid(uids).await?;
+		let mut show_email = true;
+		if !matches!(ctx.actor, Actor::Operator { .. } | Actor::System { .. }) || ctx.is_escalated()
+		{
+			let org = ctx.org()?;
+			show_email = match ctx.actor.account_id() {
+				Some(me) => matches!(
+					store.accepted_membership_role(org, me).await?,
+					Some(Role::Admin | Role::Owner)
+				),
+				None => false,
+			};
+			// One lookup per row, at most MAX_ACCOUNT_VIEWS; batch it in the store if it shows up.
+			let mut kept = Vec::with_capacity(rows.len());
+			for a in rows {
+				if store.accepted_membership_role(org, a.id).await?.is_some() {
+					kept.push(a);
+				}
+			}
+			rows = kept;
+		}
+		Ok(rows
+			.into_iter()
+			.map(|a| AccountView {
+				uid: a.uid,
+				display_name: a.name,
+				email: show_email.then_some(a.email),
+			})
+			.collect())
+	}
+
+	/// The uids of the active orgs, minus the root org, for a job that works for each
+	/// org. Framework only (`require_framework`), so a request cannot enumerate orgs.
+	///
+	/// # Errors
+	/// `E-AUTH-FORBIDDEN` for any other actor.
+	pub async fn active_org_uids(&self, ctx: &Ctx) -> ClResult<Vec<OrgId>> {
+		require_framework(ctx)?;
+		self.store().active_org_uids().await
+	}
+
+	/// Runs `f` once per org with a fresh `Ctx::system(source)` moved into it: every
+	/// [`Self::active_org_uids`] org, or the uids in `only` (an unknown or suspended one skipped).
+	/// An org's error is collected with its uid and never stops the loop. Framework only.
+	///
+	/// # Errors
+	/// `E-AUTH-FORBIDDEN` for any other actor; a store read failing.
+	pub async fn each_org<F, Fut>(
+		&self,
+		ctx: &Ctx,
+		source: &'static str,
+		only: Option<Vec<OrgId>>,
+		mut f: F,
+	) -> ClResult<Vec<(OrgId, Error)>>
+	where
+		F: FnMut(Ctx) -> Fut,
+		Fut: std::future::Future<Output = ClResult<()>>,
+	{
+		let uids = match only {
+			Some(uids) => {
+				require_framework(ctx)?;
+				uids
+			}
+			None => self.active_org_uids(ctx).await?,
+		};
+		let mut failed = Vec::new();
+		for uid in uids {
+			let Some(org) = self.store().org_by_uid(&uid).await? else { continue };
+			if org.status != OrgStatus::Active {
+				continue;
+			}
+			if let Err(e) = f(Ctx::system(source).with_org(org.id)).await {
+				failed.push((uid, e));
+			}
+		}
+		Ok(failed)
+	}
+
+	/// The account behind an `acc_` uid; `None` for an unknown one. No authorization: for a
+	/// trusted caller translating ids or addressing a mail (the address is used, not returned).
+	///
+	/// # Errors
+	/// Propagates the store read.
+	pub async fn identity_by_uid(
+		&self,
+		_ctx: &Ctx,
+		uid: &AccountId,
+	) -> ClResult<Option<AccountIdentity>> {
+		Ok(self.store().account_by_uid(uid).await?.map(AccountIdentity::of))
+	}
+
+	/// [`Self::identity_by_uid`] by internal id, for a crate keyed by it (the spend ledger, refs).
+	///
+	/// # Errors
+	/// Propagates the store read.
+	pub async fn identity_by_id(&self, _ctx: &Ctx, id: i64) -> ClResult<Option<AccountIdentity>> {
+		Ok(self.store().account_by_id(id).await?.map(AccountIdentity::of))
+	}
+
+	/// The internal id behind an `org_` uid; `None` for an unknown one. No authorization, as
+	/// [`Self::identity_by_uid`].
+	///
+	/// # Errors
+	/// Propagates the store read.
+	pub async fn org_id_of(&self, _ctx: &Ctx, uid: &OrgId) -> ClResult<Option<i64>> {
+		Ok(self.store().org_by_uid(uid).await?.map(|o| o.id))
+	}
+
+	/// A live activation token for the account registered under `email` — a test harness's
+	/// stand-in for reading the activation mail. Framework only: the token signs the account in.
+	///
+	/// # Errors
+	/// `E-AUTH-FORBIDDEN` for any other actor; `E-CORE-NOTFOUND` for an unknown address.
+	pub async fn activation_token_for(&self, ctx: &Ctx, email: &str) -> ClResult<String> {
+		require_framework(ctx)?;
+		let account = self.store().account_by_email(email).await?.ok_or(Error::NotFound)?;
+		activate::mint(&self.app, &account).await
+	}
+
 	// ------------------------------------------------------------ orgs
 
 	/// Every org the account belongs to, with its role in each.
 	pub async fn list_orgs(&self, ctx: &Ctx) -> ClResult<Vec<OrgSummary>> {
 		let account = self.actor_account(ctx).await?;
 		Ok(self
-			.store()?
+			.store()
 			.orgs_for_account(account.id)
 			.await?
 			.into_iter()
@@ -942,7 +1173,7 @@ impl Auth {
 	/// administers, with the effective rank — `AuthStore::my_orgs`, capped at [`MAX_MY_ORGS`].
 	pub async fn my_orgs(&self, ctx: &Ctx) -> ClResult<Vec<OrgFact>> {
 		let account = self.actor_account(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let mut facts = store.my_orgs(account.id, MAX_MY_ORGS).await?;
 		// A key reaches exactly the org it was minted for, as `auth_mw::member_role_on`.
 		if matches!(ctx.actor, Actor::Key { .. }) {
@@ -962,7 +1193,7 @@ impl Auth {
 		min_rank: Option<Role>,
 	) -> ClResult<Vec<AccountId>> {
 		let account = self.actor_account(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		if matches!(ctx.actor, Actor::Key { .. }) {
 			let bound = ctx.org_id.ok_or(Error::NotFound)?;
 			require_member_role_on(&self.app, ctx, bound, Role::Admin).await?;
@@ -986,7 +1217,7 @@ impl Auth {
 	pub async fn switch_org(&self, ctx: &Ctx, org_uid: &str) -> ClResult<SwitchResponse> {
 		refuse_impersonation(ctx)?;
 		let account = self.actor_account(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let uid = OrgId::parse(org_uid)?;
 
 		// Eligibility is the *effective* role — a membership on the org or on any ancestor of
@@ -1059,7 +1290,7 @@ impl Auth {
 		let Ok(slug) = mintworks_core::refs::validate_slug(slug) else {
 			return Ok(None);
 		};
-		let org = self.store()?.org_by_slug(&slug).await?;
+		let org = self.store().org_by_slug(&slug).await?;
 		Ok(org
 			.filter(|o| o.status == OrgStatus::Active && o.kind == OrgKind::Shared)
 			.map(|o| OrgPublic { uid: o.uid, name: o.name, slug }))
@@ -1070,7 +1301,7 @@ impl Auth {
 	/// `settings['currency.base']`. `status` is operator-only and deliberately not patchable.
 	pub async fn update_org(&self, ctx: &Ctx, patch: &OrgPatch) -> ClResult<OrgDetail> {
 		let (_account, org, role) = self.admin_of(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 
 		let name = match patch.name.as_deref().map(str::trim) {
 			Some("") => return Err(Error::validation("an org needs a name")),
@@ -1127,7 +1358,7 @@ impl Auth {
 			None => self.admin_of(ctx).await?.1.id,
 		};
 		Ok(self
-			.store()?
+			.store()
 			.members(org_id, MAX_MEMBERS)
 			.await?
 			.into_iter()
@@ -1145,8 +1376,8 @@ impl Auth {
 	}
 
 	/// `org`'s members holding `app_role`, for a caller who is a member of it at any rank: a
-	/// non-member reads `E-CORE-NOTFOUND`. `System` passes that check, as in
-	/// [`Auth::members_in`], so a script binding must refuse an escalated ctx.
+	/// non-member reads `E-CORE-NOTFOUND`. `System` passes that check, an escalated one only on
+	/// its own org (`Ctx::is_escalated`).
 	pub async fn org_peers(
 		&self,
 		ctx: &Ctx,
@@ -1155,7 +1386,7 @@ impl Auth {
 	) -> ClResult<Vec<OrgPeer>> {
 		let org_id = self.member_on(ctx, org, Role::Member).await?.id;
 		Ok(self
-			.store()?
+			.store()
 			.members(org_id, MAX_MEMBERS)
 			.await?
 			.into_iter()
@@ -1176,7 +1407,7 @@ impl Auth {
 	/// simply not the owner gets the ordinary `E-AUTH-FORBIDDEN`, as `admin_of` gives.
 	async fn owner_of(&self, ctx: &Ctx, org_uid: &str) -> ClResult<(Account, Org)> {
 		let account = self.actor_account(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let org = store.org_by_uid(&OrgId::parse(org_uid)?).await?.ok_or(Error::NotFound)?;
 		let role = store
 			.accepted_membership_role(org.id, account.id)
@@ -1205,7 +1436,7 @@ impl Auth {
 	) -> ClResult<()> {
 		let (caller, org) = self.owner_of(ctx, org_uid).await?;
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		// Same rule as `set_member_role`: the subject is an account uid, so one that does not
 		// exist and one outside this org answer identically.
 		let target = store
@@ -1259,7 +1490,7 @@ impl Auth {
 		if org.kind == OrgKind::Root {
 			return Err(Error::conflict("the platform root org cannot be deleted"));
 		}
-		if !self.store()?.delete_org(org.id).await? {
+		if !self.store().delete_org(org.id).await? {
 			return Err(Error::coded(
 				StatusCode::CONFLICT,
 				"E-AUTH-ORG-NOT-EMPTY",
@@ -1299,7 +1530,7 @@ impl Auth {
 		if role == Role::Owner {
 			return Err(Error::conflict("OWNER cannot be assigned through this route"));
 		}
-		let store = self.store()?;
+		let store = self.store();
 		// The *subject* is an account uid, so absent and in-another-org answer identically as
 		// `E-CORE-NOTFOUND`; a `403` would confirm the account.
 		let target = store
@@ -1360,7 +1591,7 @@ impl Auth {
 		if rank == Role::Owner {
 			return Err(owner_app_role());
 		}
-		let store = self.store()?;
+		let store = self.store();
 		let target = store.account_by_uid(account).await?.ok_or(Error::NotFound)?;
 		match store.membership_role(org.id, target.id).await? {
 			None => return Err(Error::NotFound),
@@ -1389,7 +1620,7 @@ impl Auth {
 	/// window is bounded to reads they could already perform.
 	pub async fn remove_member(&self, ctx: &Ctx, account_uid: &str) -> ClResult<()> {
 		let (_caller, org, _role) = self.admin_of(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		// Same rule as `set_member_role`: an account outside this org is not found, not
 		// forbidden.
 		let target = store
@@ -1419,7 +1650,7 @@ impl Auth {
 		let (_caller, org, _role) = self.admin_of(ctx).await?;
 		let email = email.trim().to_lowercase();
 		register::validate(&email)?;
-		let store = self.store()?;
+		let store = self.store();
 		let Some(target) = store.account_by_email(&email).await? else {
 			return Ok(());
 		};
@@ -1442,7 +1673,7 @@ impl Auth {
 	/// Removes every non-personal membership of an erased account; `MembershipRemoved` per
 	/// accepted one, so a subscriber (entitle's seat release) needs no erase hook of its own.
 	async fn drop_memberships(&self, ctx: &Ctx, account: &Account) -> ClResult<()> {
-		let store = self.store()?;
+		let store = self.store();
 		for m in store.orgs_for_account(account.id).await? {
 			if m.kind == OrgKind::Personal {
 				continue;
@@ -1502,7 +1733,7 @@ impl Auth {
 			return Err(Error::validation("an org needs a name"));
 		}
 		bounded("name", name, MAX_NAME_CHARS)?;
-		let store = self.store()?;
+		let store = self.store();
 		// Count-then-insert with no lock, so concurrent creates can overshoot by a few;
 		// fine for an abuse limit, a per-account lock if it ever has to be exact.
 		let max = self.app.settings.int("auth.max_orgs_per_account").await?;
@@ -1653,7 +1884,11 @@ impl Auth {
 	/// Queues an invitation mail for `r` and audits `action` on the ref. The mail failure is
 	/// logged, not propagated: the ref is minted either way and can be seen and revoked.
 	async fn send_invite(&self, ctx: &Ctx, r: &Ref, mail: SendEmail, action: &str, detail: Value) {
-		if let Err(e) = mintworks_email::job::enqueue(&self.app.store, &mail).await {
+		let sent = match mintworks_email::Email::from_app(&self.app) {
+			Ok(email) => email.send(ctx, &mail).await,
+			Err(e) => Err(e),
+		};
+		if let Err(e) = sent {
 			tracing::error!(error = %e, r#ref = r.uid.as_str(), "could not queue the invitation mail");
 		}
 		mintworks_core::audit::log(
@@ -1673,7 +1908,7 @@ impl Auth {
 	pub async fn accept_invite(&self, ctx: &Ctx, code: &str) -> ClResult<OrgId> {
 		refuse_impersonation(ctx)?;
 		let account = self.actor_account(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let refs = Refs::from_app(&self.app)?;
 		let r = refs
 			.by_code(code.trim())
@@ -1805,7 +2040,7 @@ impl Auth {
 		if Self::registration_mode(&self.app).await? == "invite"
 			&& !self.app.settings.flag("auth.invite_personal").await?
 			&& self
-				.store()?
+				.store()
 				.org_by_id(ctx.org()?)
 				.await?
 				.is_some_and(|o| o.kind == OrgKind::Personal)
@@ -1863,7 +2098,7 @@ impl Auth {
 		code: Option<&str>,
 		recovery_code: Option<&str>,
 	) -> ClResult<Tokens> {
-		let store = self.store()?;
+		let store = self.store();
 		let account =
 			login::open_ticket(&self.app, store.as_ref(), ticket, login::TICKET_PURPOSE).await?;
 		self.app
@@ -1913,7 +2148,7 @@ impl Auth {
 	/// org instead of silently switching them to the default.
 	pub async fn refresh(&self, _ctx: &Ctx, refresh_token: &str) -> ClResult<Tokens> {
 		let claims = login::open_refresh(&self.app, refresh_token).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let account = login::account_from_claims(store.as_ref(), &claims).await?;
 		token::issue_in(
 			&self.app,
@@ -1943,7 +2178,7 @@ impl Auth {
 	) -> ClResult<StepUpResponse> {
 		refuse_impersonation(ctx)?;
 		let account = self.actor_account(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 
 		// The `step_up` budget rides on the route layer in [`crate::routes`], keyed on the
 		// account — this route is authenticated, so unlike `login` the key is readable from a
@@ -2009,7 +2244,7 @@ impl Auth {
 	/// the login body minus the tokens.
 	pub async fn me(&self, ctx: &Ctx) -> ClResult<token::LoginBody> {
 		let account = self.actor_account(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let orgs = store.orgs_for_account(account.id).await?;
 		// `ctx.org_id`, not `token::pick_org`'s default: after `switch_org` the
 		// caller is working in a different org, and `/me` reporting the default would name
@@ -2063,7 +2298,7 @@ impl Auth {
 		{
 			return Err(Error::validation("unsupported locale"));
 		}
-		let store = self.store()?;
+		let store = self.store();
 		if let Some(handle) = handle {
 			store.set_handle(account.id, handle.as_deref()).await?;
 			self.audit_handle(ctx, &account.uid).await;
@@ -2094,7 +2329,7 @@ impl Auth {
 	) -> ClResult<()> {
 		require_operator(&self.app, ctx).await?;
 		let handle = handle.map(crate::account::validate_handle).transpose()?;
-		let store = self.store()?;
+		let store = self.store();
 		let target = store.account_by_uid(account).await?.ok_or(Error::NotFound)?;
 		store.set_handle(target.id, handle.as_deref()).await?;
 		self.audit_handle(ctx, &target.uid).await;
@@ -2119,7 +2354,7 @@ impl Auth {
 		if !AccountRoles::declared(&self.app, role) {
 			return Err(unknown_app_role());
 		}
-		let store = self.store()?;
+		let store = self.store();
 		let target = store.account_by_uid(account).await?.ok_or(Error::NotFound)?;
 		let granted_by = match ctx.actor.account_id() {
 			Some(id) => store.account_by_id(id).await?.map(|a| a.uid),
@@ -2167,7 +2402,7 @@ impl Auth {
 		}
 		let email = email.trim().to_lowercase();
 		register::validate(&email)?;
-		let store = self.store()?;
+		let store = self.store();
 		let existing = store.account_by_email(&email).await?;
 		if let Some(target) = existing.filter(|a| a.status != AccountStatus::Anonymized) {
 			self.set_account_role(ctx, &target.uid, role, true).await?;
@@ -2211,7 +2446,7 @@ impl Auth {
 		ctx: &Ctx,
 		account: Option<&AccountId>,
 	) -> ClResult<Vec<String>> {
-		let store = self.store()?;
+		let store = self.store();
 		let Some(uid) = account else {
 			return store.account_roles(&self.actor_account(ctx).await?.uid).await;
 		};
@@ -2235,7 +2470,7 @@ impl Auth {
 		if !AccountRoles::declared(&self.app, role) {
 			return Err(unknown_app_role());
 		}
-		self.store()?.accounts_with_role(role, MAX_ROLE_HOLDERS).await
+		self.store().accounts_with_role(role, MAX_ROLE_HOLDERS).await
 	}
 
 	/// One account by exact (normalised) email or uid, for an operator console — operator or
@@ -2252,7 +2487,7 @@ impl Auth {
 		uid: Option<&str>,
 	) -> ClResult<Option<AccountDetail>> {
 		require_operator(&self.app, ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let account = match (email, uid) {
 			(Some(e), None) => {
 				bounded("email", e, 254)?;
@@ -2305,7 +2540,7 @@ impl Auth {
 			));
 		}
 		Ok(self
-			.store()?
+			.store()
 			.handles(uids)
 			.await?
 			.into_iter()
@@ -2372,7 +2607,7 @@ impl Auth {
 		// The `password_reset` bucket is charged by the route layer, keyed on IP rather than the
 		// submitted address — which is why it may deny outright: no attacker can park on a
 		// victim's address and close their way out.
-		let store = self.store()?;
+		let store = self.store();
 		let account = store.account_by_email(&email).await?;
 		if let Some(account) = &account
 			&& account.status == AccountStatus::Pending
@@ -2419,7 +2654,7 @@ impl Auth {
 		recovery_code: Option<&str>,
 		new_password: String,
 	) -> ClResult<LoginOutcome> {
-		let store = self.store()?;
+		let store = self.store();
 		let account = reset::open(&self.app, store.as_ref(), token).await?;
 		login::ensure_usable(&account)?;
 		register::validate_password(&new_password)?;
@@ -2512,7 +2747,7 @@ impl Auth {
 	) -> ClResult<Tokens> {
 		refuse_impersonation(ctx)?;
 		let account = self.actor_account(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		// The same gate `step_up` applies: this mints `auth_at = now`, and verifying the password
 		// alone granted what `step_up` refuses. One shared function keeps the two from drifting.
 		if let Err(e) =
@@ -2559,7 +2794,7 @@ impl Auth {
 		self.require_pow(ctx, "resend-activation", proof).await?;
 
 		let email = email.trim().to_lowercase();
-		let store = self.store()?;
+		let store = self.store();
 		if let Some(account) = store.account_by_email(&email).await?
 			&& account.status == AccountStatus::Pending
 		{
@@ -2592,7 +2827,7 @@ impl Auth {
 	pub async fn enrol_totp(&self, ctx: &Ctx) -> ClResult<totp::Enrolment> {
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
 		let account = self.actor_account(ctx).await?;
-		totp::begin_enrolment(&self.app, self.store()?.as_ref(), &account).await
+		totp::begin_enrolment(&self.app, self.store().as_ref(), &account).await
 	}
 
 	/// Confirm enrolment and hand out the recovery codes, which are shown once and stored
@@ -2601,7 +2836,7 @@ impl Auth {
 	pub async fn confirm_totp(&self, ctx: &Ctx, code: &str) -> ClResult<totp::RecoveryCodes> {
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
 		let account = self.actor_account(ctx).await?;
-		let codes = totp::confirm(&self.app, self.store()?.as_ref(), &account, code).await?;
+		let codes = totp::confirm(&self.app, self.store().as_ref(), &account, code).await?;
 
 		// Never the secret or the codes themselves — only that the factor now exists.
 		mintworks_core::audit::log(
@@ -2621,7 +2856,7 @@ impl Auth {
 	pub async fn remove_totp(&self, ctx: &Ctx) -> ClResult<()> {
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
 		let account = self.actor_account(ctx).await?;
-		self.store()?.delete_totp(account.id).await?;
+		self.store().delete_totp(account.id).await?;
 
 		mintworks_core::audit::log(
 			&self.app.store,
@@ -2684,7 +2919,7 @@ impl Auth {
 				"a PENDING account cannot be suspended; it has no route back",
 			));
 		}
-		let store = self.store()?;
+		let store = self.store();
 		store.set_account_status(target.id, status).await?;
 		mintworks_core::audit::log(
 			&self.app.store,
@@ -2703,7 +2938,7 @@ impl Auth {
 	/// step-up.
 	pub async fn revoke_tokens(&self, ctx: &Ctx, account_uid: &str) -> ClResult<()> {
 		let target = self.operator_target(ctx, account_uid).await?;
-		self.store()?.bump_token_epoch(target.id).await?;
+		self.store().bump_token_epoch(target.id).await?;
 		mintworks_core::audit::log(
 			&self.app.store,
 			ctx,
@@ -2721,7 +2956,7 @@ impl Auth {
 	async fn operator_target(&self, ctx: &Ctx, account_uid: &str) -> ClResult<Account> {
 		mintworks_core::auth_mw::require_operator(&self.app, ctx).await?;
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
-		self.store()?
+		self.store()
 			.account_by_uid(&AccountId::parse(account_uid)?)
 			.await?
 			.ok_or(Error::NotFound)
@@ -2767,7 +3002,7 @@ impl Auth {
 		}
 
 		let sha256 = hex::encode(Sha256::digest(new.body.as_bytes()));
-		let store = self.store()?;
+		let store = self.store();
 		store
 			.insert_legal_doc(&NewLegalDoc {
 				kind: new.kind.clone(),
@@ -2816,7 +3051,7 @@ impl Auth {
 		// A signed-in caller gets their **own** locale; only an anonymous one may choose.
 		// `record_consent` anchors evidence on `account.locale` and versions collide across
 		// locales, so `?locale=en` on a `hu` account recorded the wrong row's hash as evidence.
-		let store = self.store()?;
+		let store = self.store();
 		let account_locale = match ctx.actor.account_id() {
 			Some(id) => store.account_by_id(id).await?.map(|a| a.locale),
 			None => None,
@@ -2846,7 +3081,7 @@ impl Auth {
 	pub async fn list_consents(&self, ctx: &Ctx) -> ClResult<Vec<ConsentBody>> {
 		let account = self.actor_account(ctx).await?;
 		Ok(self
-			.store()?
+			.store()
 			.list_consents(account.id)
 			.await?
 			.into_iter()
@@ -2867,7 +3102,7 @@ impl Auth {
 	pub async fn withdraw_consent(&self, ctx: &Ctx, kind: LegalKind) -> ClResult<()> {
 		refuse_impersonation(ctx)?;
 		let account = self.actor_account(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		if !consent::withdrawable(&self.app, &kind) {
 			return Err(Error::conflict(
 				"that document cannot be withdrawn while the account is active — delete the \
@@ -2909,7 +3144,7 @@ impl Auth {
 	pub async fn record_consent(&self, ctx: &Ctx, req: &ConsentGrant) -> ClResult<ConsentBody> {
 		refuse_impersonation(ctx)?;
 		let account = self.actor_account(ctx).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let now = Timestamp::now();
 
 		if !consent::known(&self.app, &req.kind) {
@@ -3018,7 +3253,7 @@ impl Auth {
 				.acquire()
 				.await
 				.map_err(|e| Error::internal(format!("export semaphore closed: {e}")))?;
-			self.store()?.export_account(account.id, gdpr::EXPORT).await?
+			self.store().export_account(account.id, gdpr::EXPORT).await?
 		};
 		let Value::Object(doc) = gdpr::document(rows)? else {
 			return Err(Error::internal("export document is not an object"));
@@ -3066,7 +3301,7 @@ impl Auth {
 			return Err(Error::conflict("this account has already been anonymized"));
 		}
 
-		let store = self.store()?;
+		let store = self.store();
 		// Refused rather than allowed to orphan the organisation: `anonymize_account` scrubs the
 		// personal org only, so an org this account owns would keep pointing at the erased row.
 		// `transfer_ownership` and `delete_org` are the two ways out, and the message names them.
@@ -3146,7 +3381,7 @@ impl Auth {
 		let (account, org, _) = self.active_of(ctx).await?;
 		bounded("name", name, MAX_NAME_CHARS)?;
 		let scopes = self.checked_scopes(scopes)?;
-		let store = self.store()?;
+		let store = self.store();
 
 		let max = self.app.settings.int("auth.api_keys_max").await?;
 
@@ -3222,7 +3457,7 @@ impl Auth {
 	pub async fn list_api_keys(&self, ctx: &Ctx) -> ClResult<Vec<apikey::ApiKeyView>> {
 		let (account, org, role) = self.active_of(ctx).await?;
 		Ok(self
-			.store()?
+			.store()
 			.api_keys_for_org(org.id)
 			.await?
 			.into_iter()
@@ -3250,7 +3485,7 @@ impl Auth {
 	async fn own_or_admin_key(&self, ctx: &Ctx, uid: &ApiKeyId) -> ClResult<ApiKey> {
 		let (account, org, role) = self.active_of(ctx).await?;
 		let key = self
-			.store()?
+			.store()
 			.api_keys_for_org(org.id)
 			.await?
 			.into_iter()
@@ -3277,7 +3512,7 @@ impl Auth {
 		bounded("name", name, MAX_NAME_CHARS)?;
 		let uid = ApiKeyId::parse(uid).map_err(|_| Error::NotFound)?;
 		self.own_or_admin_key(ctx, &uid).await?;
-		if !self.store()?.rename_api_key(org.id, &uid, name.trim()).await? {
+		if !self.store().rename_api_key(org.id, &uid, name.trim()).await? {
 			return Err(Error::NotFound);
 		}
 		mintworks_core::audit::log(
@@ -3299,7 +3534,7 @@ impl Auth {
 		let (_, org, _) = self.active_of(ctx).await?;
 		let uid = ApiKeyId::parse(uid).map_err(|_| Error::NotFound)?;
 		self.own_or_admin_key(ctx, &uid).await?;
-		if !self.store()?.revoke_api_key(org.id, &uid, Timestamp::now()).await? {
+		if !self.store().revoke_api_key(org.id, &uid, Timestamp::now()).await? {
 			return Err(Error::NotFound);
 		}
 		mintworks_core::audit::log(
@@ -3347,7 +3582,7 @@ impl Auth {
 	pub async fn begin_passkey_registration(&self, ctx: &Ctx) -> ClResult<(Value, String)> {
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
 		let account = self.actor_account(ctx).await?;
-		let existing = self.store()?.webauthn_for_account(account.id).await?;
+		let existing = self.store().webauthn_for_account(account.id).await?;
 		let max = self.app.settings.int("auth.webauthn_max").await?;
 		if i64::try_from(existing.len()).unwrap_or(i64::MAX) >= max {
 			return Err(Error::conflict(format!("at most {max} passkeys per account")));
@@ -3392,7 +3627,7 @@ impl Auth {
 		// Re-read at the insert, not only at the challenge: the two ends of one registration are
 		// separate requests, so the challenge-time check is an early refusal and this is the cap.
 		let max = self.app.settings.int("auth.webauthn_max").await?;
-		let Some(row) = self.store()?.put_webauthn_credential(&new, max).await? else {
+		let Some(row) = self.store().put_webauthn_credential(&new, max).await? else {
 			return Err(Error::conflict(format!("at most {max} passkeys per account")));
 		};
 		mintworks_core::audit::log(
@@ -3412,7 +3647,7 @@ impl Auth {
 	pub async fn list_passkeys(&self, ctx: &Ctx) -> ClResult<Vec<PasskeyView>> {
 		let account = self.actor_account(ctx).await?;
 		Ok(self
-			.store()?
+			.store()
 			.webauthn_for_account(account.id)
 			.await?
 			.iter()
@@ -3426,7 +3661,7 @@ impl Auth {
 		refuse_impersonation(ctx)?;
 		let account = self.actor_account(ctx).await?;
 		bounded("name", name, MAX_NAME_CHARS)?;
-		if !self.store()?.rename_webauthn(account.id, credential_id, name.trim()).await? {
+		if !self.store().rename_webauthn(account.id, credential_id, name.trim()).await? {
 			return Err(Error::NotFound);
 		}
 		mintworks_core::audit::log(
@@ -3447,7 +3682,7 @@ impl Auth {
 	pub async fn remove_passkey(&self, ctx: &Ctx, credential_id: &str) -> ClResult<()> {
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
 		let account = self.actor_account(ctx).await?;
-		if !self.store()?.delete_webauthn(account.id, credential_id).await? {
+		if !self.store().delete_webauthn(account.id, credential_id).await? {
 			return Err(Error::NotFound);
 		}
 		mintworks_core::audit::log(
@@ -3475,7 +3710,7 @@ impl Auth {
 	pub async fn passkey_login(&self, ctx: &Ctx, body: webauthn::LoginBody) -> ClResult<Tokens> {
 		let (account, credential_id, credential) =
 			self.verify_assertion(&body.assertion, &body.blob, None).await?;
-		self.store()?
+		self.store()
 			.touch_webauthn(&credential_id, &credential, Timestamp::now())
 			.await?;
 		mintworks_core::audit::log(
@@ -3499,7 +3734,7 @@ impl Auth {
 	) -> ClResult<()> {
 		let (_, credential_id, credential) =
 			self.verify_assertion(&proof.assertion, &proof.blob, Some(account.id)).await?;
-		self.store()?
+		self.store()
 			.touch_webauthn(&credential_id, &credential, Timestamp::now())
 			.await?;
 		Ok(())
@@ -3517,7 +3752,7 @@ impl Auth {
 		// The challenge is opened — and its `jti` spent — before the credential is resolved, so an
 		// assertion naming an unknown credential id cannot leave its blob replayable.
 		let state = webauthn::open(&self.app, blob).await?;
-		let store = self.store()?;
+		let store = self.store();
 		let credential_id = assertion.id.clone();
 		let row = store
 			.webauthn_by_credential_id(&credential_id)

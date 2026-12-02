@@ -21,7 +21,7 @@ export function Generate() {
 			await api.post('/api/demo/generate', { idem: crypto.randomUUID() })
 			setUpsell(false)
 		} catch (e) {
-			if (e instanceof ServerError && e.errCode === 'E-ENT-EXHAUSTED') setUpsell(true)
+			if (e instanceof ServerError && e.errCode === 'E-ENTITLE-EXHAUSTED') setUpsell(true)
 			else setError(errMsg(e))
 		} finally {
 			setBusy(false)

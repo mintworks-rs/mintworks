@@ -23,8 +23,8 @@ use crate::store::{
 
 pub(crate) const DAY: i64 = 86_400;
 
-pub const E_FAMILY_LIVE: &str = "E-PLAN-FAMILY-LIVE";
-pub const E_TRIAL_USED: &str = "E-PLAN-TRIAL-USED";
+pub const E_FAMILY_LIVE: &str = "E-PLANS-FAMILY-LIVE";
+pub const E_TRIAL_USED: &str = "E-PLANS-TRIAL-USED";
 
 fn family_live() -> Error {
 	Error::coded(StatusCode::CONFLICT, E_FAMILY_LIVE, "a subscription in this family is live")
@@ -369,7 +369,7 @@ async fn lost(
 		return Err(e);
 	}
 	let sys = ctx.clone().as_system("plans");
-	if let Err(d) = Invoices::new(plans.app.clone()).delete_draft(&sys, draft.uid.as_str()).await {
+	if let Err(d) = Invoices::from_app(&plans.app)?.delete_draft(&sys, draft.uid.as_str()).await {
 		tracing::warn!(invoice = %draft.uid, error = %d, "unlinked checkout draft kept");
 	}
 	Err(e)

@@ -29,14 +29,14 @@ of the JavaScript.
 The same application, the same six routes, the same SPA: **1,323 lines of Rust src across six
 files, 450 lines of Rune across five.** Two of the six Rust files have no counterpart at all —
 `store.rs` (338 lines: the `bookings` DDL, the `BookingStore` trait and its impl, the migration
-module) collapses into one `app.object_type` declaration, and `main.rs` (125 lines of
+module) collapses into one `app.table` declaration, and `main.rs` (125 lines of
 composition root) is `mintworks` itself. What is left is the same shape method for method.
 
 The Rune side is also *shorter than its own logic*, because one thing genuinely disappears.
 `bookings.rs` carries a checkout claim protocol — a `chk_<ULID>` token, `by_checkout`,
 `release`, `orphaned_claims` and an `A-BOOKING-ORPHANED` alert — for one reason: `Invoices::draft`
 owns its own transaction, so `settle` is a second write and a crash between the two bills a set
-twice. `tx::with` spans both writes, and the condition the alert watches for becomes
+twice. `tx::run` spans both writes, and the condition the alert watches for becomes
 unreachable. That is the strongest argument the scripting runtime has: not fewer lines, but one
 fewer failure mode.
 

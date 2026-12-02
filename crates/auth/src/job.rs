@@ -12,7 +12,7 @@
 //! with an hour already spent off a 2 h reset window.
 //!
 //! Wired by the application with `AppBuilder::jobs(mintworks_auth::job::register)`, next to
-//! `mintworks_email::job::register` — the plain `SEND_EMAIL` kind still carries every mail that
+//! `mintworks_email::register` — the plain `SEND_EMAIL` kind still carries every mail that
 //! has no link in it (the welcome mail).
 
 use std::sync::Arc;
@@ -50,7 +50,7 @@ pub struct LinkMail {
 	pub kind: LinkKind,
 }
 
-/// Queue one link mail. Un-deduplicated for the same reason `mintworks_email::job::enqueue` is:
+/// Queue one link mail. Un-deduplicated for the same reason `mintworks_email::Email::send` is:
 /// a resend-activation and a second reset request are legitimate repeats.
 pub async fn enqueue(
 	store: &Arc<dyn CoreStore>,
@@ -76,7 +76,10 @@ pub fn register(runner: &mut Runner, app: App) {
 async fn run(app: &App, job: &Job) -> ClResult<()> {
 	let mail: LinkMail = serde_json::from_str(&job.payload)
 		.map_err(|e| Error::validation(format!("bad {KIND} payload: {e}")))?;
-	mintworks_email::job::deliver(app, render(app, &mail).await?).await
+	let email = mintworks_email::Email::from_app(app)?;
+	email
+		.deliver(&mintworks_core::ctx::Ctx::system("auth"), render(app, &mail).await?)
+		.await
 }
 
 /// Mint the token and build the mail. Public so a test can drive the same path the handler

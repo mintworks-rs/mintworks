@@ -64,29 +64,27 @@ async fn put(c: Ref<ScriptCtx>, body: Ref<RequestBody>, opts: Value) -> R<String
 			return Err(bad("blob::put: the body is not a PNG or JPEG image of type `mime`"));
 		}
 	}
-	let uid = Blobs::new(&app)
+	let uid = Blobs::from_app(&app)?
 		.put_upload(&ctx, org, upload, &o.mime, o.name.as_deref())
 		.await
 		.map_err(ScriptError)?;
 	Ok(uid.to_string())
 }
 
-/// `blob::claim(ctx, uid, ref)` — idempotent per `ref`; joins an open `tx::with`.
+/// `blob::claim(ctx, uid, ref)` — idempotent per `ref`; joins an open `tx::run`.
 #[rune::function]
 async fn claim(c: Ref<ScriptCtx>, uid: Ref<str>, holder: Ref<str>) -> R<()> {
-	tx::outside_app_tx("blob::claim")?;
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	Blobs::new(&app).claim(&ctx, &uid, &holder).await.map_err(ScriptError)
+	Blobs::from_app(&app)?.claim(&ctx, &uid, &holder).await.map_err(ScriptError)
 }
 
 /// `blob::release(ctx, uid, ref)` — the last release starts `blob.unclaimed_ttl_secs`.
 #[rune::function]
 async fn release(c: Ref<ScriptCtx>, uid: Ref<str>, holder: Ref<str>) -> R<()> {
-	tx::outside_app_tx("blob::release")?;
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	Blobs::new(&app).release(&ctx, &uid, &holder).await.map_err(ScriptError)
+	Blobs::from_app(&app)?.release(&ctx, &uid, &holder).await.map_err(ScriptError)
 }
 
 /// `blob::refs(ctx, uid)` — the holders, as `[ref]`.
@@ -94,7 +92,7 @@ async fn release(c: Ref<ScriptCtx>, uid: Ref<str>, holder: Ref<str>) -> R<()> {
 async fn refs(c: Ref<ScriptCtx>, uid: Ref<str>) -> R<Vec<String>> {
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	Blobs::new(&app).refs(&ctx, &uid).await.map_err(ScriptError)
+	Blobs::from_app(&app)?.refs(&ctx, &uid).await.map_err(ScriptError)
 }
 
 /// `blob::open(ctx, uid)` — a handle `resp::stream` serves with the blob's own mime.
@@ -102,7 +100,7 @@ async fn refs(c: Ref<ScriptCtx>, uid: Ref<str>) -> R<Vec<String>> {
 async fn open(c: Ref<ScriptCtx>, uid: Ref<str>) -> R<FileHandle> {
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let (blob, path) = Blobs::new(&app).open(&ctx, &uid).await.map_err(ScriptError)?;
+	let (blob, path) = Blobs::from_app(&app)?.open(&ctx, &uid).await.map_err(ScriptError)?;
 	Ok(FileHandle { path, mime: Some(blob.mime), name: blob.name, attachment: true })
 }
 

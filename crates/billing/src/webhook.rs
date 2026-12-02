@@ -16,6 +16,7 @@ use mintworks_core::app::App;
 use mintworks_core::error::StatusCode;
 use mintworks_core::prelude::*;
 
+use crate::E_PROVIDER;
 use crate::allocate;
 use crate::provider::providers;
 
@@ -40,9 +41,9 @@ async fn handle(
 	body: &[u8],
 	query: Option<&str>,
 ) -> ClResult<()> {
-	let provider = providers(app)?.get(provider_id).ok_or_else(|| {
-		Error::coded(StatusCode::BAD_REQUEST, "E-PAY-PROVIDER", "unknown provider")
-	})?;
+	let provider = providers(app)?
+		.get(provider_id)
+		.ok_or_else(|| Error::coded(StatusCode::BAD_REQUEST, E_PROVIDER, "unknown provider"))?;
 
 	// Barion has been documented to send `paymentId` in the callback body *and* in the callback
 	// URL's query string, and which one arrives has changed between their API versions. The

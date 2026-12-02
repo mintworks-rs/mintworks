@@ -25,6 +25,10 @@ pub enum Level {
 	OrgOwner,
 	/// ADMIN/OWNER on the root org.
 	Operator,
+	/// A declared `app.member_role` on the caller's direct membership in the acting org.
+	MemberRole,
+	/// A declared `app.account_role` on the caller's account.
+	AccountRole,
 	/// Gated by a deployment secret, not by a subject; the fixture leaves it unset so every
 	/// subject sees 404.
 	Secret,
@@ -387,7 +391,9 @@ pub fn routes() -> Vec<RouteSpec> {
 			.scope("invoice")
 			.gated(),
 		// A path id with no object: `levels::skipped`, so drift-only. Any member; 204 when invalid.
-		r(M::GET, "/api/vies/{euVatId}", OrgMember).scope("invoice").gated(),
+		r(M::GET, "/api/invoices/lookup/vies/{euVatId}", OrgMember)
+			.scope("invoice")
+			.gated(),
 		// invoice::org_invoices
 		r(M::POST, "/api/invoices", SellerAdmin).scope("invoice").gated(),
 		r(M::PATCH, "/api/invoices/{uid}", SellerAdmin)
@@ -447,8 +453,8 @@ pub fn routes() -> Vec<RouteSpec> {
 			.gated()
 			.obj(K::IssuedInvoice),
 		// The seller's intro: read through the seller's org, written by its admin.
-		r(M::GET, "/api/invoice-mail/intro", OrgMember).scope("invoice").gated(),
-		r(M::PUT, "/api/invoice-mail/intro", SellerAdmin)
+		r(M::GET, "/api/invoices/mail/intro", OrgMember).scope("invoice").gated(),
+		r(M::PUT, "/api/invoices/mail/intro", SellerAdmin)
 			.body(|_| {
 				Some(json!({
 					"invoice": { "hu": "", "en": "" },
@@ -472,8 +478,8 @@ pub fn routes() -> Vec<RouteSpec> {
 			.obj(K::IssuedInvoice),
 		// billing::org_manage. A future `paidOn` is 400 past authz (Allow) and leaves the shared
 		// invoice unpaid; no step-up.
-		r(M::POST, "/api/invoices/{uid}/payments/manual", SellerAdmin)
-			.body(|_| Some(json!({ "paidOn": "2999-01-01" })))
+		r(M::POST, "/api/payments/manual", SellerAdmin)
+			.body(|o| Some(json!({ "invoiceUid": o.key, "paidOn": "2999-01-01" })))
 			.scope("billing")
 			.gated()
 			.obj(K::IssuedInvoice),
@@ -481,7 +487,7 @@ pub fn routes() -> Vec<RouteSpec> {
 			.scope("invoice")
 			.gated()
 			.obj(K::IssuedInvoice),
-		r(M::GET, "/api/invoice-counts", OrgMember).scope("invoice").gated(),
+		r(M::GET, "/api/invoices/counts", OrgMember).scope("invoice").gated(),
 		// invoice::org_seller (unscoped)
 		r(M::POST, "/api/seller", OrgAdmin).gated(),
 		r(M::PUT, "/api/seller", SellerAdmin).gated(),
@@ -504,8 +510,11 @@ pub fn routes() -> Vec<RouteSpec> {
 		r(M::GET, "/api/seller/logo/{uid}", OrgMember).gated().obj(K::SellerLogo),
 		// nav::org_credentials (unscoped)
 		r(M::GET, "/api/nav/credentials", SellerAdmin).gated(),
-		// Admin on the seller's org; `levels::skipped` (no object), so drift-only.
-		r(M::GET, "/api/nav/taxpayer/{taxNo}", SellerAdmin).gated(),
+		// nav::lookup, scoped `invoice` like VIES: Admin on the seller's org; `levels::skipped`
+		// (no object), so drift-only.
+		r(M::GET, "/api/invoices/lookup/taxpayer/{taxNo}", SellerAdmin)
+			.scope("invoice")
+			.gated(),
 		// No stored credentials in the fixture: the admin gets past the gate to 409.
 		r(M::POST, "/api/nav/credentials/test", SellerAdmin).stepup().gated(),
 		// invoice::public — the ref code is the credential, so no subject gets past a bad
@@ -661,6 +670,16 @@ pub fn routes() -> Vec<RouteSpec> {
 			.stepup()
 			.gated()
 			.obj(K::Offer),
+		// The Rune route-policy methods, one route each (`fixture::SCRIPT`). Unscoped: no `.scope`.
+		r(M::GET, "/api/app/policy/none", Public),
+		// Optional is Public to the oracle: an unusable credential is treated as absent.
+		r(M::GET, "/api/app/policy/optional", Public),
+		r(M::GET, "/api/app/policy/required", Authenticated).gated(),
+		r(M::GET, "/api/app/policy/org-admin", OrgAdmin).gated(),
+		r(M::GET, "/api/app/policy/member-role", MemberRole).gated(),
+		r(M::GET, "/api/app/policy/account-role", AccountRole).gated(),
+		r(M::GET, "/api/app/policy/operator", Operator).gated(),
+		r(M::POST, "/api/app/policy/step-up", Authenticated).stepup().gated(),
 	];
 	#[cfg(feature = "ai")]
 	v.extend([

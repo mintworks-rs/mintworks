@@ -3,7 +3,7 @@
 //! and the lease sweep.
 
 use mintworks_agent::ids::{RunId, ThreadId};
-use mintworks_agent::store::{AgentRunStore, EventKind, NewRun, Run, RunStatus};
+use mintworks_agent::{AgentRunStore, EventKind, NewRun, Run, RunStatus};
 use mintworks_core::prelude::Timestamp;
 
 use crate::{Harness, fresh};

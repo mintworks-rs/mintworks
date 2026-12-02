@@ -446,7 +446,7 @@ export interface CorrectResult {
 	draftUid: string
 }
 
-/** `POST /api/invoices/{uid}/payments/manual`. `paidOn` is `YYYY-MM-DD`, not in the future;
+/** `POST /api/payments/manual`, without the `invoiceUid` `useRecordPayment` adds. `paidOn` is `YYYY-MM-DD`, not in the future;
  *  an absent `amount` pays the remainder. A retry under the same `requestId` records nothing
  *  twice; the same key on another invoice is 409 `E-CORE-CONFLICT`. */
 export interface ManualPaymentBody {
@@ -508,7 +508,7 @@ export interface Timeline {
 	navDiff: NavDiff | null
 }
 
-/** `GET /api/invoice-counts`: the "needs attention" numbers across the acting org's seller. */
+/** `GET /api/invoices/counts`: the "needs attention" numbers across the acting org's seller. */
 export interface InvoiceCounts {
 	drafts: number
 	navError: number
@@ -679,14 +679,14 @@ export interface NavArchive {
 	responseXml: string
 }
 
-/** `GET /api/nav/taxpayer/{taxNo}` (Admin); a 204 (unknown, invalid, NAV down) reads as null. */
+/** `GET /api/invoices/lookup/taxpayer/{taxNo}` (Admin); a 204 (unknown, invalid, NAV down) reads as null. */
 export interface TaxpayerLookup {
 	name: string
 	taxNumber: string
 	address: { postcode: string; city: string; street: string } | null
 }
 
-/** `GET /api/vies/{euVatId}`; a 204 reads as null. */
+/** `GET /api/invoices/lookup/vies/{euVatId}`; a 204 reads as null. */
 export interface ViesLookup {
 	name: string | null
 	address: string | null

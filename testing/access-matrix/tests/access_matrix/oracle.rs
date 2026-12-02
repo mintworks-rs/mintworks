@@ -181,7 +181,7 @@ fn level(s: &SubjectFacts, r: &RouteSpec, o: Option<&Obj>) -> Option<&'static st
 		_ if s.personal && r.level == Level::SellerAdmin => Some("E-CORE-NOTFOUND"),
 		// `counts` aggregates the whole seller, so it takes Member on the seller's own org: a
 		// business-unit-only member is refused, and the PERSONAL org has no seller.
-		Level::OrgMember if r.path == "/api/invoice-counts" => {
+		Level::OrgMember if r.path == "/api/invoices/counts" => {
 			if s.personal {
 				Some("E-CORE-NOTFOUND")
 			} else if seller_org(acting(s)).is_some_and(|org| role(s, org).is_some()) {
@@ -193,7 +193,7 @@ fn level(s: &SubjectFacts, r: &RouteSpec, o: Option<&Obj>) -> Option<&'static st
 		Level::OrgMember | Level::OrgAdmin
 			if s.personal
 				&& ((r.method == Method::GET
-					&& ["/api/seller", "/api/services", "/api/invoice-mail"]
+					&& ["/api/seller", "/api/services", "/api/invoices/mail/intro"]
 						.iter()
 						.any(|p| r.path.starts_with(p)))
 					// `quote` reads the buyer's own seller catalogue.
@@ -238,6 +238,8 @@ fn level(s: &SubjectFacts, r: &RouteSpec, o: Option<&Obj>) -> Option<&'static st
 			}
 		}
 		Level::Operator => (!admin(role(s, OrgTag::Root))).then_some("E-AUTH-FORBIDDEN"),
+		// No roster subject holds an app role; the holders are curated rows.
+		Level::MemberRole | Level::AccountRole => FORBIDDEN,
 	}
 }
 
@@ -248,7 +250,7 @@ fn stepup(s: &SubjectFacts, r: &RouteSpec, _: Option<&Obj>) -> Option<&'static s
 	Some(if s.kind == Kind::Session { "E-AUTH-STEPUP" } else { "E-AUTH-STEPUP-IMPOSSIBLE" })
 }
 
-/// Another tenant's object is NOTFOUND, never 403. Every level but Operator is confined, and
+/// Another org's object is NOTFOUND, never 403. Every level but Operator is confined, and
 /// OrgOwner's membership check on the named org already is its object check.
 fn object(s: &SubjectFacts, r: &RouteSpec, o: Option<&Obj>) -> Option<&'static str> {
 	let o = o.filter(|o| r.object.is_some() && !o.kind.global())?;

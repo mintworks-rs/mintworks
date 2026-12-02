@@ -127,4 +127,32 @@ async fn check_refuses_once_a_window_is_spent() {
 	);
 }
 
+#[tokio::test]
+async fn an_escalated_ctx_reads_only_its_own_orgs_ledger() {
+	let db = TmpDb::new("escalated");
+	let app = app(&db).await;
+	let root = app.store.root_org_id().await.unwrap();
+	spend::record(&app, &UsageRow { org_id: Some(root), ..row(1, 5) })
+		.await
+		.unwrap();
+	spend::record(&app, &UsageRow { org_id: Some(root + 99), ..row(1, 7) })
+		.await
+		.unwrap();
+	let q = spend::UsageQuery {
+		since: Timestamp(0),
+		until: None,
+		by: Vec::new(),
+		org_id: None,
+		subject: None,
+		kind: None,
+		account_id: None,
+	};
+
+	let ctx = mintworks_core::Ctx::public("x").with_org(root).as_system("s");
+	let groups = spend::usage_for(&app, &ctx, q.clone()).await.unwrap();
+	assert_eq!(groups.iter().map(|g| g.micro_eur).sum::<i64>(), 5);
+	let all = spend::usage_for(&app, &mintworks_core::Ctx::system("job"), q).await.unwrap();
+	assert_eq!(all.iter().map(|g| g.micro_eur).sum::<i64>(), 12);
+}
+
 // vim: ts=4

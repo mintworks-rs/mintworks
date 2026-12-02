@@ -21,7 +21,7 @@ const LEGAL_VERSION: &str = "2026-09-17";
 const SELLER_ID: i64 = 1;
 
 pub async fn run(app: App) -> ClResult<()> {
-	// Early, before the database is touched: a bad `email.template_dir` or an undecryptable
+	// Early, before the database is touched: a bad `email.app_template_dir` or an undecryptable
 	// `email.smtp.password` otherwise surfaces only as `SEND_EMAIL` jobs retrying on backoff, so a
 	// deployment can drop every activation link it sends and nothing says so.
 	mintworks_email::check_email_settings(&app).await?;
@@ -121,7 +121,7 @@ async fn seller(app: &App, ctx: &Ctx, org_id: i64) -> ClResult<()> {
 		bank_name: env_opt("SELLER_BANK_NAME").map_or(Patch::Undefined, Patch::Value),
 		..Default::default()
 	};
-	Invoices::new(app.clone()).sync_seller(ctx, &patch).await?;
+	Invoices::from_app(app)?.sync_seller(ctx, &patch).await?;
 	Ok(())
 }
 
@@ -130,7 +130,7 @@ async fn seller(app: &App, ctx: &Ctx, org_id: i64) -> ClResult<()> {
 async fn services(app: &App, ctx: &Ctx) -> ClResult<()> {
 	// `Money` is minor units at two decimals for every currency, HUF included: 15 000 HUF is
 	// `Money(1_500_000)`, not `Money(15_000)`.
-	Invoices::new(app.clone())
+	Invoices::from_app(app)?
 		.sync_services(
 			ctx,
 			&[

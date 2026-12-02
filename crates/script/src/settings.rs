@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `settings::get(ctx, key, #{org?, account?})` and `settings::set(ctx, key, value|(), #{org?,
-//! account?})` — an `app.*` key at one level of its scope's chain. Who may read or write which
+//! account?})` — a key at one level of its scope's chain. `get` reads any declared setting, the
+//! framework's included, plus the read-only `base_url` (the bootstrap `BASE_URL`); `set` writes
+//! `app.*` keys only. A secret is no setting, so neither reaches one. Who may read or write which
 //! level is `mintworks_core::settings::{read_scoped, write_scoped}`'s rule, not this module's; the
 //! global level is readable by any caller.
 
@@ -29,13 +31,10 @@ struct Level {
 }
 
 /// The internal ids behind `#{org?, account?}`; an unknown uid is `E-CORE-NOTFOUND`.
-async fn level(app: &App, key: &str, at: &Value) -> R<(Option<i64>, Option<i64>)> {
-	if !key.starts_with("app.") {
-		return Err(bad(format!("{key}: settings:: reaches app.* keys only")));
-	}
+async fn level(app: &App, at: &Value) -> R<(Option<i64>, Option<i64>)> {
 	let json = to_json(at).map_err(ScriptError)?;
 	let l: Level = serde_json::from_value(json).map_err(|e| bad(format!("settings: {e}")))?;
-	let store = mintworks_auth::routes::store(app).map_err(ScriptError)?;
+	let auth = mintworks_auth::service_api::Auth::from_app(app).map_err(ScriptError)?;
 	let org = match l.org.as_deref() {
 		None => None,
 		Some(u) => Some(crate::value::org_id(app, u).await?),
@@ -45,8 +44,7 @@ async fn level(app: &App, key: &str, at: &Value) -> R<(Option<i64>, Option<i64>)
 		Some(u) => {
 			let uid = AccountId::parse(u).map_err(ScriptError)?;
 			Some(
-				store
-					.account_by_uid(&uid)
+				auth.identity_by_uid(&mintworks_core::Ctx::system("script.settings"), &uid)
 					.await
 					.map_err(ScriptError)?
 					.ok_or(Error::NotFound)?
@@ -63,7 +61,12 @@ async fn level(app: &App, key: &str, at: &Value) -> R<(Option<i64>, Option<i64>)
 async fn get(c: Ref<ScriptCtx>, key: Ref<str>, at: Value) -> R<Value> {
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let (org, account) = level(&app, &key, &at).await?;
+	// Bootstrap, so not in the registry: a row or env layer for it would be a second source.
+	if &*key == "base_url" {
+		return from_json(&serde_json::Value::String(app.config.base_url.clone()))
+			.map_err(ScriptError);
+	}
+	let (org, account) = level(&app, &at).await?;
 	let value = read_scoped(&app, &ctx, &key, org, account).await.map_err(ScriptError)?;
 	let json = serde_json::to_value(&value).map_err(|e| bad(format!("settings::get: {e}")))?;
 	from_json(&json).map_err(ScriptError)
@@ -75,9 +78,12 @@ async fn get(c: Ref<ScriptCtx>, key: Ref<str>, at: Value) -> R<Value> {
 #[rune::function]
 async fn set(c: Ref<ScriptCtx>, key: Ref<str>, value: Value, at: Value) -> R<()> {
 	tx::outside_tx("settings::set")?;
+	if !key.starts_with("app.") {
+		return Err(bad(format!("{}: settings::set writes app.* keys only", &*key)));
+	}
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let (org, account) = level(&app, &key, &at).await?;
+	let (org, account) = level(&app, &at).await?;
 	let json = to_json(&value).map_err(ScriptError)?;
 	let raw = if json.is_null() {
 		None

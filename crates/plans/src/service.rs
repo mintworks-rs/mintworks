@@ -65,17 +65,13 @@ pub struct Plans {
 }
 
 impl Plans {
-	pub fn new(app: App, store: Arc<dyn PlanStore>) -> Self {
-		Self { app, store }
-	}
-
 	/// Over the `Arc<dyn PlanStore>` in `app.extensions`.
 	pub fn from_app(app: &App) -> ClResult<Self> {
 		let store =
 			app.extensions.get::<Arc<dyn PlanStore>>().cloned().ok_or_else(|| {
 				Error::internal("mintworks-plans: no PlanStore extension registered")
 			})?;
-		Ok(Self::new(app.clone(), store))
+		Ok(Self { app: app.clone(), store })
 	}
 
 	/// The root org's active offers — the seller of every declared one. Public.
@@ -113,7 +109,7 @@ impl Plans {
 		org_uid: &str,
 	) -> ClResult<Vec<SubscriptionView>> {
 		let uid = OrgId::parse(org_uid).map_err(|_| Error::NotFound)?;
-		let org = mintworks_auth::Auth::new(self.app.clone())
+		let org = mintworks_auth::Auth::from_app(&self.app)?
 			.member_on(ctx, &uid, Role::Owner)
 			.await
 			.map_err(|e| if e.parts().1 == "E-AUTH-FORBIDDEN" { Error::NotFound } else { e })?

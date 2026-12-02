@@ -25,8 +25,8 @@ use axum::{
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use mintworks_core::{
 	App, Ctx,
-	app::{RouterScopeExt, Scoped},
-	auth_mw::{ClientIp, RouteGate},
+	app::{AppBuilder, RouterScopeExt, Scoped},
+	auth_mw::{AuthMode, ClientIp, Requirement, RouteGate, RoutePolicy},
 	blob::{SpoolError, Upload},
 	error::{ClResult, Error},
 	ratelimit,
@@ -42,7 +42,6 @@ use crate::{
 	db::{Migration, TableDef},
 	error,
 	jobs::JobDecl,
-	objects::ObjectTypeDef,
 	stream::{Source, Streamed},
 	value::{ScriptError, from_json, to_json},
 	vm::Script,
@@ -148,8 +147,12 @@ pub struct RouteDecl {
 	pub method: Method,
 	pub path: String,
 	pub entry: Hash,
-	/// Drops the auth and consent layers, and keys the rate tier on IP rather than account.
-	pub public: bool,
+	/// `.auth(…)`/`.public()`. Anything but `Required` drops the consent gate and keys the rate
+	/// tier on IP rather than account.
+	pub auth: AuthMode,
+	/// `.role`/`.member_role`/`.account_role`/`.operator`/`.step_up`, in declaration order; only
+	/// on a `Required` route, which [`Decl::take`] checks.
+	pub require: Vec<Requirement>,
 	pub tier: Option<String>,
 	/// `None` is fail-closed for an `Actor::Key`, which is the framework's own default.
 	pub scope: Option<String>,
@@ -172,15 +175,12 @@ pub struct Decls {
 	pub mounts: Vec<String>,
 	pub features: BTreeSet<String>,
 	pub setting_defaults: Vec<(Option<String>, String, String)>,
-	/// What `app.test_default(…)` declared; applied only under `mintworks test`.
-	pub test_defaults: Vec<(String, String)>,
-	/// What `app.test_env(…)` declared; `env::get`'s fallback only under `mintworks test`.
-	pub test_env: Vec<(String, String)>,
+	/// What `app.test_setting(…)` declared; applied only under `mintworks test`.
+	pub test_settings: Vec<(String, String)>,
 	/// What `app.secret(…)` declared, interned for `AppBuilder::secrets`.
 	pub secrets: Vec<&'static str>,
 	/// What `app.setting(…)` declared, every string interned, for `AppBuilder::settings`.
 	pub settings: Vec<SettingDef>,
-	pub types: Vec<ObjectTypeDef>,
 	/// What `app.table(…)` declared, for `AppDb::reconcile`.
 	pub tables: Vec<TableDef>,
 	/// What `app.migration(…)` declared, sorted by version and contiguous from 1 after `take`.
@@ -189,14 +189,14 @@ pub struct Decls {
 	pub entitlements: Vec<mintworks_entitle::EntitlementDef>,
 	/// What `app.offer(…)` declared, for `mintworks_plans::install`.
 	pub offers: Vec<mintworks_plans::OfferDef>,
-	/// What `app.member_role(…)` declared, installed as `mintworks_auth::org::MemberRoles`.
+	/// What `app.member_role(…)` declared, installed as `mintworks_auth::MemberRoles`.
 	pub member_roles: BTreeMap<String, mintworks_core::store::Role>,
-	/// What `app.account_role(…)` declared, installed as `mintworks_auth::org::AccountRoles`.
+	/// What `app.account_role(…)` declared, installed as `mintworks_auth::AccountRoles`.
 	pub account_roles: BTreeSet<String>,
 	/// What `app.consent(…)` declared, installed as `mintworks_auth::consent::ConsentKinds`.
 	pub consents: BTreeMap<String, mintworks_auth::consent::ConsentKind>,
-	/// What `app.oauth_provider(…)` declared, installed as `mintworks_auth::oauth::OauthProviders`.
-	pub oauth_providers: Vec<mintworks_auth::oauth::OauthProvider>,
+	/// What `app.oauth_provider(…)` declared, installed as `mintworks_auth::OauthProviders`.
+	pub oauth_providers: Vec<mintworks_auth::OauthProvider>,
 	pub routes: Vec<RouteDecl>,
 	pub jobs: Vec<JobDecl>,
 	/// `app.tool(…)`: the agent tools this script defines.
@@ -233,7 +233,7 @@ pub(crate) enum AccountHook {
 #[derive(Any, Clone)]
 pub struct Decl(Arc<Mutex<Decls>>);
 
-/// What `app.get(…)` returns, so `.public()`, `.tier(…)` and `.scope(…)` chain onto it.
+/// What `app.get(…)` returns, so `.auth(…)`, `.role(…)`, `.tier(…)`, `.scope(…)` etc. chain onto it.
 #[derive(Any, Clone)]
 pub struct RouteBuilder {
 	decls: Arc<Mutex<Decls>>,
@@ -257,6 +257,34 @@ impl Decl {
 			.map(|r| format!("{} {}: .max_body above 2 MiB requires .raw()", r.method, r.path))
 			.collect();
 		d.errors.extend(big);
+		// Here, not in the builder methods, so `app.member_role`/`app.account_role` may follow.
+		let mut bad = Vec::new();
+		for r in &d.routes {
+			if !r.require.is_empty() && r.auth != AuthMode::Required {
+				bad.push(format!(
+					"{} {}: a role, operator or step-up requirement needs .auth(\"required\")",
+					r.method, r.path
+				));
+			}
+			for q in &r.require {
+				match q {
+					Requirement::MemberRole(n) if !d.member_roles.contains_key(n) => {
+						bad.push(format!(
+							"{} {}: .member_role('{n}') is not a declared app.member_role",
+							r.method, r.path
+						));
+					}
+					Requirement::AccountRole(n) if !d.account_roles.contains(n) => {
+						bad.push(format!(
+							"{} {}: .account_role('{n}') is not a declared app.account_role",
+							r.method, r.path
+						));
+					}
+					_ => {}
+				}
+			}
+		}
+		d.errors.extend(bad);
 		d.migrations.sort_by_key(|m| m.version);
 		if d.migrations.iter().zip(1..).any(|(m, n)| m.version != n) {
 			let got: Vec<String> = d.migrations.iter().map(|m| m.version.to_string()).collect();
@@ -362,7 +390,8 @@ impl Decl {
 			method,
 			path,
 			entry: handler.type_hash(),
-			public: false,
+			auth: AuthMode::Required,
+			require: Vec::new(),
 			tier: None,
 			scope: None,
 			timeout_ms: None,
@@ -405,12 +434,67 @@ verb!(put, PUT);
 verb!(patch, PATCH);
 verb!(delete, DELETE);
 
-/// `.public()` — drops auth and consent from this one route. An explicit `.tier(…)` is
-/// required with it, because the `AUTHENTICATED` default keys on an account the
-/// request no longer has.
+/// `.public()` — sugar for `.auth("none")`.
 #[rune::function(instance)]
 fn public(this: &RouteBuilder) -> RouteBuilder {
-	this.edit(|r| r.public = true)
+	this.edit(|r| r.auth = AuthMode::None)
+}
+
+/// `.auth("none" | "optional" | "required")` — `required` is the default. Anything else drops
+/// the consent gate and needs an explicit `.tier(…)`, because the `AUTHENTICATED` default keys on
+/// an account the request may not have. `optional` hands the handler the session when a usable
+/// token is present, `Ctx::public` otherwise.
+#[rune::function(instance)]
+fn auth(this: &RouteBuilder, mode: String) -> RouteBuilder {
+	let auth = match mode.as_str() {
+		"none" => AuthMode::None,
+		"optional" => AuthMode::Optional,
+		"required" => AuthMode::Required,
+		_ => {
+			lock(&this.decls).fail(format!(".auth('{mode}'): expected none, optional or required"));
+			return this.clone();
+		}
+	};
+	this.edit(|r| r.auth = auth)
+}
+
+/// `.role("org:admin")` — at least this rank (`owner`, `admin`, `member`) on the selected org.
+#[rune::function(instance)]
+fn role(this: &RouteBuilder, spec: String) -> RouteBuilder {
+	let rank = spec
+		.strip_prefix("org:")
+		.and_then(|r| r.to_ascii_uppercase().parse::<mintworks_core::store::Role>().ok());
+	let Some(rank) = rank else {
+		lock(&this.decls)
+			.fail(format!(".role('{spec}'): expected org:owner, org:admin or org:member"));
+		return this.clone();
+	};
+	this.edit(|r| r.require.push(Requirement::OrgRole(rank)))
+}
+
+/// `.member_role(name)` — the caller's direct membership in the selected org carries this
+/// declared `app.member_role`.
+#[rune::function(instance, path = member_role)]
+fn route_member_role(this: &RouteBuilder, name: String) -> RouteBuilder {
+	this.edit(|r| r.require.push(Requirement::MemberRole(name)))
+}
+
+/// `.account_role(name)` — the caller's account holds this declared `app.account_role`.
+#[rune::function(instance, path = account_role)]
+fn route_account_role(this: &RouteBuilder, name: String) -> RouteBuilder {
+	this.edit(|r| r.require.push(Requirement::AccountRole(name)))
+}
+
+/// `.operator()` — `ADMIN` or better on the root org.
+#[rune::function(instance)]
+fn operator(this: &RouteBuilder) -> RouteBuilder {
+	this.edit(|r| r.require.push(Requirement::Operator))
+}
+
+/// `.step_up()` — the credential was re-presented within `auth.stepup_window`.
+#[rune::function(instance)]
+fn step_up(this: &RouteBuilder) -> RouteBuilder {
+	this.edit(|r| r.require.push(Requirement::StepUp))
 }
 
 #[rune::function(instance)]
@@ -512,32 +596,20 @@ fn setting_default_for(this: &Decl, env: String, key: String, value: String) {
 	lock(&this.0).setting_defaults.push((Some(env), key, value));
 }
 
-/// `app.test_default("llm.kind.fake", "fake")` — a default for the automated suite only:
-/// `mintworks test` applies it as `setting_default_for("test", …)`, a served app never does.
-/// Fake providers belong here, not under `setting_default_for("test", …)`: `deployment.env =
-/// test` is a real sandbox.
+/// `app.test_setting("llm.kind.fake", "fake")` — a value for the automated suite only, so it
+/// needs no `.env`; a served app never sees it. A declared setting gets it as
+/// `setting_default_for("test", …)`; a key `app.secret` declared reads it from `secret::get`
+/// ahead of env and row. Fake providers belong here, not under `setting_default_for("test", …)`:
+/// `deployment.env = test` is a real sandbox. An undeclared key or a repeat fails the boot.
 #[rune::function(instance)]
-fn test_default(this: &Decl, key: String, value: String) {
-	lock(&this.0).test_defaults.push((key, value));
-}
-
-/// `app.test_env("APP_SELLER_NAME", "…")` — what `env::get` answers under `mintworks test`, ahead
-/// of the process environment, so a suite needs no `.env`. A served app never sees it. A
-/// non-`APP_*` name or a second value for a name fails the boot.
-#[rune::function(instance)]
-fn test_env(this: &Decl, name: String, value: String) {
+fn test_setting(this: &Decl, key: String, value: String) {
 	let mut d = lock(&this.0);
-	if !name.starts_with("APP_") {
-		d.fail(format!("app.test_env: '{name}' is not an APP_* name, which env::get never reads"));
-	} else if d.test_env.iter().any(|(n, _)| *n == name) {
-		d.fail(format!("app.test_env '{name}' is declared twice"));
+	if d.test_settings.iter().any(|(k, _)| *k == key) {
+		d.fail(format!("app.test_setting '{key}' is declared twice"));
 	} else {
-		d.test_env.push((name, value));
+		d.test_settings.push((key, value));
 	}
 }
-
-/// Bounds what one app may declare; past it the load fails.
-const MAX_APP_SECRETS: usize = 32;
 
 /// `app.secret("app.<name>")` — a secret `secret::get` may read. Env `APP_<NAME>` wins over the
 /// encrypted row, as for every secret. A non-`app.` key, a family (`…`.) or a repeat fails the boot.
@@ -548,8 +620,6 @@ fn secret(this: &Decl, key: String) {
 		d.fail(format!("app.secret: '{key}' is not an app.<name> key"));
 	} else if d.secrets.contains(&key.as_str()) {
 		d.fail(format!("app.secret '{key}' is declared twice"));
-	} else if d.secrets.len() >= MAX_APP_SECRETS {
-		d.fail(format!("app.secret: more than {MAX_APP_SECRETS} secrets declared"));
 	} else {
 		match intern(&key) {
 			Ok(k) => d.secrets.push(k),
@@ -557,8 +627,6 @@ fn secret(this: &Decl, key: String) {
 		}
 	}
 }
-
-const MAX_APP_SETTINGS: usize = 32;
 
 /// What the admin listing shows for an `app.setting` key; the registry refuses a blank one.
 const APP_SETTING_DESCRIPTION: &str = "declared by the application with app.setting";
@@ -589,9 +657,6 @@ fn setting(this: &Decl, key: String, decl: Value) {
 	}
 	if d.settings.iter().any(|s| s.key == key) {
 		return d.fail(format!("app.setting '{key}' is declared twice"));
-	}
-	if d.settings.len() >= MAX_APP_SETTINGS {
-		return d.fail(format!("app.setting: more than {MAX_APP_SETTINGS} settings declared"));
 	}
 	let scope = match a.scope.as_str() {
 		"global" => Scope::Global,
@@ -634,27 +699,6 @@ fn app_key(key: &str) -> bool {
 		&& key
 			.bytes()
 			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-}
-
-/// `app.object_type(name, #{ prefix: "prj_", paths: ["$.partyUid"] })`.
-#[rune::function(instance)]
-fn object_type(this: &Decl, name: String, decl: Value) {
-	let mut d = lock(&this.0);
-	let json = match to_json(&decl) {
-		Ok(json) => json,
-		Err(e) => return d.fail(format!("object type '{name}': {e}")),
-	};
-	let mut def = ObjectTypeDef::new(&name);
-	if let Some(prefix) = json.get("prefix").and_then(serde_json::Value::as_str) {
-		def = def.prefix(prefix);
-	}
-	for path in json.get("paths").and_then(serde_json::Value::as_array).into_iter().flatten() {
-		match path.as_str() {
-			Some(p) => def = def.path(p),
-			None => return d.fail(format!("object type '{name}': a path is not a string")),
-		}
-	}
-	d.types.push(def);
 }
 
 /// `app.table("ledger", #{ cols: #{ uid: "TEXT PRIMARY KEY" }, indexes: [["org_id"]] })`.
@@ -738,7 +782,7 @@ fn member_role(this: &Decl, name: String, rank: String) {
 /// text `app.setting`, `clientSecret` an `app.secret`; [`Decl::take`] checks both.
 #[rune::function(instance)]
 fn oauth_provider(this: &Decl, name: String, decl: Value) {
-	use mintworks_auth::oauth::{OauthProvider, ProviderKind, Verified};
+	use mintworks_auth::{OauthProvider, ProviderKind, Verified};
 	#[derive(serde::Deserialize)]
 	#[serde(rename_all = "camelCase", deny_unknown_fields)]
 	struct Arg {
@@ -909,8 +953,8 @@ fn offer(this: &Decl, code: String, decl: Value) {
 		"ONE_TIME" => mintworks_plans::OfferDef::one_time(&code, &a.name, &a.service),
 		"RECURRING" => {
 			let interval = match a.interval.as_deref() {
-				Some("MONTH") => mintworks_plans::store::Interval::Month,
-				Some("YEAR") => mintworks_plans::store::Interval::Year,
+				Some("MONTH") => mintworks_plans::Interval::Month,
+				Some("YEAR") => mintworks_plans::Interval::Year,
 				other => {
 					return d.fail(format!("offer '{code}': interval {other:?} is not MONTH|YEAR"));
 				}
@@ -955,88 +999,29 @@ fn offer(this: &Decl, code: String, decl: Value) {
 	d.offers.push(def);
 }
 
-/// The names `resolve` accepts, for the unknown-mount error. The test walks this, so a name that
-/// stopped resolving cannot stay advertised here. The access matrix composes every one of them.
-pub const MOUNTS: &[&str] = &[
-	"auth.public",
-	"auth.authenticated",
-	"auth.operator",
-	"invoice.org_read",
-	"invoice.org_parties",
-	"invoice.org_services",
-	"invoice.org_invoices",
-	"invoice.org_seller",
-	"invoice.org_mail",
-	"invoice.org_manage",
-	"invoice.operator",
-	"nav.org_credentials",
-	"nav.operator",
-	"invoice.public",
-	"billing.public",
-	"billing.org",
-	"billing.org_manage",
-	"billing.operator",
-	"pdf.documents",
-	"refs",
-	"entitle",
-	"plans",
-	#[cfg(feature = "ai")]
-	"agent.runs",
-];
-
-/// Resolves a mount name to the bundle it names, with its gate and its API-key scope prefix
-/// already applied; the names are the Rust symbols.
-///
-/// A `match` rather than a name → `fn` table: the bundles have two shapes (bare and
-/// `fn(&RouteGate)`), which no single fn-pointer type expresses. Public so the access matrix
-/// composes through the same mount → scope map rather than a copy of it.
-pub fn resolve(name: &str, gate: &RouteGate) -> Option<Scoped> {
-	Some(match name {
-		// The two auth bundles stay unscoped deliberately: fail-closed for an
-		// `Actor::Key`, which keeps a leaked API key out of the routes that mint other keys.
-		"auth.public" => mintworks_auth::routes::public().into(),
-		"auth.authenticated" => mintworks_auth::routes::authenticated().into(),
-		"auth.operator" => mintworks_auth::routes::operator().into(),
-		"invoice.org_read" => mintworks_invoice::routes::org_read(gate).scope("invoice"),
-		"invoice.operator" => mintworks_invoice::routes::operator(gate).into(),
-		"invoice.org_parties" => mintworks_invoice::routes::org_parties(gate).scope("invoice"),
-		"invoice.org_services" => mintworks_invoice::routes::org_services(gate).scope("invoice"),
-		"invoice.org_invoices" => mintworks_invoice::routes::org_invoices(gate).scope("invoice"),
-		// Unscoped, like `auth.*`: an API key must not mint a seller or set NAV credentials.
-		"invoice.org_seller" => mintworks_invoice::routes::org_seller(gate).into(),
-		"invoice.org_mail" => mintworks_invoice::routes::org_mail(gate).scope("invoice"),
-		"invoice.org_manage" => mintworks_invoice::routes::org_manage(gate).scope("invoice"),
-		"nav.org_credentials" => mintworks_nav::routes::org_credentials(gate).into(),
-		"nav.operator" => mintworks_nav::routes::operator(gate).into(),
-		"invoice.public" => mintworks_invoice::routes::public().scope("invoice"),
-		"billing.public" => mintworks_billing::routes::public().scope("billing"),
-		"billing.org" => mintworks_billing::routes::org(gate).scope("billing"),
-		"billing.org_manage" => mintworks_billing::routes::org_manage(gate).scope("billing"),
-		// Unscoped like `nav.operator`: a root admin's key holds every scope, and these reads span
-		// every org with no step-up to stop it.
-		"billing.operator" => mintworks_billing::routes::operator(gate).into(),
-		"pdf.documents" => mintworks_pdf::routes().scope("pdf"),
-		"refs" => mintworks_core::refs::routes(gate),
-		// Scoped inside: `/api/entitlements` as `entitlements`, the operator routes not at all.
-		"entitle" => mintworks_entitle::routes(gate),
-		// Scoped inside: `plans`, the offers list public.
-		"plans" => mintworks_plans::routes(gate),
-		#[cfg(feature = "ai")]
-		"agent.runs" => mintworks_agent::routes::runs(gate).scope("agent"),
-		_ => return None,
-	})
+/// Resolves a mount name through the bundles the installed crates registered on `builder`
+/// (`AppBuilder::bundle`), with its gate and its API-key scope prefix already applied. Public so
+/// the access matrix composes through the same mount → scope map rather than a copy of it.
+pub fn resolve(builder: &AppBuilder, name: &str, gate: &RouteGate) -> Option<Scoped> {
+	builder.bundle_named(name, gate)
 }
 
 /// The declared routes and mounts as one bundle.
 ///
 /// # Errors
-/// `E-SCRIPT-COMPILE` for an unknown mount name, an unknown HTTP method, a `.public()` route
-/// with no explicit tier, or more than [`MAX_INTERNED`] distinct scope and tier names.
-pub fn build(script: &Arc<Script>, decls: &Decls, gate: &RouteGate) -> ClResult<Scoped> {
+/// `E-SCRIPT-COMPILE` for an unknown mount name, an unknown HTTP method, a route whose
+/// `.auth(…)` is not `required` with no explicit tier, or more than [`MAX_INTERNED`] distinct scope and tier names.
+pub fn build(
+	script: &Arc<Script>,
+	decls: &Decls,
+	builder: &AppBuilder,
+	gate: &RouteGate,
+) -> ClResult<Scoped> {
 	let mut bundle: Scoped = Router::<App>::new().into();
 	for name in &decls.mounts {
-		let mounted = resolve(name, gate).ok_or_else(|| {
-			error::compile(format!("unknown mount '{name}'; expected one of {}", MOUNTS.join(", ")))
+		let mounted = resolve(builder, name, gate).ok_or_else(|| {
+			let known: Vec<_> = builder.bundle_names().collect();
+			error::compile(format!("unknown mount '{name}'; expected one of {}", known.join(", ")))
 		})?;
 		bundle = bundle.merge(mounted);
 	}
@@ -1046,25 +1031,29 @@ pub fn build(script: &Arc<Script>, decls: &Decls, gate: &RouteGate) -> ClResult<
 	let mut by_scope: BTreeMap<Option<&'static str>, Router<App>> = BTreeMap::new();
 	for r in &decls.routes {
 		let scope = r.scope.as_deref().map(intern).transpose()?;
-		let tier = match (&r.tier, r.public) {
+		let required = r.auth == AuthMode::Required;
+		let tier = match (&r.tier, required) {
 			(Some(t), _) => intern(t)?,
-			(None, false) => ratelimit::AUTHENTICATED,
-			(None, true) => {
+			(None, true) => ratelimit::AUTHENTICATED,
+			(None, false) => {
 				return Err(error::compile(format!(
-					"public route {} {} names no tier; `.public()` requires `.tier(…)`",
+					"route {} {} is not .auth(\"required\") and names no tier; it requires \
+					 `.tier(…)`",
 					r.method, r.path
 				)));
 			}
 		};
 
-		// `require_auth` is bundled here, not left to the gate: `RouteGate::none()` drops consent
+		// The auth layer is the policy's, not left to the gate: `RouteGate::none()` drops consent
 		// only, and must not turn an authenticated route anonymous.
-		let one = Router::new().route(r.path.as_str(), method(r, script, tier, r.public)?);
-		let one = if r.public {
-			one
-		} else {
-			gate.apply(one.layer(axum::middleware::from_fn(mintworks_core::auth_mw::require_auth)))
+		let policy = RoutePolicy {
+			auth: r.auth,
+			require: r.require.clone(),
+			app_roles: Some(Arc::new(mintworks_auth::routes::AppRoleCheck)),
 		};
+		let one =
+			policy.apply(Router::new().route(r.path.as_str(), method(r, script, tier, !required)?));
+		let one = if required { gate.apply(one) } else { one };
 		let entry = by_scope.entry(scope).or_default();
 		*entry = std::mem::take(entry).merge(one);
 	}
@@ -1185,7 +1174,8 @@ async fn dispatch(
 		"method": method.as_str(),
 		"path_str": uri.path(),
 	});
-	// A `.public()` route has no token, and `Ctx`'s required extractor treats that as an error.
+	// A `.auth("none"|"optional")` route may have no token, and `Ctx`'s required extractor
+	// treats that as an error.
 	let authed = ctx.is_some();
 	let ctx = ctx.unwrap_or_else(|| Ctx::public("script"));
 	let deadline = match timeout_ms {
@@ -1315,6 +1305,51 @@ impl ToValue for Request {
 	}
 }
 
+/// `req.body`'s key `name`; 400 when the body is not a JSON object or lacks the key. A bare
+/// `req.body.name` on an absent key traps in the VM instead, which the client sees as a 500.
+#[rune::function(instance, path = require)]
+fn req_require(req: &Object, name: &str) -> Result<Value, crate::value::ScriptError> {
+	// `borrow_ref`, not `from_value`: the latter moves the object out of the shared `req`.
+	let body = req.get("body").map(Value::borrow_ref::<Object>).and_then(Result::ok);
+	let body = body.ok_or_else(|| Error::validation("the request body must be a JSON object"))?;
+	Ok(body
+		.get(name)
+		.cloned()
+		.ok_or_else(|| Error::validation(format!("{name} is required")))?)
+}
+
+/// The path parameter `name`, else the query parameter, as an integer; 400 when absent or not
+/// an integer.
+#[rune::function(instance, path = int)]
+fn req_int(req: &Object, name: &str) -> Result<i64, crate::value::ScriptError> {
+	let raw = ["path", "query"]
+		.iter()
+		.find_map(|part| req.get(*part)?.borrow_ref::<Object>().ok()?.get(name).cloned())
+		.ok_or_else(|| Error::validation(format!("{name} is required")))?;
+	let n = rune::from_value::<i64>(raw.clone())
+		.ok()
+		.or_else(|| raw.borrow_ref::<rune::alloc::String>().ok()?.trim().parse().ok());
+	Ok(n.ok_or_else(|| Error::validation(format!("{name} must be an integer")))?)
+}
+
+/// A three-state patch (core's `Patch`) out of `req.body`: only the listed keys the body has,
+/// so an absent key stays absent and a JSON `null` stays `()` ("clear"). 400 on a non-object
+/// body.
+#[rune::function(instance, path = patch)]
+fn req_patch(req: &Object, names: Vec<String>) -> Result<Object, crate::value::ScriptError> {
+	let body = req.get("body").map(Value::borrow_ref::<Object>).and_then(Result::ok);
+	let body = body.ok_or_else(|| Error::validation("the request body must be a JSON object"))?;
+	let oom = |_| Error::internal("req.patch: allocation failed");
+	let mut out = Object::new();
+	for name in names {
+		if let Some(v) = body.get(name.as_str()) {
+			out.insert(rune::alloc::String::try_from(name.as_str()).map_err(oom)?, v.clone())
+				.map_err(oom)?;
+		}
+	}
+	Ok(out)
+}
+
 /// A handler's return value, bridged the same way on the way back: JSON, or a `resp::stream`
 /// handle taken out of the VM before it is dropped.
 enum Reply {
@@ -1380,12 +1415,21 @@ pub fn modules() -> Result<Vec<Module>, ContextError> {
 	let mut m = Module::new();
 	m.ty::<Decl>()?;
 	m.ty::<RouteBuilder>()?;
+	m.function_meta(req_require)?;
+	m.function_meta(req_int)?;
+	m.function_meta(req_patch)?;
 	m.function_meta(get)?;
 	m.function_meta(post)?;
 	m.function_meta(put)?;
 	m.function_meta(patch)?;
 	m.function_meta(delete)?;
 	m.function_meta(public)?;
+	m.function_meta(auth)?;
+	m.function_meta(role)?;
+	m.function_meta(route_member_role)?;
+	m.function_meta(route_account_role)?;
+	m.function_meta(operator)?;
+	m.function_meta(step_up)?;
 	m.function_meta(tier)?;
 	m.function_meta(scope)?;
 	m.function_meta(timeout_ms)?;
@@ -1395,11 +1439,9 @@ pub fn modules() -> Result<Vec<Module>, ContextError> {
 	m.function_meta(feature)?;
 	m.function_meta(setting_default)?;
 	m.function_meta(setting_default_for)?;
-	m.function_meta(test_default)?;
-	m.function_meta(test_env)?;
+	m.function_meta(test_setting)?;
 	m.function_meta(secret)?;
 	m.function_meta(setting)?;
-	m.function_meta(object_type)?;
 	m.function_meta(table)?;
 	m.function_meta(migration)?;
 	m.function_meta(entitlement)?;
@@ -1440,14 +1482,37 @@ mod tests {
 	}
 
 	#[test]
-	fn an_unknown_mount_does_not_resolve() {
-		assert!(resolve("invoice.nope", &RouteGate::none()).is_none());
-		for &name in MOUNTS {
-			assert!(
-				resolve(name, &RouteGate::none()).is_some(),
-				"{name} is advertised in the error but does not resolve"
-			);
-		}
+	fn a_mount_resolves_only_a_registered_bundle() {
+		let b = AppBuilder::new().bundle("x.ok", |_| Router::<App>::new().into());
+		assert!(resolve(&b, "x.ok", &RouteGate::none()).is_some());
+		assert!(resolve(&b, "x.nope", &RouteGate::none()).is_none());
+	}
+
+	#[test]
+	fn an_undeclared_app_role_or_a_requirement_off_required_auth_fails_the_load() {
+		let route = |auth, require| RouteDecl {
+			method: Method::GET,
+			path: "/api/x".into(),
+			entry: Hash::EMPTY,
+			auth,
+			require,
+			tier: Some("public".into()),
+			scope: None,
+			timeout_ms: None,
+			max_body: None,
+			raw: false,
+		};
+		let decls = Decls {
+			routes: vec![
+				route(AuthMode::Required, vec![Requirement::MemberRole("teacher".into())]),
+				route(AuthMode::Required, vec![Requirement::AccountRole("teacher".into())]),
+				route(AuthMode::Optional, vec![Requirement::Operator]),
+				route(AuthMode::Required, vec![Requirement::StepUp]),
+			],
+			..Decls::default()
+		};
+		let errors = Decl(Arc::new(Mutex::new(decls))).take().errors;
+		assert_eq!(errors.len(), 3, "{errors:?}");
 	}
 
 	#[test]
@@ -1457,7 +1522,8 @@ mod tests {
 				method: Method::GET,
 				path: "/api/health".into(),
 				entry: Hash::EMPTY,
-				public: true,
+				auth: AuthMode::None,
+				require: Vec::new(),
 				tier: None,
 				scope: None,
 				timeout_ms: None,
@@ -1474,7 +1540,9 @@ mod tests {
 			)
 			.unwrap(),
 		);
-		let err = build(&script, &decls, &RouteGate::none()).map(|_| ()).unwrap_err();
+		let err = build(&script, &decls, &AppBuilder::new(), &RouteGate::none())
+			.map(|_| ())
+			.unwrap_err();
 		assert_eq!(err.parts().1, error::E_COMPILE);
 	}
 }

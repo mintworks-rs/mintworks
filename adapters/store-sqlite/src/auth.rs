@@ -775,7 +775,7 @@ impl AuthStore for SqliteStore {
 			.one(org_row)
 	}
 
-	async fn active_tenant_org_uids(&self) -> ClResult<Vec<OrgId>> {
+	async fn active_org_uids(&self) -> ClResult<Vec<OrgId>> {
 		sqlx::query("SELECT uid FROM orgs WHERE status = 'ACTIVE' AND kind <> 'ROOT' ORDER BY id")
 			.fetch_all(&mut *self.reader().await?)
 			.await
@@ -893,7 +893,7 @@ impl AuthStore for SqliteStore {
 		// Every non-cascading `REFERENCES orgs(id)`: `invoices` under the eight-year Hungarian
 		// retention obligation, `consents` as evidence, `sellers` for the taxpayer id and the
 		// `doc_series` counter behind issued numbers, plus `services`, `payments` and child orgs.
-		// `objects`, `documents` and `blobs` are here *because* they cascade: the rows would go
+		// `documents` and `blobs` are here *because* they cascade: the rows would go
 		// with no check and no trace, and a document's or blob's file with no row to find it by.
 		// `subscriptions` and `offers` hold the plan history and a seller's catalogue.
 		// `has_table` per table, not one merged count: a deployment without `mintworks-invoice` or
@@ -906,7 +906,6 @@ impl AuthStore for SqliteStore {
 			("sellers", "org_id"),
 			("services", "org_id"),
 			("payments", "org_id"),
-			("objects", "org_id"),
 			("documents", "org_id"),
 			("blobs", "org_id"),
 			("orgs", "parent_id"),
@@ -2004,32 +2003,6 @@ impl AuthStore for SqliteStore {
 				}
 				q.bind(account_id).execute(&mut *tx.lock().await?).await.db()?;
 			}
-		}
-
-		// `objects` has no account column, so the account's personal org is the only handle on its
-		// ext blobs — the same scope as the two `UPDATE`s above, and the only path that reaches a
-		// `PERSONAL` org's objects at all. The row stays and only the body is blanked, because
-		// erasure here is anonymization; `object_index` is derived from `body`, so its rows go in
-		// the same transaction rather than answering later from a value the body has dropped.
-		if !plan.objects.is_empty() {
-			const PERSONAL: &str = "org_id IN (SELECT id FROM orgs \
-			                         WHERE owner_account_id = ? AND kind = 'PERSONAL')";
-			let sql = format!("UPDATE objects SET {} WHERE {PERSONAL}", set_clause(plan.objects));
-			let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
-			for (_, value) in plan.objects {
-				q = q.bind(*value);
-			}
-			q.bind(account_id).execute(&mut *tx.lock().await?).await.db()?;
-
-			let sql = format!(
-				"DELETE FROM object_index \
-				  WHERE object_id IN (SELECT id FROM objects WHERE {PERSONAL})"
-			);
-			sqlx::query(sqlx::AssertSqlSafe(sql))
-				.bind(account_id)
-				.execute(&mut *tx.lock().await?)
-				.await
-				.db()?;
 		}
 
 		// Not restricted to FAILED: a PENDING row for an erased account must not be delivered

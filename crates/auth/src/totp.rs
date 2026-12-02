@@ -318,7 +318,7 @@ fn recovery_code() -> String {
 
 /// `POST /api/auth/totp` — begins enrolment.
 pub async fn enrol(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Enrolment>> {
-	Ok(Json(Auth::new(app).enrol_totp(&ctx).await?))
+	Ok(Json(Auth::from_app(&app)?.enrol_totp(&ctx).await?))
 }
 
 /// `POST /api/auth/totp/verify` — confirms enrolment and hands out the recovery codes.
@@ -327,12 +327,12 @@ pub async fn verify(
 	ctx: Ctx,
 	Json(req): Json<CodeRequest>,
 ) -> ClResult<Json<RecoveryCodes>> {
-	Ok(Json(Auth::new(app).confirm_totp(&ctx, &req.code).await?))
+	Ok(Json(Auth::from_app(&app)?.confirm_totp(&ctx, &req.code).await?))
 }
 
 /// `DELETE /api/auth/totp` — removes the second factor.
 pub async fn remove(State(app): State<App>, ctx: Ctx) -> ClResult<StatusCode> {
-	Auth::new(app).remove_totp(&ctx).await?;
+	Auth::from_app(&app)?.remove_totp(&ctx).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 

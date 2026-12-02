@@ -3,7 +3,7 @@
 //!
 //! Every method takes `&Ctx` first and derives its permission from `ctx.actor`, matching
 //! `Auth` and `Invoices`. Two route bundles cover HTTP: [`crate::routes::org_credentials`] is a
-//! tenant's NAV connection and filing actions, and [`crate::routes::operator`] the operator's
+//! org's NAV connection and filing actions, and [`crate::routes::operator`] the operator's
 //! filing queue.
 //!
 //! The handle also carries the audit writes NAV never had. `nav_submissions` is a statutory
@@ -59,7 +59,7 @@ pub const E_NAV_FILING_IN_FLIGHT: &str = "E-NAV-FILING-IN-FLIGHT";
 /// but `HELD`, or attach to a transaction a batch already carries.
 pub const E_NAV_SUBMISSION_STATE: &str = "E-NAV-SUBMISSION-STATE";
 
-/// [`Nav::retry`] on a filing a tenant cannot move on: accepted, cancelled by an operator, one NAV
+/// [`Nav::retry`] on a filing an org cannot move on: accepted, cancelled by an operator, one NAV
 /// may hold, test mode, or not issued.
 pub const E_NAV_NOT_RETRYABLE: &str = "E-NAV-NOT-RETRYABLE";
 
@@ -134,7 +134,7 @@ fn batch_of(filing: Option<&NavFiling>) -> ClResult<&NavBatch> {
 		.ok_or_else(|| Error::internal("mintworks-nav: a filing in a batch state has no batch"))
 }
 
-/// A tenant seller's NAV technical user, as typed. No `Debug`: three of the four are secrets.
+/// An org seller's NAV technical user, as typed. No `Debug`: three of the four are secrets.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavCredentials {
@@ -197,9 +197,9 @@ pub struct NavCredentialsStatus {
 	/// a batch nothing has posted.
 	pub unreported: i64,
 	/// The seller's oldest open batch fault is NAV refusing the stored credentials, so `connected`
-	/// is true and nothing files until the tenant reconnects.
+	/// is true and nothing files until the org reconnects.
 	pub credentials_refused: bool,
-	/// NAV spent a `requestId` of this seller's, so nothing of it reaches NAV until the tenant
+	/// NAV spent a `requestId` of this seller's, so nothing of it reaches NAV until the org
 	/// reconnects or an operator releases the hold.
 	pub held: Option<NavHeld>,
 	pub tech_password: SecretStatus,
@@ -211,29 +211,72 @@ pub struct NavCredentialsStatus {
 #[allow(clippy::struct_field_names)] // `nav` names the NavStore, not the struct
 pub struct Nav {
 	app: App,
-	/// Both stores resolved once here, as `Invoices` does: `App` is immutable after `build()`,
-	/// so the extension map cannot answer differently later.
-	nav: Option<Arc<dyn NavStore>>,
-	invoices: Option<Arc<dyn InvoiceStore>>,
+	nav: Arc<dyn NavStore>,
+	invoices: Arc<dyn InvoiceStore>,
 }
 
 impl Nav {
-	pub fn new(app: App) -> Self {
-		let nav = nav_store(&app).ok();
-		let invoices = invoice_store(&app).ok();
-		Self { app, nav, invoices }
+	/// `E-CORE-INTERNAL` when the application registered no `NavStore` or `InvoiceStore`.
+	pub fn from_app(app: &App) -> ClResult<Self> {
+		Ok(Self { app: app.clone(), nav: nav_store(app)?, invoices: invoice_store(app)? })
 	}
 
-	fn nav(&self) -> ClResult<Arc<dyn NavStore>> {
-		self.nav
-			.clone()
-			.ok_or_else(|| Error::internal("mintworks-nav: no NavStore was registered on the app"))
+	/// Drives an invoice's filing straight to `verdict`, claiming and sending a batch first when
+	/// none exists — the test harness's stand-in for NAV answering. Test-runner only: refused
+	/// unless the app carries the [`mintworks_core::app::TestHarness`] extension.
+	///
+	/// # Errors
+	/// `E-CORE-NOTFOUND` for an unknown invoice, `E-CORE-CONFLICT` when the filing is not
+	/// awaiting a verdict, `E-AUTH-FORBIDDEN` unless the framework (`require_framework`) in a
+	/// test-runner app.
+	#[doc(hidden)]
+	pub async fn force_verdict(&self, ctx: &Ctx, uid: &str, verdict: NavVerdict) -> ClResult<()> {
+		mintworks_core::auth_mw::require_framework(ctx)?;
+		if self.app.extensions.get::<mintworks_core::app::TestHarness>().is_none() {
+			return Err(Error::coded(
+				StatusCode::FORBIDDEN,
+				"E-AUTH-FORBIDDEN",
+				"a test-runner-only call",
+			));
+		}
+		let nav = self.nav();
+		let inv = self
+			.invoices()
+			.invoice_by_uid(None, &InvoiceId::parse(uid)?)
+			.await?
+			.ok_or(Error::NotFound)?;
+		let now = Timestamp::now();
+		let row = if let Some(f) = nav.filing_by_invoice(inv.id).await? {
+			f.row
+		} else {
+			let (batch, _) = nav
+				.claim_batch(inv.seller_id, NavOp::Create, &[inv.id], false)
+				.await?
+				.ok_or_else(|| Error::internal("claim_batch got no row"))?;
+			let row = nav
+				.filing_by_invoice(inv.id)
+				.await?
+				.ok_or_else(|| Error::internal("no filing after claim"))?
+				.row;
+			if !nav.begin_post(batch.id, "", &[(row.id, 1)], now).await?
+				|| !nav.set_sent(batch.id, "TEST").await?
+			{
+				return Err(Error::internal("could not send the batch"));
+			}
+			row
+		};
+		if !nav.finish(row.id, verdict, None, now).await? {
+			return Err(Error::conflict("the filing is not awaiting a verdict"));
+		}
+		Ok(())
 	}
 
-	fn invoices(&self) -> ClResult<Arc<dyn InvoiceStore>> {
-		self.invoices.clone().ok_or_else(|| {
-			Error::internal("mintworks-nav: no InvoiceStore was registered on the app")
-		})
+	fn nav(&self) -> Arc<dyn NavStore> {
+		Arc::clone(&self.nav)
+	}
+
+	fn invoices(&self) -> Arc<dyn InvoiceStore> {
+		Arc::clone(&self.invoices)
 	}
 
 	/// Org-scoped for a `User`, a `Key` and a `Public`, so another org's `inv_` id reads as
@@ -245,17 +288,18 @@ impl Nav {
 		let uid = InvoiceId::parse(uid)?;
 		let scope = match ctx.actor {
 			Actor::User { .. } | Actor::Key { .. } | Actor::Public { .. } => Some(ctx.org()?),
+			_ if ctx.is_escalated() => Some(ctx.org()?),
 			_ => ctx.org_id,
 		};
-		self.invoices()?.invoice_by_uid(scope, &uid).await?.ok_or(Error::NotFound)
+		self.invoices().invoice_by_uid(scope, &uid).await?.ok_or(Error::NotFound)
 	}
 
 	/// An operator method's lookup, always after `require_operator`: an operator is not confined
 	/// to a selected org, and [`Nav::list_filings`] hands out every seller's uids. Never call this
-	/// from a method a tenant reaches; those go through [`Nav::invoice`].
+	/// from a method an org reaches; those go through [`Nav::invoice`].
 	async fn any_invoice(&self, uid: &str) -> ClResult<Invoice> {
 		let uid = InvoiceId::parse(uid)?;
-		self.invoices()?.invoice_by_uid(None, &uid).await?.ok_or(Error::NotFound)
+		self.invoices().invoice_by_uid(None, &uid).await?.ok_or(Error::NotFound)
 	}
 
 	/// An operator's push on this invoice's filing, dispatching on [`FilingState`].
@@ -279,7 +323,7 @@ impl Nav {
 			return Err(not_issued());
 		}
 		let refuse = |msg: &str| Error::coded(StatusCode::CONFLICT, "E-NAV-NOT-REDRIVABLE", msg);
-		let nav = self.nav()?;
+		let nav = self.nav();
 		let found = nav.filing_by_invoice(invoice.id).await?;
 		let current = found.as_ref();
 		let state = state_of(current);
@@ -354,7 +398,7 @@ impl Nav {
 	/// R7 on one row, then the new batch's `NAV_SEND`. `false` when the store refused: a concurrent
 	/// refile got there first.
 	async fn refile_solo(&self, row_id: i64) -> ClResult<bool> {
-		let Some(batch) = self.nav()?.refile(&[row_id], None, Timestamp::now()).await? else {
+		let Some(batch) = self.nav().refile(&[row_id], None, Timestamp::now()).await? else {
 			return Ok(false);
 		};
 		filing::ensure_send(&self.app, batch.uid.as_str(), true).await?;
@@ -380,7 +424,7 @@ impl Nav {
 		if !issued(&invoice) {
 			return Err(not_issued());
 		}
-		let nav = self.nav()?;
+		let nav = self.nav();
 		let state = state_of(nav.filing_by_invoice(invoice.id).await?.as_ref());
 		match state {
 			FilingState::None | FilingState::Claimed => {}
@@ -424,7 +468,7 @@ impl Nav {
 		auth_mw::require_operator(&self.app, ctx).await?;
 		auth_mw::require_stepup(&self.app, ctx).await?;
 		let invoice = self.any_invoice(invoice_uid).await?;
-		let nav = self.nav()?;
+		let nav = self.nav();
 		let current = nav.filing_by_invoice(invoice.id).await?.ok_or(Error::NotFound)?;
 		let row = &current.row;
 		let settled = "this filing is not waiting on a person, or it was already resolved";
@@ -448,11 +492,11 @@ impl Nav {
 		Ok(())
 	}
 
-	/// Retry this invoice's NAV filing — the tenant's counterpart of [`Nav::submit`]. Admin on the
+	/// Retry this invoice's NAV filing — the org's counterpart of [`Nav::submit`]. Admin on the
 	/// seller's org, step-up gated. Returns [`Nav::filing`] afterwards.
 	///
 	/// * `NONE`, `CLAIMED`, `SENT`: the job that owes the next step, revived if it died. A live job
-	///   keeps its schedule, so a tenant's click defeats no backoff or deferral.
+	///   keeps its schedule, so an org's click defeats no backoff or deferral.
 	/// * `REJECTED`, `FAILED`: R7, a new row in a new batch under a new `requestId`; the old row's
 	///   verdict, error and archive stand. `ABORTED` does not consume the number at NAV, and our
 	///   mapping, NAV's rules or the taxpayer registry may have changed since.
@@ -461,7 +505,7 @@ impl Nav {
 	///   NAV, so this cannot file twice.
 	///
 	/// `E-NAV-NOT-RETRYABLE` for the rest, and on a test-mode or unissued invoice: `POSTING`,
-	/// `IN_DOUBT` and an `ACTIVE` row in a `HELD` batch are not a tenant's to move, `ACCEPTED` is
+	/// `IN_DOUBT` and an `ACTIVE` row in a `HELD` batch are not an org's to move, `ACCEPTED` is
 	/// finished, and an operator cancelled a `CANCELLED` one.
 	pub async fn retry(&self, ctx: &Ctx, invoice_uid: &str) -> ClResult<Option<NavFiling>> {
 		let invoice = self.seller_admin_invoice(ctx, invoice_uid).await?;
@@ -471,7 +515,7 @@ impl Nav {
 		if !issued(&invoice) {
 			return Err(not_retryable("only an issued invoice is filed with NAV"));
 		}
-		let found = self.nav()?.filing_by_invoice(invoice.id).await?;
+		let found = self.nav().filing_by_invoice(invoice.id).await?;
 		let current = found.as_ref();
 		let detail = match state_of(current) {
 			FilingState::None => {
@@ -496,7 +540,7 @@ impl Nav {
 					"submission": row.id,
 					"verdict": row.verdict.map(NavVerdict::as_str),
 					"errorCode": row.error_code,
-					"note": "tenant retry",
+					"note": "org retry",
 				})
 			}
 			FilingState::Held if current.is_some_and(|f| f.row.state == RowState::Held) => {
@@ -504,7 +548,7 @@ impl Nav {
 				if row.adopt_checked_at.is_none() {
 					return Err(not_retryable("the comparison with NAV has not finished yet"));
 				}
-				if !self.nav()?.clear_adopt_checked(row.id).await? {
+				if !self.nav().clear_adopt_checked(row.id).await? {
 					return Err(not_retryable("this filing moved on"));
 				}
 				// Cleared first: a job seeing the old stamp skips the row; a failed enqueue is NAV_SWEEP's `adoptable`.
@@ -536,7 +580,7 @@ impl Nav {
 	async fn seller_admin_invoice(&self, ctx: &Ctx, invoice_uid: &str) -> ClResult<Invoice> {
 		let invoice = self.invoice(ctx, invoice_uid).await?;
 		let seller =
-			self.invoices()?.seller_by_id(invoice.seller_id).await?.ok_or(Error::NotFound)?;
+			self.invoices().seller_by_id(invoice.seller_id).await?.ok_or(Error::NotFound)?;
 		auth_mw::require_role_on(&self.app, ctx, seller.org_id, Role::Admin).await?;
 		auth_mw::require_stepup(&self.app, ctx).await?;
 		Ok(invoice)
@@ -555,7 +599,7 @@ impl Nav {
 		Ok(row)
 	}
 
-	/// A tenant's R4: this invoice's `HELD` row binds to the transaction NAV holds its number under,
+	/// An org's R4: this invoice's `HELD` row binds to the transaction NAV holds its number under,
 	/// on the admin's word that the filing is theirs, whatever the comparison found. The poll then
 	/// brings NAV's own verdict. Admin on the seller's org, step-up, audited.
 	///
@@ -570,7 +614,7 @@ impl Nav {
 			.number
 			.as_deref()
 			.ok_or_else(|| Error::internal("mintworks-nav: a filed invoice has no number"))?;
-		let invoices = self.invoices()?;
+		let invoices = self.invoices();
 		let client = crate::job::client_of(&self.app, invoices.as_ref(), invoice.seller_id).await?;
 		let found = crate::job::query_invoice_data(&client, number)
 			.await?
@@ -579,7 +623,7 @@ impl Nav {
 			return Err(state_refused("NAV does not say which transaction holds this invoice"));
 		};
 		let batch = self
-			.nav()?
+			.nav()
 			.attach_transaction(
 				&transaction_id,
 				invoice.seller_id,
@@ -622,7 +666,7 @@ impl Nav {
 			));
 		}
 		let row = self.compared_held_row(&invoice).await?;
-		let nav = self.nav()?;
+		let nav = self.nav();
 		if !nav.resolve(row.id, Timestamp::now()).await? {
 			return Err(state_refused("this filing was already acknowledged"));
 		}
@@ -647,7 +691,7 @@ impl Nav {
 		let Some(batch) = &current.batch else {
 			return Ok(vec![current.row.clone()]);
 		};
-		let mut rows = self.nav()?.batch_rows(batch.id).await?;
+		let mut rows = self.nav().batch_rows(batch.id).await?;
 		rows.retain(|r| {
 			r.state == RowState::Held
 				|| (r.state == RowState::Active && batch.state == BatchState::Held)
@@ -657,7 +701,7 @@ impl Nav {
 
 	/// The invoice's filing, refused unless it is `HELD`, the one state a person ends.
 	async fn held_filing(&self, invoice: &Invoice) -> ClResult<NavFiling> {
-		self.nav()?
+		self.nav()
 			.filing_by_invoice(invoice.id)
 			.await?
 			.filter(|f| f.state() == FilingState::Held)
@@ -685,13 +729,13 @@ impl Nav {
 		auth_mw::require_stepup(&self.app, ctx).await?;
 		let invoice = self.any_invoice(invoice_uid).await?;
 		let current = self.held_filing(&invoice).await?;
-		let nav = self.nav()?;
+		let nav = self.nav();
 		let bound = "a batch already carries this transaction";
 		if nav.batch_by_transaction(transaction_id).await?.is_some() {
 			return Err(state_refused(bound));
 		}
 
-		let invoices = self.invoices()?;
+		let invoices = self.invoices();
 		let client = crate::job::client_of(&self.app, invoices.as_ref(), invoice.seller_id).await?;
 		let (_, reply) = client
 			.post("queryTransactionStatus", &client.query_status_original_request(transaction_id))
@@ -770,7 +814,7 @@ impl Nav {
 		let current = self.held_filing(&invoice).await?;
 		let ids: Vec<i64> = self.held_rows(&current).await?.iter().map(|r| r.id).collect();
 		let batch = self
-			.nav()?
+			.nav()
 			.refile(&ids, Some(E_NAV_CONFIRMED_NOT_FILED), Timestamp::now())
 			.await?
 			.ok_or_else(|| state_refused("this filing moved on while it was being confirmed"))?;
@@ -803,10 +847,10 @@ impl Nav {
 		auth_mw::require_operator(&self.app, ctx).await?;
 		let states = filing_states(state)?;
 		let limit = limit.unwrap_or(DEFAULT_FILINGS_PAGE).clamp(1, MAX_FILINGS_PAGE);
-		let filings = self.nav()?.list_filings(&states, after.unwrap_or(0), limit).await?;
+		let filings = self.nav().list_filings(&states, after.unwrap_or(0), limit).await?;
 		let ids: Vec<i64> = filings.iter().map(|f| f.row.invoice_id).collect();
 		let uids: HashMap<i64, InvoiceId> = self
-			.invoices()?
+			.invoices()
 			.invoices_by_ids(&ids)
 			.await?
 			.into_iter()
@@ -836,7 +880,7 @@ impl Nav {
 	/// [`NavFiling::state`] reads the batch; `routes::filing_json` writes an empty `uid` as null.
 	pub async fn filing(&self, ctx: &Ctx, invoice_uid: &str) -> ClResult<Option<NavFiling>> {
 		let invoice = self.invoice(ctx, invoice_uid).await?;
-		let mut found = self.nav()?.filing_by_invoice(invoice.id).await?;
+		let mut found = self.nav().filing_by_invoice(invoice.id).await?;
 		if auth_mw::require_operator(&self.app, ctx).await.is_err()
 			&& let Some(batch) = found.as_mut().and_then(|f| f.batch.as_mut())
 		{
@@ -856,7 +900,7 @@ impl Nav {
 	) -> ClResult<Option<NavFiling>> {
 		auth_mw::require_operator(&self.app, ctx).await?;
 		let invoice = self.any_invoice(invoice_uid).await?;
-		self.nav()?.filing_by_invoice(invoice.id).await
+		self.nav().filing_by_invoice(invoice.id).await
 	}
 
 	/// The archived NAV exchanges for this invoice, newest first, one per filing with an archive: a
@@ -876,7 +920,7 @@ impl Nav {
 	pub async fn filing_archives(&self, ctx: &Ctx, invoice_uid: &str) -> ClResult<Vec<NavArchive>> {
 		auth_mw::require_operator(&self.app, ctx).await?;
 		let invoice = self.any_invoice(invoice_uid).await?;
-		let nav = self.nav()?;
+		let nav = self.nav();
 		let mut archives = Vec::new();
 		for f in nav.filings_by_invoice(invoice.id).await? {
 			let (Some(batch), Some(idx)) = (&f.batch, f.row.idx) else {
@@ -925,7 +969,7 @@ impl Nav {
 				"a Hungarian tax number is 8 digits, optionally followed by -V-CC",
 			));
 		}
-		let invoices = self.invoices()?;
+		let invoices = self.invoices();
 		// The caller's own seller, inherited from an ancestor org when it owns none: an org
 		// with no seller above it has no credentials to look anything up with.
 		let seller = invoices.seller_for_org(ctx.org()?).await?.ok_or(Error::NotFound)?;
@@ -943,7 +987,7 @@ impl Nav {
 		ctx: &Ctx,
 		tax_number: &str,
 	) -> ClResult<Option<Taxpayer>> {
-		if let Some(seller) = self.invoices()?.seller_for_org(ctx.org()?).await? {
+		if let Some(seller) = self.invoices().seller_for_org(ctx.org()?).await? {
 			auth_mw::require_role_on(&self.app, ctx, seller.org_id, Role::Admin).await?;
 		}
 		Ok(self.lookup_tax_number(ctx, tax_number).await.ok().filter(|t| t.valid))
@@ -967,8 +1011,8 @@ impl Nav {
 		out: &mut dyn std::io::Write,
 	) -> ClResult<usize> {
 		auth_mw::require_operator(&self.app, ctx).await?;
-		let nav = self.nav()?;
-		let invoices = self.invoices()?;
+		let nav = self.nav();
+		let invoices = self.invoices();
 		// Only for the filename below. The *content* of each `<InvoiceData>` comes from the
 		// version that invoice froze — a statutory eight-year export re-serialised with today's
 		// seller data is the bug this whole export used to have.
@@ -1075,7 +1119,7 @@ impl Nav {
 
 	/// The acting org's seller, gated on Admin over the org that owns it.
 	async fn admin_seller(&self, ctx: &Ctx) -> ClResult<mintworks_invoice::Seller> {
-		let seller = self.invoices()?.seller_for_org(ctx.org()?).await?.ok_or(Error::NotFound)?;
+		let seller = self.invoices().seller_for_org(ctx.org()?).await?.ok_or(Error::NotFound)?;
 		auth_mw::require_role_on(&self.app, ctx, seller.org_id, Role::Admin).await?;
 		Ok(seller)
 	}
@@ -1097,7 +1141,7 @@ impl Nav {
 			secrets.status_at(org, "nav.sign_key"),
 			secrets.status_at(org, "nav.exchange_key"),
 		)?;
-		let nav = self.nav()?;
+		let nav = self.nav();
 		let (unreported, fault, hold) = tokio::try_join!(
 			nav.backlog(seller.id),
 			nav.oldest_open_fault(seller.id),
@@ -1157,7 +1201,7 @@ impl Nav {
 			return Err(Error::ValidationFields("malformed NAV credentials".into(), fields));
 		}
 
-		let invoices = self.invoices()?;
+		let invoices = self.invoices();
 		let current = invoices.current_seller_version(seller.id).await?.ok_or(Error::NotFound)?;
 		let mut connected = seller.clone();
 		connected.nav_login = Some(login.to_owned());
@@ -1210,7 +1254,7 @@ impl Nav {
 			return Err(not_connected("no NAV credentials are stored for this seller"));
 		}
 		let current = self
-			.invoices()?
+			.invoices()
 			.current_seller_version(seller.id)
 			.await?
 			.ok_or(Error::NotFound)?;
@@ -1227,7 +1271,7 @@ impl Nav {
 	/// connected (`E-NAV-NOT-CONNECTED`). Idempotent, and there is no way back; invoices
 	/// already issued in test mode stay test.
 	pub async fn go_live(&self, ctx: &Ctx) -> ClResult<()> {
-		let invoices = self.invoices()?;
+		let invoices = self.invoices();
 		let seller = invoices.seller_for_org(ctx.org()?).await?.ok_or(Error::NotFound)?;
 		auth_mw::require_role_on(&self.app, ctx, seller.org_id, Role::Owner).await?;
 		auth_mw::require_stepup(&self.app, ctx).await?;
@@ -1253,7 +1297,7 @@ impl Nav {
 	pub async fn release_seller_hold(&self, ctx: &Ctx, seller_uid: &str) -> ClResult<()> {
 		auth_mw::require_operator(&self.app, ctx).await?;
 		auth_mw::require_stepup(&self.app, ctx).await?;
-		let seller = self.invoices()?.seller_by_uid(seller_uid).await?.ok_or(Error::NotFound)?;
+		let seller = self.invoices().seller_by_uid(seller_uid).await?.ok_or(Error::NotFound)?;
 		self.release_and_wake(seller.id).await?;
 		audit::try_log(
 			&self.app.store,
@@ -1269,7 +1313,7 @@ impl Nav {
 	/// Lifts the seller's hold and pulls its deferred work forward: the `NAV_SEND` of each `CLAIMED`
 	/// batch, and the `NAV_REPORT` of each invoice with no row.
 	async fn release_and_wake(&self, seller_id: i64) -> ClResult<()> {
-		let nav = self.nav()?;
+		let nav = self.nav();
 		nav.release_seller(seller_id).await?;
 		let mut keys = nav.open_batch_keys(seller_id).await?;
 		let unfiled = nav.unfiled_invoices(seller_id, i64::MAX).await?;
@@ -1282,32 +1326,30 @@ impl Nav {
 	// `crate::job`: they take no `&Ctx` (a job has no actor).
 
 	pub(crate) async fn run_report(&self, invoice_id: i64) -> ClResult<Next> {
-		crate::job::report(&self.app, self.invoices()?.as_ref(), self.nav()?.as_ref(), invoice_id)
+		crate::job::report(&self.app, self.invoices().as_ref(), self.nav().as_ref(), invoice_id)
 			.await
 	}
 
 	pub(crate) async fn run_send(&self, batch_uid: &str) -> ClResult<Next> {
-		crate::job::send(&self.app, self.invoices()?.as_ref(), self.nav()?.as_ref(), batch_uid)
-			.await
+		crate::job::send(&self.app, self.invoices().as_ref(), self.nav().as_ref(), batch_uid).await
 	}
 
 	pub(crate) async fn run_poll(&self, job: &Job, batch_uid: &str) -> ClResult<Next> {
-		crate::job::poll(&self.app, self.invoices()?.as_ref(), self.nav()?.as_ref(), job, batch_uid)
+		crate::job::poll(&self.app, self.invoices().as_ref(), self.nav().as_ref(), job, batch_uid)
 			.await
 	}
 
 	pub(crate) async fn run_adopt(&self, batch_uid: &str) -> ClResult<Next> {
-		crate::job::adopt(&self.app, self.invoices()?.as_ref(), self.nav()?.as_ref(), batch_uid)
-			.await
+		crate::job::adopt(&self.app, self.invoices().as_ref(), self.nav().as_ref(), batch_uid).await
 	}
 
 	pub(crate) async fn run_reconcile(&self, batch_uid: &str) -> ClResult<()> {
-		crate::job::reconcile(&self.app, self.invoices()?.as_ref(), self.nav()?.as_ref(), batch_uid)
+		crate::job::reconcile(&self.app, self.invoices().as_ref(), self.nav().as_ref(), batch_uid)
 			.await
 	}
 
 	pub(crate) async fn run_sweep(&self) -> ClResult<()> {
-		crate::job::sweep(&self.app, self.nav()?.as_ref()).await
+		crate::job::sweep(&self.app, self.nav().as_ref()).await
 	}
 
 	async fn audit(&self, ctx: &Ctx, invoice_uid: &str, action: &str, detail: serde_json::Value) {
@@ -1324,8 +1366,8 @@ impl Nav {
 /// are opposite, so the message must not name only one: correcting and re-issuing an invoice NAV
 /// already holds files it twice. It is deliberately **not** `A-JOB-FAILED`: the job that recorded
 /// any of them did its work correctly and completes, so no job alert will ever surface the
-/// invoice. Counts the whole deployment: this product's sellers are tenants, so the root org need
-/// not own a seller at all.
+/// invoice. Counts the whole deployment: this product's sellers belong to non-root orgs, so the
+/// root org need not own a seller at all.
 ///
 /// `A-NAV-SELLER-HELD` counts sellers whose filing stopped because NAV spent a `requestId`.
 ///

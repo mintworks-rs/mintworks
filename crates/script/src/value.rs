@@ -46,6 +46,15 @@ fn status(this: &ScriptError) -> i64 {
 	i64::from(this.0.parts().0.as_u16())
 }
 
+/// `e.field()` — the input field an `err::*(…, #{field})` named, or `()`.
+#[rune::function(instance)]
+fn field(this: &ScriptError) -> Option<String> {
+	match &this.0 {
+		Error::Coded { field, .. } => field.clone(),
+		_ => None,
+	}
+}
+
 /// Registers [`ScriptError`] so script code can hold and propagate one.
 ///
 /// The `err::` constructor functions are a separate module; this
@@ -58,6 +67,7 @@ pub fn module() -> Result<Module, ContextError> {
 	m.ty::<ScriptError>()?;
 	m.function_meta(code)?;
 	m.function_meta(status)?;
+	m.function_meta(field)?;
 	Ok(m)
 }
 
@@ -113,22 +123,25 @@ pub fn from_json(json: &serde_json::Value) -> ClResult<Value> {
 		.map_err(|e| error::runtime(format!("JSON is not representable in Rune: {e}")))
 }
 
-/// A host type in its wire shape, as a Rune value.
-pub(crate) fn wire(v: impl serde::Serialize) -> R<Value> {
-	let json = serde_json::to_value(v).map_err(|e| ScriptError(Error::internal(e.to_string())))?;
-	from_json(&json).map_err(ScriptError)
+/// A Rune argument as `T`; a mismatch is a 400 prefixed with `what`.
+pub(crate) fn de<T: serde::de::DeserializeOwned>(v: &Value, what: &str) -> R<T> {
+	let json = to_json(v).map_err(ScriptError)?;
+	serde_json::from_value(json).map_err(|e| error::bad(format!("{what}: {e}")))
 }
 
-/// A Rune argument as `T`; a mismatch is a 400 prefixed with `what`.
-pub(crate) fn arg<T: serde::de::DeserializeOwned>(what: &str, v: &Value) -> R<T> {
-	serde_json::from_value(to_json(v)?).map_err(|e| error::bad(format!("{what}: {e}")))
+/// A host type in its wire shape, as a Rune value.
+pub(crate) fn out<T: Serialize>(v: &T) -> R<Value> {
+	let json = serde_json::to_value(v)
+		.map_err(|e| ScriptError(error::runtime(format!("result is not representable: {e}"))))?;
+	from_json(&json).map_err(ScriptError)
 }
 
 /// The internal id behind an org uid; an unknown one is `E-CORE-NOTFOUND`.
 pub(crate) async fn org_id(app: &mintworks_core::App, uid: &str) -> R<i64> {
-	let store = mintworks_auth::routes::store(app).map_err(ScriptError)?;
+	let auth = mintworks_auth::service_api::Auth::from_app(app).map_err(ScriptError)?;
 	let uid = mintworks_core::ids::OrgId::parse(uid).map_err(ScriptError)?;
-	Ok(store.org_by_uid(&uid).await.map_err(ScriptError)?.ok_or(Error::NotFound)?.id)
+	let ctx = mintworks_core::Ctx::system("script.org_id");
+	Ok(auth.org_id_of(&ctx, &uid).await.map_err(ScriptError)?.ok_or(Error::NotFound)?)
 }
 
 /// Rune's own `Serialize for Value` refuses an external reference, which is exactly what a

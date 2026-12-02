@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `email::send(ctx, #{to, template, lang?, vars?, attachments?, replyTo?, fromName?})` — queues one `SEND_EMAIL`. A row write, so
-//! allowed inside `tx::with` and sent only on commit, refused inside a bare `db::tx`. No dedup and
-//! no rate limit: trusted code.
-
-use std::sync::Arc;
+//! allowed inside `tx::run` and sent only on commit. No dedup and no rate limit: trusted code.
 
 use mintworks_core::ids::AccountId;
 use mintworks_email::{Attachment, SendEmail};
-use mintworks_invoice::store::InvoiceStore;
 use rune::{ContextError, Module, Value, runtime::Ref};
 use serde_json::Value as Json;
 
@@ -22,16 +18,15 @@ fn bad(msg: impl Into<String>) -> ScriptError {
 
 /// `to` is an `acc_` uid — resolved to its address, its locale the default `lang` — or a raw
 /// address. Answers the queued job id. Templates resolve per file under `email.app_template_dir`
-/// before `email.template_dir`. `attachments` reference blobs by sha256 (e.g.
-/// `invoices::document(ctx, uid).document.sha256`); `replyTo` must be a bare address;
-/// `fromName` overrides only the From display name, never the address. `cc` is an array of at
-/// most 10 bare addresses (validated by `enqueue`).
-/// Init and job handlers (`Actor::System` other than `sys::SOURCE`, per `api::system_only`) may
-/// attach any org's blob by sha256; request handlers are confined to their org's blobs and the
-/// PDFs of their org's invoices, which live in the seller's org.
+/// before the embedded framework ones. `attachments` reference blobs by sha256; `replyTo` must be
+/// a bare address; `fromName` overrides only the From display name, never the address. `cc` is
+/// an array of at most 10 bare addresses (validated by `enqueue`).
+/// Init and job handlers (the framework, per `auth_mw::require_framework`: not escalated) may
+/// attach any org's blob; request handlers only their own org's. An invoice PDF lives in the
+/// seller's org (possibly an ancestor), so pass `invoice::download_link(ctx, uid)` in `vars`
+/// instead, as the built-in invoice mail does.
 #[rune::function]
 async fn send(c: Ref<ScriptCtx>, arg: Value) -> Result<Option<i64>, ScriptError> {
-	crate::tx::outside_app_tx("email::send")?;
 	let app = c.app()?.clone();
 	let ctx = c.ctx().clone();
 	drop(c);
@@ -54,9 +49,9 @@ async fn send(c: Ref<ScriptCtx>, arg: Value) -> Result<Option<i64>, ScriptError>
 	let lang = arg["lang"].as_str().map(str::to_owned);
 	let (to, lang) = if to.starts_with("acc_") {
 		let uid = AccountId::parse(to).map_err(ScriptError)?;
-		let account = mintworks_auth::routes::store(&app)
+		let account = mintworks_auth::service_api::Auth::from_app(&app)
 			.map_err(ScriptError)?
-			.account_by_uid(&uid)
+			.identity_by_uid(&ctx, &uid)
 			.await
 			.map_err(ScriptError)?
 			.ok_or_else(|| bad(format!("no account {to}")))?;
@@ -77,22 +72,6 @@ async fn send(c: Ref<ScriptCtx>, arg: Value) -> Result<Option<i64>, ScriptError>
 			bad(format!("`attachments` must be [#{{sha256, filename, mime}}]: {e}"))
 		})?,
 	};
-	if crate::api::system_only(&ctx).is_err() && !attachments.is_empty() {
-		let org = ctx.org().map_err(ScriptError)?;
-		let invoices = app.extensions.get::<Arc<dyn InvoiceStore>>().cloned();
-		for a in &attachments {
-			let own = app.store.blob_sha_in_org(&a.sha256, org).await.map_err(ScriptError)?
-				|| match &invoices {
-					Some(s) => {
-						s.invoice_document_in_org(&a.sha256, org).await.map_err(ScriptError)?
-					}
-					None => false,
-				};
-			if !own {
-				return Err(ScriptError(mintworks_core::error::Error::NotFound));
-			}
-		}
-	}
 	let opt_str = |key: &str| -> Result<Option<String>, ScriptError> {
 		match &arg[key] {
 			Json::Null => Ok(None),
@@ -115,7 +94,11 @@ async fn send(c: Ref<ScriptCtx>, arg: Value) -> Result<Option<i64>, ScriptError>
 		},
 		from_name: opt_str("fromName")?,
 	};
-	mintworks_email::job::enqueue(&app.store, &req).await.map_err(ScriptError)
+	mintworks_email::Email::from_app(&app)
+		.map_err(ScriptError)?
+		.send(&ctx, &req)
+		.await
+		.map_err(ScriptError)
 }
 
 /// # Errors

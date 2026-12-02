@@ -144,16 +144,17 @@ struct BatchPayload {
 }
 
 /// The handlers deserialize their payload and make exactly one call into [`Nav`], which is the
-/// same rule a route handler follows. `Nav::new` resolves both stores from `app.extensions`, so
-/// nothing is threaded in here.
+/// same rule a route handler follows. `Nav::from_app` resolves both stores from `app.extensions`
+/// per job, so nothing is threaded in here and a missing store fails the job, not the boot.
 pub fn register(runner: &mut Runner, app: App) {
-	let handle = Nav::new(app);
+	let handle = move || Nav::from_app(&app);
 
 	let h = handle.clone();
 	// `register_next`: a seller that is held or not connected yet defers without an error.
 	runner.register_next(KIND_NAV_REPORT, move |job: Job| {
-		let h = h.clone();
+		let h = h();
 		async move {
+			let h = h?;
 			let p: ReportPayload = serde_json::from_str(&job.payload).map_err(|e| {
 				Error::internal(format!("mintworks-nav: bad {KIND_NAV_REPORT} payload: {e}"))
 			})?;
@@ -164,8 +165,9 @@ pub fn register(runner: &mut Runner, app: App) {
 	let h = handle.clone();
 	// `register_next`, for the same deferral as `NAV_REPORT`.
 	runner.register_next(KIND_NAV_SEND, move |job: Job| {
-		let h = h.clone();
+		let h = h();
 		async move {
+			let h = h?;
 			let p: BatchPayload = serde_json::from_str(&job.payload).map_err(|e| {
 				Error::internal(format!("mintworks-nav: bad {KIND_NAV_SEND} payload: {e}"))
 			})?;
@@ -177,8 +179,9 @@ pub fn register(runner: &mut Runner, app: App) {
 	// `register_next`: a poll NAV has not answered yet is a success with a schedule, not a failure
 	// — as an `Err` it raised `A-JOB-STALE`; `NAV_SWEEP` records `E-NAV-POLL-STALE` on the batch.
 	runner.register_next(KIND_NAV_POLL, move |job: Job| {
-		let h = h.clone();
+		let h = h();
 		async move {
+			let h = h?;
 			let p: BatchPayload = serde_json::from_str(&job.payload).map_err(|e| {
 				Error::internal(format!("mintworks-nav: bad {KIND_NAV_POLL} payload: {e}"))
 			})?;
@@ -188,8 +191,9 @@ pub fn register(runner: &mut Runner, app: App) {
 
 	let h = handle.clone();
 	runner.register(KIND_NAV_RECONCILE, move |job: Job| {
-		let h = h.clone();
+		let h = h();
 		async move {
+			let h = h?;
 			let p: BatchPayload = serde_json::from_str(&job.payload).map_err(|e| {
 				Error::internal(format!("mintworks-nav: bad {KIND_NAV_RECONCILE} payload: {e}"))
 			})?;
@@ -200,8 +204,9 @@ pub fn register(runner: &mut Runner, app: App) {
 	let h = handle.clone();
 	// `register_next`: NAV not knowing a number yet is a wait, not a failure.
 	runner.register_next(KIND_NAV_ADOPT, move |job: Job| {
-		let h = h.clone();
+		let h = h();
 		async move {
+			let h = h?;
 			let p: BatchPayload = serde_json::from_str(&job.payload).map_err(|e| {
 				Error::internal(format!("mintworks-nav: bad {KIND_NAV_ADOPT} payload: {e}"))
 			})?;
@@ -210,8 +215,8 @@ pub fn register(runner: &mut Runner, app: App) {
 	});
 
 	runner.register_periodic(KIND_NAV_SWEEP, SWEEP_EVERY_SECS, move |_job| {
-		let h = handle.clone();
-		async move { h.run_sweep().await }
+		let h = handle();
+		async move { h?.run_sweep().await }
 	});
 }
 
@@ -352,7 +357,7 @@ pub async fn sweep(app: &App, nav: &dyn NavStore) -> ClResult<()> {
 	Ok(())
 }
 
-/// How long a tenant seller's filing waits before looking for credentials again.
+/// How long an org seller's filing waits before looking for credentials again.
 /// Connecting pulls the backlog forward (`CoreStore::job_wake`), so this is only the fallback.
 pub const NOT_CONNECTED_RECHECK_SECS: i64 = 6 * 3600;
 
@@ -360,7 +365,7 @@ pub const NOT_CONNECTED_RECHECK_SECS: i64 = 6 * 3600;
 /// hold wakes them, so this is only the fallback: a probe would be a POST that burns a `requestId`.
 pub const HELD_RECHECK_SECS: i64 = 3600;
 
-/// `Some(at)` when the seller files nothing for now, because a hold stands or it is a tenant that
+/// `Some(at)` when the seller files nothing for now, because a hold stands or it is an org that
 /// has not connected NAV: the job waits, recording no error.
 pub async fn deferral(
 	app: &App,
@@ -1397,7 +1402,7 @@ mod tests {
 		}
 	}
 
-	/// `Nav::filing_archives` shows a row this slice alone: one block too many hands a tenant
+	/// `Nav::filing_archives` shows a row this slice alone: one block too many hands an org
 	/// another org's invoice.
 	#[test]
 	fn a_slice_is_one_operation_block() {

@@ -268,7 +268,8 @@ async fn setup(db: &TmpDb, sql: &SqliteStore) -> App {
 
 	// The same two rows `seed::services` upserts, so the test bills the catalogue the
 	// application ships rather than a fixture of its own.
-	Invoices::new(app.clone())
+	Invoices::from_app(&app)
+		.unwrap()
 		.sync_services(
 			&Ctx::system("test").with_org(1),
 			&[
@@ -352,7 +353,7 @@ async fn booking_to_issued_invoice() {
 	assert_eq!(draft.vat, Money(1_687_500));
 
 	let uid = draft.uid.to_string();
-	let full = Invoices::new(app.clone()).full(&ctx, &uid).await.unwrap();
+	let full = Invoices::from_app(&app).unwrap().full(&ctx, &uid).await.unwrap();
 	let lines = full.lines.expect("a hydrated draft carries its lines");
 	assert_eq!(lines.len(), 2);
 	assert_eq!(lines[0].qty, Qty(2_500_000));
@@ -376,7 +377,9 @@ async fn booking_to_issued_invoice() {
 		.into_iter()
 		.next()
 		.expect("the checkout's payment row");
-	mintworks_billing::allocate::apply_state(&app, &payment, PaymentState::Expired)
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &payment, PaymentState::Expired)
 		.await
 		.unwrap();
 	let issued = bookings.pay_by_transfer(&ctx, &uid).await.unwrap();
@@ -501,7 +504,7 @@ async fn a_booking_the_draft_refuses_cannot_wedge_the_checkout() {
 		.checkout(&ctx, &CheckoutRequest { method: PayMethod::Card, provider: None })
 		.await
 		.expect_err("a card sale must name its gateway");
-	assert_eq!(err.parts().1, "E-PAY-PROVIDER", "{err:?}");
+	assert_eq!(err.parts().1, "E-BILLING-PROVIDER", "{err:?}");
 
 	// With the bad row gone the clean booking bills, which is what the wedge made impossible.
 	sqlx::query("DELETE FROM bookings WHERE uid = 'bkg_poison'")
@@ -740,7 +743,8 @@ async fn the_api_answers_over_http_the_way_the_spa_expects() {
 		..Ctx::system("test").with_org(1)
 	};
 	assert_eq!(
-		Invoices::new(app.clone())
+		Invoices::from_app(&app)
+			.unwrap()
 			.draft(&customer, &NewDraft::default())
 			.await
 			.unwrap_err()
@@ -862,7 +866,9 @@ async fn the_api_answers_over_http_the_way_the_spa_expects() {
 		.await
 		.unwrap()
 		.expect("the payment row");
-	mintworks_billing::allocate::apply_state(&app, &payment, PaymentState::Expired)
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &payment, PaymentState::Expired)
 		.await
 		.unwrap();
 	let (status, body) =
@@ -945,7 +951,9 @@ async fn the_api_answers_over_http_the_way_the_spa_expects() {
 		.await
 		.unwrap()
 		.expect("the payment row");
-	mintworks_billing::allocate::apply_state(&app, &payment, PaymentState::Expired)
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &payment, PaymentState::Expired)
 		.await
 		.unwrap();
 	let (status, body) = call(
@@ -1074,7 +1082,9 @@ async fn a_live_card_payment_refuses_pay_by_transfer() {
 		.into_iter()
 		.next()
 		.expect("the checkout's payment row");
-	mintworks_billing::allocate::apply_state(&app, &payment, PaymentState::Expired)
+	mintworks_billing::Billing::from_app(&app)
+		.unwrap()
+		.apply_state(&mintworks_core::ctx::Ctx::system("test"), &payment, PaymentState::Expired)
 		.await
 		.unwrap();
 	let issued = bookings.pay_by_transfer(&ctx, invoice.uid.as_str()).await.unwrap();

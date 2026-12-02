@@ -165,13 +165,13 @@ pub async fn a_draft_is_patchable_and_deletable() {
 	assert_eq!(seen.status, 404);
 }
 
-/// `seriesCode`, `invoices::series` and `invoices::issue_plan`, through the app's own routes.
+/// `seriesCode`, `invoice::series` and `invoice::issue_plan`, through the app's own routes.
 #[test]
 pub async fn a_draft_picks_a_series_and_its_plan_follows() {
 	let s = seller_session().await?;
 	let made = test::request("POST", "/api/seller/series", Some(`${s.token}`), #{ code: "B" }).await?;
 	assert_eq!(made.status, 201);
-	// `invoices::series`: a bare list, default first.
+	// `invoice::series`: a bare list, default first.
 	let listed = test::request("GET", "/api/app/series", Some(`${s.token}`), ()).await?;
 	assert_eq!(listed.status, 200);
 	assert_eq!(listed.body.len(), 2);
@@ -179,7 +179,7 @@ pub async fn a_draft_picks_a_series_and_its_plan_follows() {
 	assert_eq!(listed.body[0].isDefault, true);
 
 	let p = new_partner(`${s.token}`).await?;
-	// `seriesCode` through `invoices::draft`…
+	// `seriesCode` through `invoice::draft`…
 	let drafted = test::request("POST", "/api/app/invoices", Some(`${s.token}`), #{
 		partyUid: p.body.uid,
 		seriesCode: "B",
@@ -188,7 +188,7 @@ pub async fn a_draft_picks_a_series_and_its_plan_follows() {
 	assert_eq!(drafted.status, 201);
 	assert_eq!(drafted.body.seriesCode, "B");
 
-	// …and through `invoices::patch`, back to the default and over again.
+	// …and through `invoice::patch`, back to the default and over again.
 	let inv = make_draft(`${s.token}`, p.body.uid).await?;
 	let uid = inv.body.uid;
 	let picked = test::request("PATCH", `/api/app/invoices/${uid}`, Some(`${s.token}`), #{
@@ -197,7 +197,7 @@ pub async fn a_draft_picks_a_series_and_its_plan_follows() {
 	assert_eq!(picked.status, 200);
 	assert_eq!(picked.body.seriesCode, "B");
 
-	// `invoices::issue_plan`.
+	// `invoice::issue_plan`.
 	let plan = test::request("GET", `/api/app/invoices/${uid}/plan`, Some(`${s.token}`), ()).await?;
 	assert_eq!(plan.status, 200);
 	assert_eq!(plan.body.seriesCode, "B");
@@ -245,25 +245,25 @@ pub async fn the_on_delete_hook_keeps_a_flagged_draft() {
 #[test]
 pub async fn fulfilment_58_covers_its_three_branches() {
 	// (a) issue and due both before the period end: the issue date.
-	assert_eq!(invoices::fulfilment_58("2026-03-31", "2026-03-10", "2026-03-20")?, "2026-03-10");
+	assert_eq!(invoice::fulfilment_58("2026-03-31", "2026-03-10", "2026-03-20")?, "2026-03-10");
 	// (b) due after the period end: the due date, capped at end + 60 days.
-	assert_eq!(invoices::fulfilment_58("2026-03-31", "2026-04-02", "2026-04-15")?, "2026-04-15");
-	assert_eq!(invoices::fulfilment_58("2026-03-31", "2026-04-02", "2026-07-01")?, "2026-05-30");
+	assert_eq!(invoice::fulfilment_58("2026-03-31", "2026-04-02", "2026-04-15")?, "2026-04-15");
+	assert_eq!(invoice::fulfilment_58("2026-03-31", "2026-04-02", "2026-07-01")?, "2026-05-30");
 	// (c) otherwise: the period end.
-	assert_eq!(invoices::fulfilment_58("2026-03-31", "2026-04-02", "2026-03-31")?, "2026-03-31");
-	assert!(invoices::fulfilment_58("2026-13-31", "2026-04-02", "2026-04-15").is_err());
+	assert_eq!(invoice::fulfilment_58("2026-03-31", "2026-04-02", "2026-03-31")?, "2026-03-31");
+	assert!(invoice::fulfilment_58("2026-13-31", "2026-04-02", "2026-04-15").is_err());
 }
 
 /// Pure as well; each `E-INV-PERIOD-*` rule and the end-before-start one.
 #[test]
 pub async fn check_period_raises_the_period_codes() {
-	invoices::check_period("2026-03-01", "2026-03-31")?;
-	invoices::check_period((), ())?;
-	let incomplete = invoices::check_period("2026-03-01", ());
+	invoice::check_period("2026-03-01", "2026-03-31")?;
+	invoice::check_period((), ())?;
+	let incomplete = invoice::check_period("2026-03-01", ());
 	assert!(incomplete.is_err());
-	let too_long = invoices::check_period("2026-03-01", "2027-03-01");
+	let too_long = invoice::check_period("2026-03-01", "2027-03-01");
 	assert!(too_long.is_err());
-	let reversed = invoices::check_period("2026-03-31", "2026-03-01");
+	let reversed = invoice::check_period("2026-03-31", "2026-03-01");
 	assert!(reversed.is_err());
 }
 
@@ -359,7 +359,7 @@ pub async fn a_dangling_partner_uid_is_rejected_on_write() {
 	assert_eq!(r.body.error.errCode, "E-CORE-NOTFOUND");
 }
 
-/// The objects store is org-scoped, so another org's project is absent rather than forbidden — a
+/// The `project` table is org-scoped, so another org's project is absent rather than forbidden — a
 /// 403 would confirm it exists.
 #[test]
 pub async fn another_orgs_project_is_not_found() {
@@ -581,7 +581,8 @@ pub async fn a_marked_paid_invoice_counts_as_received() {
 	assert_eq!(before.limits[0].used, 0);
 	assert_eq!(before.limits[0].pending, 125000);
 
-	let r = test::request("POST", `/api/invoices/${inv.uid}/payments/manual`, Some(`${s.token}`), #{
+	let r = test::request("POST", "/api/payments/manual", Some(`${s.token}`), #{
+		invoiceUid: inv.uid,
 		paidOn: before.today,
 	}).await?;
 	assert_eq!(r.status, 200);

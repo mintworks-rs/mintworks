@@ -160,7 +160,7 @@ async fn ddl_and_attach_are_refused() {
 	db.exec("DELETE FROM ledger WHERE 0;", &[]).await.unwrap();
 }
 
-/// SQLite-only: inside `db::tx` PostgreSQL's `query` runs on the writable block connection, so a
+/// SQLite-only: inside `tx::run` PostgreSQL's `query` runs on the writable block connection, so a
 /// data-modifying CTE there is a write it was allowed anyway.
 #[tokio::test]
 async fn a_cte_write_through_query_is_refused() {
@@ -226,8 +226,8 @@ fn agent_v1(conn: &mut SqliteConnection, _from: i64) -> Fut<'_> {
 #[cfg(feature = "ai")]
 #[tokio::test]
 async fn v1_upgrades_to_titled_threads() {
+	use mintworks_agent::ThreadStore;
 	use mintworks_agent::ids::ThreadId;
-	use mintworks_agent::store::ThreadStore;
 	use mintworks_appdb_sqlite::AGENT;
 
 	let h = fresh("sqlite-v1-upgrade").await;

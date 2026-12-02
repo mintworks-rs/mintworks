@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `tx::with(ctx, |ctx| { … })` — one transaction spanning everything inside it, service calls
-//! included.
+//! `tx::run(ctx, |ctx| { … })` — one transaction spanning both databases, service calls included.
 //!
-//! The body runs inside the transaction the consumer's `TxHook` opened, and everything it calls
-//! joins that transaction **by task** — so the closure's `ctx` is the outer `ctx`, and there is
-//! nothing to rebind. `mintworks-script` never names the store adapter: reaching
-//! `SqliteStore::begin()` here would make the script runtime SQLite-only, which the adapter
-//! contract exists to prevent.
+//! The body runs inside the core-DB transaction the consumer's `TxHook` opened and, when an
+//! [`crate::AppDb`] is registered, inside an app-DB transaction nested in it. Everything it calls
+//! joins both **by task** — so the closure's `ctx` is the outer `ctx`, and there is nothing to
+//! rebind. `mintworks-script` never names the store adapter: reaching `SqliteStore::begin()` here
+//! would make the script runtime SQLite-only, which the adapter contract exists to prevent.
 //!
-//! A `tx::with` block holds the **only** writer connection in the process, so the block carries
-//! its own deadline, far shorter than the per-call budget, and `fs`/`http`/`nav::` are refused
-//! inside it — a remote round trip in here stalls every write in the application.
+//! Both are opened eagerly, core first: every path holding both writers takes them in that order
+//! (`in_hook_tx` too), so the two single-writer SQLite pools cannot deadlock (ABBA). Nesting makes
+//! the commit order app DB first, then core DB; a core commit failing after the app commit leaves
+//! the app writes in place — the window `claude-docs/script-api.md` §11 documents.
+//!
+//! A block holds the writer connections, so it carries its own deadline, far shorter than the
+//! per-call budget, and `fs`/`http`/`nav::` are refused inside it — a remote round trip in here
+//! stalls every write in the application.
 
 use std::{
 	sync::{
@@ -44,18 +48,12 @@ tokio::task_local! {
 	/// module having to be handed the state.
 	static OPEN: ();
 
-	/// Set by `tx::with` alone. Lock order is script first: `db::tx` may wrap `tx::with`, never
-	/// the reverse, or two invocations deadlock on the two single-writer pools (ABBA).
-	static FRAMEWORK: ();
+	/// Set by `tx::run` alone (not by [`in_hook_tx`]), so a nested `tx::run` joins the open one.
+	static RUN: ();
 
 	/// Set while a block's commit is under way, so the invocation deadline in `vm.rs` waits for
 	/// it instead of cancelling it and reporting a timeout for a write that landed.
 	pub(crate) static COMMITTING: Arc<AtomicBool>;
-
-	/// Set by [`in_hook_tx`]: an owner's in-tx hook transaction (`invoice.on_delete`). Framework
-	/// writes join it; `db::` writes are allowed and commit on their own — taking the script DB
-	/// after the core writer inverts `FRAMEWORK`'s lock order, an accepted risk.
-	static HOOK: ();
 }
 
 /// Sets [`COMMITTING`] for this invocation; a no-op outside `Script::invoke`.
@@ -63,29 +61,23 @@ pub(crate) fn committing(flag: bool) {
 	let _ = COMMITTING.try_with(|c| c.store(flag, Ordering::SeqCst));
 }
 
-/// Whether the calling task is inside a `tx::with` block.
+/// Whether the calling task is inside a `tx::run` block or an in-tx hook.
 #[must_use]
 pub fn in_block() -> bool {
 	OPEN.try_with(|()| ()).is_ok()
 }
 
-/// Whether the calling task is inside `tx::with` specifically — where `db::` writes are refused.
-#[must_use]
-pub(crate) fn in_framework_block() -> bool {
-	FRAMEWORK.try_with(|()| ()).is_ok()
-}
-
-/// Runs `f` with the block flag set. `db::tx` sets the **same** flag: that block holds the script
-/// database's only writer connection, so a remote round trip inside it stalls writes just the same.
-/// `without_remote` covers the calls a host function makes on the script's behalf (VIES, MNB).
+/// Runs `f` with the block flag set. `without_remote` covers the calls a host function makes on
+/// the script's behalf (VIES, MNB).
 pub(crate) async fn scope_open<F: Future>(f: F) -> F::Output {
 	OPEN.scope((), mintworks_core::http::without_remote(f)).await
 }
 
 /// Runs `f` — an in-tx hook point's implementations plus the write they guard — as a block: no
-/// remote calls, core-DB writes allowed. For the composition root's transaction runner.
+/// remote calls, core-DB writes join. For the composition root's transaction runner; it holds the
+/// core writer, so a `db::` write in here takes the app writer second, the `tx::run` order.
 pub async fn in_hook_tx<F: Future>(f: F) -> F::Output {
-	HOOK.scope((), scope_open(f)).await
+	scope_open(f).await
 }
 
 /// A block holds a single-writer connection, so a remote round trip inside one stalls every
@@ -93,20 +85,6 @@ pub async fn in_hook_tx<F: Future>(f: F) -> F::Output {
 pub(crate) fn outside_tx(what: &str) -> R<()> {
 	if in_block() {
 		return Err(coded(E_TX_REMOTE, format!("a {what} call is not allowed inside a tx block")));
-	}
-	Ok(())
-}
-
-/// Inside `db::tx` but not `tx::with`, a core-DB write commits on its own and would outlive a
-/// rollback of the block.
-pub(crate) fn outside_app_tx(what: &str) -> R<()> {
-	if in_block() && !in_framework_block() && HOOK.try_with(|()| ()).is_err() {
-		return Err(coded(
-			E_TX_REMOTE,
-			format!(
-				"{what} inside db::tx would commit even if the block rolls back; use tx::with or move it out"
-			),
-		));
 	}
 	Ok(())
 }
@@ -135,12 +113,22 @@ impl FromValue for Bridged {
 	}
 }
 
-/// `tx::with(ctx, closure)` — commits on success, rolls back on any error or on its deadline.
+/// `tx::run(ctx, closure)` — commits on success (app DB, then core DB), rolls both back on any
+/// error or on its deadline. Inside an open `tx::run` it joins that block: no savepoint on either
+/// side, so an inner error the script catches leaves the inner writes to the outer outcome.
 #[rune::function]
-pub async fn with(c: Ref<ScriptCtx>, body: Function) -> R<Value> {
+pub async fn run(c: Ref<ScriptCtx>, body: Function) -> R<Value> {
 	let app = c.app()?.clone();
 	let inner = (*c).clone();
 	drop(c);
+
+	if RUN.try_with(|()| ()).is_ok() {
+		let out = match body.async_send_call::<_, Bridged>((inner,)).await.into_result() {
+			Err(e) => Err(error::runtime(e.to_string())),
+			Ok(Bridged(v)) => v,
+		};
+		return from_json(&out.map_err(ScriptError)?).map_err(ScriptError);
+	}
 
 	let rt =
 		app.extensions.get::<ScriptRuntime>().cloned().ok_or_else(|| {
@@ -149,23 +137,19 @@ pub async fn with(c: Ref<ScriptCtx>, body: Function) -> R<Value> {
 	// Not a panic: an application that registered no hook is a misconfiguration, and the
 	// envelope names the missing piece.
 	let hook = rt.tx.clone().ok_or_else(|| {
-		ScriptError(error::compile("tx::with needs a TxHook and the application registered none"))
+		ScriptError(error::compile("tx::run needs a TxHook and the application registered none"))
 	})?;
 
 	let ms = app.settings.int("script.tx_timeout_ms").await.map_err(ScriptError)?;
 	let deadline = Duration::from_millis(u64::try_from(ms).unwrap_or(DEFAULT_TX_TIMEOUT_MS));
 
-	// The deadline goes on the body, never around `hook.run`: a timeout outside the hook would
-	// cancel the commit. Elapsed, the body resolves to an error and the hook rolls back.
-	//
-	// The `rune::Value` the block yields is converted inside the call, so nothing non-`Send` is
-	// alive across the commit the hook performs.
+	// The deadline goes on the body, never around a commit: a timeout outside would cancel it.
+	// Elapsed, the body resolves to an error and both transactions roll back. The `rune::Value`
+	// is converted inside the call, so nothing non-`Send` is alive across either commit.
 	let called = body.async_send_call::<_, Bridged>((inner,));
 	let fut: crate::TxBody<'_> = Box::pin(async move {
-		let out = match tokio::time::timeout(deadline, OPEN.scope((), FRAMEWORK.scope((), called)))
-			.await
-		{
-			Err(_) => Err(coded(E_TX_TIMEOUT, "the tx::with block outran script.tx_timeout_ms").0),
+		let out = match tokio::time::timeout(deadline, RUN.scope((), scope_open(called))).await {
+			Err(_) => Err(coded(E_TX_TIMEOUT, "the tx::run block outran script.tx_timeout_ms").0),
 			Ok(vm) => match vm.into_result() {
 				Err(e) => Err(error::runtime(e.to_string())),
 				Ok(Bridged(v)) => v,
@@ -174,6 +158,12 @@ pub async fn with(c: Ref<ScriptCtx>, body: Function) -> R<Value> {
 		committing(out.is_ok());
 		out
 	});
+	// App DB inner, core outer: the inner commits first (the invariant), and core is acquired
+	// first (the lock order in the module doc).
+	let fut = match rt.db.as_deref() {
+		Some(db) => db.transaction(fut),
+		None => fut,
+	};
 
 	let json = hook.run(&app, fut).await;
 	committing(false);
@@ -190,7 +180,7 @@ pub(crate) const DEFAULT_TX_TIMEOUT_MS: u64 = 2_000;
 /// Whatever Rune raises registering a function.
 pub fn module() -> Result<Module, ContextError> {
 	let mut m = Module::with_item(["tx"])?;
-	m.function_meta(with)?;
+	m.function_meta(run)?;
 	Ok(m)
 }
 
@@ -206,12 +196,6 @@ mod tests {
 		})
 		.await;
 		assert!(!in_block());
-	}
-
-	#[tokio::test]
-	async fn db_tx_is_not_a_framework_block() {
-		scope_open(async { assert!(!in_framework_block()) }).await;
-		FRAMEWORK.scope((), async { assert!(in_framework_block()) }).await;
 	}
 
 	#[tokio::test]

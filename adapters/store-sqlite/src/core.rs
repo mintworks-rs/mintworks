@@ -800,6 +800,38 @@ impl CoreStore for SqliteStore {
 		Ok(gone)
 	}
 
+	async fn blob_release_holder_except(
+		&self,
+		holder: &str,
+		keep_blob_id: i64,
+		at: Timestamp,
+	) -> ClResult<()> {
+		let tx = self.write_tx().await?;
+		let mut conn = tx.lock().await?;
+		let ids: Vec<i64> = sqlx::query_scalar(
+			"DELETE FROM blob_refs WHERE ref = ?1 AND blob_id <> ?2 RETURNING blob_id",
+		)
+		.bind(holder)
+		.bind(keep_blob_id)
+		.fetch_all(&mut *conn)
+		.await
+		.db()?;
+		for id in ids {
+			sqlx::query(
+				"UPDATE blobs SET unref_at = ?1 WHERE id = ?2 AND unref_at IS NULL \
+				 AND NOT EXISTS (SELECT 1 FROM blob_refs WHERE blob_id = ?2)",
+			)
+			.bind(at.0)
+			.bind(id)
+			.execute(&mut *conn)
+			.await
+			.db()?;
+		}
+		drop(conn);
+		tx.commit().await?;
+		Ok(())
+	}
+
 	async fn blob_refs(&self, blob_id: i64) -> ClResult<Vec<String>> {
 		sqlx::query_scalar("SELECT ref FROM blob_refs WHERE blob_id = ?1 ORDER BY ref")
 			.bind(blob_id)
@@ -814,6 +846,7 @@ impl CoreStore for SqliteStore {
 				SELECT b.id FROM blobs b
 				 WHERE b.unref_at IS NOT NULL AND b.unref_at < ?1
 				   AND NOT EXISTS (SELECT 1 FROM blob_refs r WHERE r.blob_id = b.id)
+				   AND NOT EXISTS (SELECT 1 FROM invoice_documents d WHERE d.blob_id = b.id)
 				 ORDER BY b.unref_at LIMIT ?2)
 			 RETURNING sha256",
 		)

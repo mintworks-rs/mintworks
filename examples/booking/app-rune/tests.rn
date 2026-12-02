@@ -146,8 +146,7 @@ pub async fn a_draft_with_an_allocated_payment_is_not_discardable() {
 	assert_eq!(refused.body.error.errCode, "E-APP-PAYMENT-OPEN");
 }
 
-/// `invoiceUid` is never absent in the stored body — an object whose body lacks an indexed path
-/// matches no `objects::query` value — so the unbilled marker has to be filtered on the way out.
+/// An unbilled booking answers `invoiceUid: null`, never a marker value.
 #[test]
 pub async fn the_unbilled_marker_never_reaches_the_wire() {
 	let s = test::session()?;
@@ -202,8 +201,8 @@ pub async fn a_note_the_draft_refuses_rolls_the_checkout_back() {
 	assert_eq!(listed.body.items[0].invoiceUid, ());
 }
 
-/// The objects store is org-scoped and the escalated ctx keeps `org_id`, so another org's
-/// booking is absent rather than forbidden — a 403 would confirm it exists.
+/// Every `booking` query is scoped by `db::org` and the escalated ctx keeps `org_id`, so another
+/// org's booking is absent rather than forbidden — a 403 would confirm it exists.
 #[test]
 pub async fn another_orgs_bookings_are_invisible() {
 	let s = test::session()?;
@@ -297,7 +296,7 @@ pub async fn pay_by_transfer_issues_a_card_draft() {
 
 /// `test::system()` is the root-org System ctx a job handler gets, and `sys::in_org` accepts it.
 #[test]
-pub async fn system_ctx_reaches_a_tenant() {
+pub async fn system_ctx_reaches_a_org() {
 	let s = test::session()?;
 	sys::in_org(test::system().await?, s.orgUid).await?;
 }

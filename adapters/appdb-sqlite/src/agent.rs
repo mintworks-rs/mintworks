@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 use mintworks_agent::ids::ThreadId;
-use mintworks_agent::store::{Message, NewMessage, Thread, ThreadStore};
+use mintworks_agent::{Message, NewMessage, Thread, ThreadStore};
 use mintworks_core::{ClResult, prelude::Timestamp};
 use sqlx::{Connection, SqliteConnection};
 
@@ -111,7 +111,7 @@ fn message(r: MessageRow) -> Message {
 }
 
 /// `memory.rs`'s `write_tx!` with its own savepoint name: a transaction of its own, or a savepoint
-/// of the open `db::tx` block, which holds the only writer.
+/// of the open `tx::run` block, which holds the only writer.
 macro_rules! write_tx {
 	($db:expr, |$c:ident| $body:expr) => {{
 		let mut conn = $db.conn(true).await?;

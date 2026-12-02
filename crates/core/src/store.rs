@@ -141,7 +141,7 @@ pub struct Blob {
 }
 
 /// One `(kind, status)` group of the `jobs` table, for `GET /metrics`. Aggregates only: no
-/// org, payload or error text, so the scrape cannot leak tenant data.
+/// org, payload or error text, so the scrape cannot leak org data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobCount {
 	pub kind: String,
@@ -519,12 +519,23 @@ pub trait CoreStore: Send + Sync + 'static {
 		at: Timestamp,
 	) -> ClResult<bool>;
 
+	/// Drops every `holder` row except the one on `keep_blob_id`, stamping `unref_at = at` on
+	/// each blob left with no holder (the same `unref_at IS NULL` guard as
+	/// [`CoreStore::blob_release`]). A re-render's earlier PDF, or a crashed attempt's, goes.
+	async fn blob_release_holder_except(
+		&self,
+		holder: &str,
+		keep_blob_id: i64,
+		at: Timestamp,
+	) -> ClResult<()>;
+
 	/// The holders of one blob, ordered.
 	async fn blob_refs(&self, blob_id: i64) -> ClResult<Vec<String>>;
 
 	/// Deletes up to `limit` rows whose `unref_at` is before `older_than` and that no holder
-	/// claims, returning their shas. The file goes only once [`CoreStore::blob_sha_in_use`]
-	/// is false: two uploads of the same bytes share one file.
+	/// claims, returning their shas. A blob an invoice document references is never swept: it is
+	/// the statutory copy, kept whatever its holders. The file goes only once
+	/// [`CoreStore::blob_sha_in_use`] is false: two uploads of the same bytes share one file.
 	async fn blob_sweep(&self, older_than: Timestamp, limit: i64) -> ClResult<Vec<String>>;
 
 	async fn blob_sha_in_use(&self, sha256: &str) -> ClResult<bool>;

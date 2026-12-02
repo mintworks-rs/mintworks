@@ -51,7 +51,7 @@ pub(crate) async fn checkout(plans: &Plans, ctx: &Ctx, req: &CheckoutReq) -> ClR
 	}
 	let sys = ctx.clone().as_system("plans");
 	let draft_org = ctx.org()?;
-	let invoices = Invoices::new(plans.app.clone());
+	let invoices = Invoices::from_app(&plans.app)?;
 	let draft = draft(plans, ctx, &p, req).await?;
 	// Every submit of one token shares the draft: a pass that finds it linked answers as the
 	// replay, where deleting the draft cascaded the winner's link away.
@@ -170,7 +170,7 @@ async fn change(
 	}
 	let Some(saved) = plans.store.sub_save(&next).await? else {
 		// The link goes with the draft (ON DELETE CASCADE).
-		Invoices::new(plans.app.clone())
+		Invoices::from_app(&plans.app)?
 			.delete_draft(&ctx.clone().as_system("plans"), draft.uid.as_str())
 			.await?;
 		return Err(quote::stale());
@@ -310,7 +310,7 @@ pub(crate) async fn draft(
 		));
 	}
 	let line = quote::invoice_line(&p.line, p.service_code.clone());
-	Invoices::new(plans.app.clone())
+	Invoices::from_app(&plans.app)?
 		.draft(
 			&ctx.clone().as_system("plans"),
 			&NewDraft {
@@ -338,7 +338,7 @@ pub(crate) async fn issue_transfer(
 		PayMethod::Card if draft.gross != Money::ZERO => Ok("pay"),
 		_ => {
 			if draft.status == mintworks_invoice::store::InvoiceStatus::Draft {
-				Invoices::new(plans.app.clone())
+				Invoices::from_app(&plans.app)?
 					.issue(&ctx.clone().as_system("plans"), draft.uid.as_str())
 					.await?;
 			}

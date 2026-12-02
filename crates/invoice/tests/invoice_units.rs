@@ -18,7 +18,7 @@ use mintworks_core::app::{App, AppBuilder};
 use mintworks_core::config::Config;
 use mintworks_core::ctx::Ctx;
 use mintworks_core::error::Error;
-use mintworks_core::ids::RefId;
+use mintworks_core::ids::{BlobId, RefId};
 use mintworks_core::money::{CurrencyCode, Money, Qty};
 use mintworks_core::refs::{NewRef, RefStore, Refs};
 use mintworks_core::store::CoreStore;
@@ -59,7 +59,7 @@ impl TmpDb {
 		Config {
 			master_key: [7; 32],
 			db_path: self.0.join("test.db").to_string_lossy().into_owned(),
-			// The temp dir, not `String::new()`: `pdf::doc_path` fans out from `data_dir`, so an
+			// The temp dir, not `String::new()`: `blob_path` fans out from `data_dir`, so an
 			// empty one wrote a rendered PDF into the crate root, where `Drop` never found it.
 			data_dir: self.0.to_string_lossy().into_owned(),
 			listen: String::new(),
@@ -313,7 +313,7 @@ async fn a_currency_change_prices_on_the_fulfilment_date() {
 		.unwrap();
 
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	let draft = invoices
 		.draft(
 			&ctx,
@@ -392,7 +392,7 @@ async fn issuing_keeps_the_rate_the_lines_were_priced_at() {
 	sql.mnb_upsert_rates("EURHUF", &[(today.clone(), DRAFTED_AT)]).await.unwrap();
 
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	// No `fulfilment_date`: the draft prices on today and `issue::plan` defaults the date to
 	// today too, which is the pair that has to agree.
 	let draft = invoices
@@ -456,7 +456,7 @@ async fn a_draft_past_the_line_cap_is_refused() {
 	let (db, sql) = fresh("draft-line-cap").await;
 	let app = app_for(&db, &sql).await;
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let lines = |n: usize| {
 		(0..n)
@@ -549,7 +549,7 @@ async fn a_group_tax_number_with_an_unfilable_vat_code_is_refused() {
 	let (db, sql) = fresh("party-group-vat-code").await;
 	let app = app_for(&db, &sql).await;
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app);
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let party = |group: &str| mintworks_invoice::store::PartyPatch {
 		kind: Some(mintworks_invoice::store::PartyKind::Company),
@@ -574,7 +574,7 @@ async fn a_catalogue_line_cannot_assert_its_own_price_or_tax() {
 	let (db, sql) = fresh("catalogue-line-assert").await;
 	let app = app_for(&db, &sql).await;
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app);
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let with = |unit_price, vat_code| NewDraft {
 		request_id: None,
@@ -609,7 +609,7 @@ async fn a_goods_flag_is_snapshotted_onto_lines_and_refused_on_catalogue_lines()
 	let (db, sql) = fresh("goods-flag").await;
 	let app = app_for(&db, &sql).await;
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app);
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let def = ServiceDef {
 		code: "WIDGET".to_owned(),
@@ -658,7 +658,7 @@ async fn the_vies_consultation_number_is_frozen_onto_the_invoice() {
 	let (db, sql) = fresh("vies-snapshot").await;
 	let app = app_for(&db, &sql).await;
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	// A fresh cache hit, so `vies::check` never reaches the network.
 	let cache = |request_id: &str| {
@@ -766,7 +766,7 @@ async fn vies_lookups_are_rate_limited_per_org_on_cache_misses_only() {
 	.execute(sql.write_pool())
 	.await
 	.unwrap();
-	let inv = Invoices::new(app.clone());
+	let inv = Invoices::from_app(&app).unwrap();
 	let a = Ctx::system("test").with_org(1);
 	for _ in 0..30 {
 		inv.vies(&a, "DE811907980").await.unwrap();
@@ -842,7 +842,7 @@ async fn a_stornos_cancellation_reason_cannot_be_cleared() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let issued = invoices
 		.issue_now(
@@ -928,7 +928,7 @@ async fn a_lone_discount_patch_is_refused_not_left_unpriced() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let draft = invoices.draft(&ctx, &one_line_draft()).await.unwrap();
 	let err = invoices
@@ -958,7 +958,7 @@ async fn a_note_cannot_be_edited_once_the_document_is_rendered() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let issued = invoices.issue_now(&ctx, &one_line_draft()).await.unwrap();
 	// Before `RENDER_PDF` runs, the note is still the caller's to correct.
@@ -977,8 +977,9 @@ async fn a_note_cannot_be_edited_once_the_document_is_rendered() {
 			&InvoiceDocument {
 				invoice_id: issued.id,
 				kind: "PDF".to_owned(),
-				sha256: "aaa".to_owned(),
-				bytes: 10,
+				blob: doc_blob(&sql, issued.org_id, "aaa", 10).await,
+				sha256: String::new(),
+				bytes: 0,
 				template_version: "v1".to_owned(),
 				rendered_at: Timestamp(100),
 			},
@@ -1013,7 +1014,7 @@ async fn a_note_cannot_be_edited_once_the_document_is_rendered() {
 async fn another_orgs_invoice_is_not_found_not_forbidden() {
 	let (db, sql) = fresh("cross-org-invoice").await;
 	let app = app_for(&db, &sql).await;
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	// Org 2, with its own default billing party — `app_for` seeds org 1's.
 	sqlx::query(
@@ -1078,7 +1079,7 @@ async fn set_paid_refuses_an_amount_the_read_path_cannot_decode() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let issued = invoices.issue_now(&ctx, &one_line_draft()).await.unwrap();
 	let err = invoices
@@ -1100,7 +1101,7 @@ async fn a_service_price_past_the_envelope_is_refused_not_stored() {
 	let (db, sql) = fresh("service-price-envelope").await;
 	let app = app_for(&db, &sql).await;
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let def = ServiceDef {
 		code: "PLAN".to_owned(),
@@ -1132,7 +1133,7 @@ async fn a_service_price_past_the_envelope_is_refused_not_stored() {
 async fn the_seller_is_not_readable_without_an_org() {
 	let (db, sql) = fresh("seller-authz").await;
 	let app = app_for(&db, &sql).await;
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let err = invoices.seller(&Ctx::public("test")).await.unwrap_err();
 	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
@@ -1149,7 +1150,7 @@ async fn _doc_example(app: App, t: i64, order_id: i64) {
 
 	// `Qty` is scaled 1e6 and `Money` is minor units, so one unit is `Qty(1_000_000)` and 5 000 Ft
 	// is `Money(500_000)` — no floats anywhere.
-	let invoices = Invoices::new(app);
+	let invoices = Invoices::from_app(&app).unwrap();
 	let _inv = invoices
 		.issue_now(
 			&Ctx::system("checkout").with_org(t),
@@ -1177,7 +1178,7 @@ async fn every_list_is_clamped_to_the_page_ceiling() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	for i in 0..3 {
 		invoices.draft(&ctx, &one_line_draft()).await.unwrap();
@@ -1252,7 +1253,7 @@ async fn a_note_edit_mid_render_does_not_freeze_the_old_note() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let issued = invoices.issue_now(&ctx, &one_line_draft()).await.unwrap();
 	// What `pdf::run` reads before it hands typst the document.
@@ -1273,8 +1274,9 @@ async fn a_note_edit_mid_render_does_not_freeze_the_old_note() {
 			&InvoiceDocument {
 				invoice_id: issued.id,
 				kind: "PDF".to_owned(),
-				sha256: "stale".to_owned(),
-				bytes: 10,
+				blob: doc_blob(&sql, issued.org_id, "stale", 10).await,
+				sha256: String::new(),
+				bytes: 0,
 				template_version: "v1".to_owned(),
 				rendered_at: Timestamp(100),
 			},
@@ -1293,8 +1295,9 @@ async fn a_note_edit_mid_render_does_not_freeze_the_old_note() {
 			&InvoiceDocument {
 				invoice_id: issued.id,
 				kind: "PDF".to_owned(),
-				sha256: "fresh".to_owned(),
-				bytes: 10,
+				blob: doc_blob(&sql, issued.org_id, "fresh", 10).await,
+				sha256: String::new(),
+				bytes: 0,
 				template_version: "v1".to_owned(),
 				rendered_at: Timestamp(100),
 			},
@@ -1315,7 +1318,7 @@ async fn a_reverse_charge_drafts_line_vat_code_matches_its_vat_summary_group() {
 	let (db, sql) = fresh("draft-effective-vat-code").await;
 	let app = app_for(&db, &sql).await;
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	// A fresh VIES hit, so `vies::check` never reaches the network — the reverse charge needs
 	// a validated community VAT id.
@@ -1393,7 +1396,7 @@ async fn a_reverse_charge_drafts_line_vat_code_matches_its_vat_summary_group() {
 async fn hydrate_does_not_resolve_another_orgs_party_uid() {
 	let (db, sql) = fresh("hydrate-org-scope").await;
 	let app = app_for(&db, &sql).await;
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	sqlx::query(
 		"INSERT INTO orgs (id, uid, parent_id, kind, name, owner_account_id, created_at)
@@ -1437,7 +1440,7 @@ async fn the_single_invoice_read_carries_its_document_block() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let issued = invoices.issue_now(&ctx, &one_line_draft()).await.unwrap();
 	// Issued but not yet rendered: the field is absent, not an error.
@@ -1449,8 +1452,9 @@ async fn the_single_invoice_read_carries_its_document_block() {
 			&InvoiceDocument {
 				invoice_id: issued.id,
 				kind: "PDF".to_owned(),
-				sha256: "c0ffee".to_owned(),
-				bytes: 84_213,
+				blob: doc_blob(&sql, issued.org_id, "c0ffee", 84_213).await,
+				sha256: String::new(),
+				bytes: 0,
 				template_version: "2026-09-01".to_owned(),
 				rendered_at: Timestamp(1_759_230_249),
 			},
@@ -1502,7 +1506,7 @@ async fn a_foreign_currency_at_exactly_one_still_reprices_on_a_fulfilment_date_p
 		.unwrap();
 
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	let draft = invoices
 		.draft(
 			&ctx,
@@ -1539,7 +1543,7 @@ async fn the_nav_filing_is_queued_behind_the_pdf_render() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let draft = invoices.draft(&ctx, &one_line_draft()).await.unwrap();
 	invoices.issue(&ctx, draft.uid.as_str()).await.unwrap();
@@ -1555,15 +1559,14 @@ async fn the_nav_filing_is_queued_behind_the_pdf_render() {
 	assert!(queued[0].1 >= queued[1].1 + 15, "the filing waits for the render: {queued:?}");
 }
 
-/// `RENDER_PDF` stores through the blob store, and `Invoices::document` finds the file there
-/// rather than at the legacy `documents/` path, which only pre-`invoice-5` rows still use.
+/// `RENDER_PDF` stores through the blob store, and `Invoices::document` finds the file there.
 #[tokio::test]
 async fn the_rendered_pdf_lands_in_the_blob_store() {
 	let (db, sql) = fresh("pdf-blob-store").await;
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 
 	let issued = invoices.issue_now(&ctx, &one_line_draft()).await.unwrap();
 	mintworks_invoice::pdf::run(&app, &sql, issued.id).await.unwrap();
@@ -1573,8 +1576,11 @@ async fn the_rendered_pdf_lands_in_the_blob_store() {
 	assert_eq!(doc.template_version, mintworks_invoice::TEMPLATE_VERSION);
 	assert_eq!(path, mintworks_core::blob::blob_path(data_dir, &doc.sha256).unwrap());
 	assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
-	let legacy = mintworks_invoice::pdf::doc_path(data_dir, &doc.sha256).unwrap();
-	assert!(!legacy.exists(), "written to the legacy documents/ tree");
+
+	// An issued invoice's PDF is written once: a second render does not replace it.
+	mintworks_invoice::pdf::run(&app, &sql, issued.id).await.unwrap();
+	let (_, again, _) = invoices.document(&ctx, issued.uid.as_str()).await.unwrap();
+	assert_eq!((again.blob, again.rendered_at), (doc.blob, doc.rendered_at));
 }
 
 /// The email's link serves the issued file to its code alone, answers `NotFound` for anything
@@ -1586,7 +1592,7 @@ async fn the_download_link_serves_the_pdf_and_every_download_is_audited() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	let issued = invoices.issue_now(&ctx, &one_line_draft()).await.unwrap();
 	mintworks_invoice::pdf::run(&app, &sql, issued.id).await.unwrap();
 	let uid = issued.uid.as_str();
@@ -1674,7 +1680,7 @@ async fn a_suspended_orgs_link_is_not_found_and_not_audited() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	let issued = invoices.issue_now(&ctx, &one_line_draft()).await.unwrap();
 	mintworks_invoice::pdf::run(&app, &sql, issued.id).await.unwrap();
 	let (_, _, url) = invoices.document_link(&ctx, issued.uid.as_str()).await.unwrap();
@@ -1703,7 +1709,7 @@ async fn a_link_to_a_missing_file_is_not_found_and_not_audited() {
 	let app = app_for(&db, &sql).await;
 	let mut ctx = Ctx::system("test").with_org(1);
 	ctx.auth_at = Some(Timestamp::now().0);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	let issued = invoices.issue_now(&ctx, &one_line_draft()).await.unwrap();
 	mintworks_invoice::pdf::run(&app, &sql, issued.id).await.unwrap();
 	let uid = issued.uid.as_str();
@@ -1726,6 +1732,28 @@ async fn a_link_to_a_missing_file_is_not_found_and_not_audited() {
 	assert_eq!(rows, 0);
 }
 
+/// A rendered PDF's blob row in `org`, which `invoice_documents.blob_id` references.
+async fn doc_blob(sql: &SqliteStore, org: i64, sha: &str, size: i64) -> BlobId {
+	let uid = BlobId::generate();
+	let row = mintworks_core::store::Blob {
+		id: 0,
+		uid: uid.clone(),
+		org_id: org,
+		sha256: sha.to_owned(),
+		mime: "application/pdf".to_owned(),
+		size,
+		name: None,
+		created_by: None,
+		created_at: Timestamp(0),
+		unref_at: None,
+	};
+	mintworks_core::store::CoreStore::blob_insert(sql, &row, i64::MAX)
+		.await
+		.unwrap()
+		.unwrap();
+	uid
+}
+
 /// One blob row of `size` bytes charged to `org`, standing in for whatever filled the quota.
 async fn hold_bytes(sql: &SqliteStore, org: i64, size: i64) {
 	sqlx::query(
@@ -1745,7 +1773,7 @@ async fn an_org_over_its_blob_quota_cannot_issue() {
 	let (db, sql) = fresh("quota-issue").await;
 	let app = app_for(&db, &sql).await;
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	app.settings.set("blob.max_org_bytes", "1048576", None).await.unwrap();
 	hold_bytes(&sql, 1, 1_048_576).await;
 
@@ -1760,7 +1788,7 @@ async fn the_invoice_pdf_stores_past_the_blob_quota() {
 	let (db, sql) = fresh("quota-pdf").await;
 	let app = app_for(&db, &sql).await;
 	let ctx = Ctx::system("test").with_org(1);
-	let invoices = Invoices::new(app.clone());
+	let invoices = Invoices::from_app(&app).unwrap();
 	app.settings.set("blob.max_org_bytes", "1048576", None).await.unwrap();
 	hold_bytes(&sql, 1, 1_048_575).await;
 

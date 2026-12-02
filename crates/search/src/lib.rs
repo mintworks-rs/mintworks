@@ -4,19 +4,33 @@
 #![forbid(unsafe_code)]
 
 pub mod direct;
-pub mod fake;
+mod fake;
 pub mod ids;
-pub mod service;
-pub mod store;
+mod service;
+mod store;
 
 pub use direct::Direct;
 pub use fake::Fixtures;
 pub use service::{Hit, Search};
 pub use store::{SearchKey, SearchStore, Source};
 
-/// Registers the [`ids`] prefix. Backends, settings and the store stay the application's.
-pub fn install(builder: mintworks_core::AppBuilder) -> mintworks_core::AppBuilder {
-	builder.id_prefix(ids::SourceId::PREFIX, "mintworks-search")
+/// What [`install`] takes: the engines the application registers; this crate names none.
+pub struct SearchConfig {
+	pub backends: SearchBackends,
+}
+
+/// Registers [`SETTINGS`], [`SECRETS`], the backends and the [`ids`] prefix. The
+/// `Arc<dyn SearchStore>` extension, a fake's [`Fixtures`] and the engine-naming
+/// `search.provider`/`search.fetcher` defaults stay the application's.
+pub fn install(
+	builder: mintworks_core::AppBuilder,
+	cfg: SearchConfig,
+) -> mintworks_core::AppBuilder {
+	builder
+		.settings(SETTINGS)
+		.secrets(SECRETS)
+		.extension(Arc::new(cfg.backends))
+		.id_prefix(ids::SourceId::PREFIX, "mintworks-search")
 }
 
 use std::{collections::HashMap, sync::Arc};

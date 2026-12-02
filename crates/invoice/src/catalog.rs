@@ -349,13 +349,13 @@ pub async fn currencies(
 	ctx: Ctx,
 	Query(q): Query<AllQuery>,
 ) -> ClResult<Json<Page<CurrencyView>>> {
-	let rows = Invoices::new(app).list_currencies(&ctx, q.all).await?;
+	let rows = Invoices::from_app(&app)?.list_currencies(&ctx, q.all).await?;
 	Ok(Json(Page::all(rows.into_iter().map(|(c, r)| CurrencyView::of(c, r)).collect())))
 }
 
 /// `GET /api/seller`
 pub async fn seller(State(app): State<App>, ctx: Ctx) -> ClResult<Json<SellerView>> {
-	Ok(Json(Invoices::new(app).seller(&ctx).await?))
+	Ok(Json(Invoices::from_app(&app)?.seller(&ctx).await?))
 }
 
 /// `POST /api/seller` body: the statutory fields plus the one operational field a mint sets.
@@ -377,7 +377,7 @@ pub async fn create_seller(
 	ctx: Ctx,
 	Json(body): Json<NewSellerBody>,
 ) -> ClResult<(StatusCode, Json<SellerView>)> {
-	let view = Invoices::new(app)
+	let view = Invoices::from_app(&app)?
 		.create_seller(&ctx, body.series_code.as_deref(), body.test_mode, &body.seller)
 		.await?;
 	Ok((StatusCode::CREATED, Json(view)))
@@ -390,7 +390,7 @@ pub async fn sync_seller(
 	Json(body): Json<SellerVersionPatch>,
 ) -> ClResult<axum::response::Response> {
 	use axum::response::IntoResponse;
-	Ok(match Invoices::new(app).sync_seller(&ctx, &body).await? {
+	Ok(match Invoices::from_app(&app)?.sync_seller(&ctx, &body).await? {
 		Some(view) => Json(view).into_response(),
 		None => StatusCode::NO_CONTENT.into_response(),
 	})
@@ -407,7 +407,7 @@ pub async fn set_seller_closed(
 	ctx: Ctx,
 	Json(body): Json<SellerClosedBody>,
 ) -> ClResult<Json<SellerView>> {
-	Ok(Json(Invoices::new(app).set_seller_closed(&ctx, body.closed).await?))
+	Ok(Json(Invoices::from_app(&app)?.set_seller_closed(&ctx, body.closed).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -422,7 +422,11 @@ pub async fn set_seller_payment_days(
 	ctx: Ctx,
 	Json(body): Json<SellerPaymentDaysBody>,
 ) -> ClResult<Json<SellerView>> {
-	Ok(Json(Invoices::new(app).set_seller_payment_days(&ctx, body.payment_days).await?))
+	Ok(Json(
+		Invoices::from_app(&app)?
+			.set_seller_payment_days(&ctx, body.payment_days)
+			.await?,
+	))
 }
 
 /// `GET /api/services`
@@ -431,7 +435,7 @@ pub async fn list(
 	ctx: Ctx,
 	Query(q): Query<ServiceQuery>,
 ) -> ClResult<Json<Page<ServiceView>>> {
-	let inv = Invoices::new(app);
+	let inv = Invoices::from_app(&app)?;
 	let base = inv.base_currency(&ctx).await?;
 	let rows = inv.list_services(&ctx, q.active != Some(0), q.q.as_deref()).await?;
 	Ok(Json(Page::all(rows.into_iter().map(|s| ServiceView::of(s, &base)).collect())))
@@ -443,7 +447,7 @@ pub async fn get(
 	ctx: Ctx,
 	Path(uid): Path<String>,
 ) -> ClResult<Json<ServiceView>> {
-	let inv = Invoices::new(app);
+	let inv = Invoices::from_app(&app)?;
 	let base = inv.base_currency(&ctx).await?;
 	Ok(Json(ServiceView::of(inv.service(&ctx, &uid).await?, &base)))
 }
@@ -454,7 +458,7 @@ pub async fn create(
 	ctx: Ctx,
 	Json(body): Json<NewServiceBody>,
 ) -> ClResult<(StatusCode, Json<ServiceView>)> {
-	let inv = Invoices::new(app);
+	let inv = Invoices::from_app(&app)?;
 	let base = inv.base_currency(&ctx).await?;
 	let svc = inv.create_service(&ctx, &body.into_def(&base)?).await?;
 	Ok((StatusCode::CREATED, Json(ServiceView::of(svc, &base))))
@@ -467,7 +471,7 @@ pub async fn patch(
 	Path(uid): Path<String>,
 	Json(body): Json<ServicePatchBody>,
 ) -> ClResult<Json<ServiceView>> {
-	let inv = Invoices::new(app);
+	let inv = Invoices::from_app(&app)?;
 	let base = inv.base_currency(&ctx).await?;
 	let svc = inv.update_service(&ctx, &uid, &body.into_patch(&base)?).await?;
 	Ok(Json(ServiceView::of(svc, &base)))
@@ -483,7 +487,7 @@ pub async fn deactivate(
 	Path(uid): Path<String>,
 ) -> ClResult<StatusCode> {
 	let patch = ServicePatch { active: Some(false), ..Default::default() };
-	Invoices::new(app).update_service(&ctx, &uid, &patch).await?;
+	Invoices::from_app(&app)?.update_service(&ctx, &uid, &patch).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 

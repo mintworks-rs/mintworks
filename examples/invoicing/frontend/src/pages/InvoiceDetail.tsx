@@ -269,7 +269,7 @@ function MarkPaid({ uid }: { uid: string }) {
 	)
 }
 
-/** Deliberately not gated on `issued`: the link is an `invoice.ext` row keyed by the invoice,
+/** Deliberately not gated on `issued`: the link is an `invoice_project` row keyed by the invoice,
  *  not a column on it, so `ISSUED` immutability never reaches it. The hint says so — a control
  *  that stays live on a frozen invoice otherwise reads as a bug.
  *

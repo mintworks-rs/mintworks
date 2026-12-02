@@ -31,11 +31,17 @@ pub struct Hit {
 #[derive(Clone)]
 pub struct Search {
 	app: App,
+	store: Arc<dyn SearchStore>,
 }
 
 impl Search {
-	pub fn new(app: App) -> Self {
-		Self { app }
+	/// `E-SEARCH-CONFIG` when the app registered no `Arc<dyn SearchStore>`.
+	pub fn from_app(app: &App) -> ClResult<Self> {
+		let store =
+			app.extensions.get::<Arc<dyn SearchStore>>().cloned().ok_or_else(|| {
+				config("mintworks-search: no SearchStore was registered on the app")
+			})?;
+		Ok(Self { app: app.clone(), store })
 	}
 
 	/// Cached per (provider, query, lang, market) for `search.source_ttl_days`, across orgs.
@@ -54,7 +60,7 @@ impl Search {
 		if query.trim().is_empty() {
 			return Err(Error::Validation("search: query is empty".into()));
 		}
-		let store = self.store()?;
+		let store = self.store();
 		let (provider, ep) = self.provider().await?;
 		let key = SearchKey {
 			provider: provider.id(),
@@ -101,7 +107,7 @@ impl Search {
 		run: Option<&str>,
 	) -> ClResult<Source> {
 		direct::check_fetchable(url)?;
-		let store = self.store()?;
+		let store = self.store();
 		if let Some(src) = store.source_fresh(url, self.cutoff().await?).await? {
 			return Ok(src);
 		}
@@ -140,7 +146,7 @@ impl Search {
 	pub async fn source(&self, ctx: &Ctx, uid: &str) -> ClResult<Source> {
 		ctx.org()?;
 		let uid = SourceId::parse(uid).map_err(|_| Error::NotFound)?;
-		self.store()?.source_get(&uid).await?.ok_or(Error::NotFound)
+		self.store().source_get(&uid).await?.ok_or(Error::NotFound)
 	}
 
 	async fn snippet_source(&self, store: &dyn SearchStore, hit: &SearchHit) -> ClResult<SourceId> {
@@ -157,12 +163,8 @@ impl Search {
 		Ok(src.uid)
 	}
 
-	fn store(&self) -> ClResult<Arc<dyn SearchStore>> {
-		self.app
-			.extensions
-			.get::<Arc<dyn SearchStore>>()
-			.cloned()
-			.ok_or_else(|| config("mintworks-search: no SearchStore was registered on the app"))
+	fn store(&self) -> Arc<dyn SearchStore> {
+		Arc::clone(&self.store)
 	}
 
 	async fn cutoff(&self) -> ClResult<Timestamp> {

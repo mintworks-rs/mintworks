@@ -329,7 +329,7 @@ pub fn catalogue_price(
 
 /// `cur` as `org_id` converts into it, and whether it may: the base always may; any other
 /// currency only with an `org_currencies` row with `convert` set — off by default, so a
-/// tenant never bills at a drifting rate it did not choose. The row's `fee_bp` overrides the
+/// org never bills at a drifting rate it did not choose. The row's `fee_bp` overrides the
 /// currency's whether or not `convert` is set: a line converted before the opt-out unfeeds
 /// with it. Rounding is never per org: `price_round_step` is also the VAT step.
 pub async fn org_conversion(

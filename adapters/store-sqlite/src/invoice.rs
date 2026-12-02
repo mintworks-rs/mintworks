@@ -608,10 +608,17 @@ fn vat_group_row(row: &SqliteRow) -> ClResult<InvoiceVatGroup> {
 	})
 }
 
+/// What [`document_row`] reads; `sha256`/`bytes` come from the blob the row points at.
+const DOC_SELECT: &str =
+	"SELECT d.invoice_id, d.kind, b.uid AS blob_uid, b.sha256, b.size AS bytes,
+	 d.template_version, d.rendered_at
+	 FROM invoice_documents d JOIN blobs b ON b.id = d.blob_id";
+
 fn document_row(row: &SqliteRow) -> ClResult<InvoiceDocument> {
 	Ok(InvoiceDocument {
 		invoice_id: row.try_get("invoice_id").db()?,
 		kind: row.try_get("kind").db()?,
+		blob: mintworks_core::ids::BlobId::from_trusted(row.try_get("blob_uid").db()?),
 		sha256: row.try_get("sha256").db()?,
 		bytes: row.try_get("bytes").db()?,
 		template_version: row.try_get("template_version").db()?,
@@ -1955,18 +1962,6 @@ impl InvoiceStore for SqliteStore {
 			.execute(&mut *tx.lock().await?)
 			.await
 			.db()?;
-		// Keyed to the row that actually went: the ext blob's `(type, uid)` pair carries no FK
-		// (`crate::objects::ext_type`), so this is the only thing that removes it — `delete_org`
-		// refuses an org that still holds `objects`, so its cascade never fires from there.
-		if done.rows_affected() > 0 {
-			sqlx::query("DELETE FROM objects WHERE org_id = ? AND type = ? AND uid = ?")
-				.bind(org_id)
-				.bind(crate::objects::ext_type("party"))
-				.bind(uid.as_str())
-				.execute(&mut *tx.lock().await?)
-				.await
-				.db()?;
-		}
 		tx.commit().await?;
 		Ok(done.rows_affected() > 0)
 	}
@@ -2352,21 +2347,6 @@ impl InvoiceStore for SqliteStore {
 		.execute(&mut *tx.lock().await?)
 		.await
 		.db()?;
-		// The invoice's own ext data goes with it, matched on the `objects` row's own uid and org so
-		// the delete stays org-scoped. Before the row it is keyed by disappears, because the
-		// `(type, uid)` pair carries no FK and nothing else would ever reach it.
-		sqlx::query(
-			"DELETE FROM objects
-			  WHERE type = ?
-			    AND EXISTS (SELECT 1 FROM invoices i
-			                 WHERE i.uid = objects.uid AND i.org_id = objects.org_id
-			                   AND i.id = ? AND i.status = 'DRAFT')",
-		)
-		.bind(crate::objects::ext_type("invoice"))
-		.bind(id)
-		.execute(&mut *tx.lock().await?)
-		.await
-		.db()?;
 		let done = sqlx::query("DELETE FROM invoices WHERE id = ? AND status = 'DRAFT'")
 			.bind(id)
 			.execute(&mut *tx.lock().await?)
@@ -2393,20 +2373,6 @@ impl InvoiceStore for SqliteStore {
 			"DELETE FROM payment_allocations
 			  WHERE invoice_id IN (SELECT id FROM invoices WHERE id = ? AND {SWEEPABLE})"
 		)))
-		.bind(id)
-		.bind(cutoff.0)
-		.execute(&mut *tx.lock().await?)
-		.await
-		.db()?;
-		// Before the row that keys the ext data, which the subquery needs to still see.
-		sqlx::query(sqlx::AssertSqlSafe(format!(
-			"DELETE FROM objects
-			  WHERE type = ?
-			    AND EXISTS (SELECT 1 FROM invoices
-			                 WHERE invoices.uid = objects.uid AND invoices.org_id = objects.org_id
-			                   AND invoices.id = ? AND {SWEEPABLE})"
-		)))
-		.bind(crate::objects::ext_type("invoice"))
 		.bind(id)
 		.bind(cutoff.0)
 		.execute(&mut *tx.lock().await?)
@@ -2938,18 +2904,16 @@ impl InvoiceStore for SqliteStore {
 		// compiles typst for seconds, then lands here, and a note edit inside that window
 		// froze the pre-edit note into a PDF served `immutable`.
 		let res = sqlx::query(
-			"INSERT INTO invoice_documents
-			 (invoice_id, kind, sha256, bytes, template_version, rendered_at)
-			 SELECT ?, 'PDF', ?, ?, ?, ? FROM invoices WHERE id = ? AND version = ?
-			 -- The first render wins. `003_invoice.sql` calls this row the rendered PDF as
-			 -- immutable evidence, and an upsert made a re-driven `RENDER_PDF` after a
-			 -- template change replace the hash of a PDF already delivered to the buyer,
-			 -- orphaning the old file on disk. A no-op here means already rendered.
+			"INSERT INTO invoice_documents (invoice_id, kind, blob_id, template_version, rendered_at)
+			 SELECT ?, 'PDF', (SELECT id FROM blobs WHERE uid = ?), ?, ?
+			 FROM invoices WHERE id = ? AND version = ?
+			 -- The first render wins: the row is immutable evidence, and an upsert made a
+			 -- re-driven `RENDER_PDF` after a template change replace a PDF already delivered
+			 -- to the buyer. A no-op here means already rendered.
 			 ON CONFLICT (invoice_id, kind) DO NOTHING",
 		)
 		.bind(doc.invoice_id)
-		.bind(&doc.sha256)
-		.bind(doc.bytes)
+		.bind(doc.blob.as_str())
 		.bind(&doc.template_version)
 		.bind(doc.rendered_at.0)
 		.bind(doc.invoice_id)
@@ -2961,11 +2925,13 @@ impl InvoiceStore for SqliteStore {
 	}
 
 	async fn invoice_document(&self, invoice_id: i64) -> ClResult<Option<InvoiceDocument>> {
-		sqlx::query("SELECT * FROM invoice_documents WHERE invoice_id = ? AND kind = 'PDF'")
-			.bind(invoice_id)
-			.fetch_optional(&mut *self.reader().await?)
-			.await
-			.one(document_row)
+		sqlx::query(sqlx::AssertSqlSafe(format!(
+			"{DOC_SELECT} WHERE d.invoice_id = ? AND d.kind = 'PDF'"
+		)))
+		.bind(invoice_id)
+		.fetch_optional(&mut *self.reader().await?)
+		.await
+		.one(document_row)
 	}
 
 	async fn mail_queue(&self, mail: &NewMail, caps: &MailCaps) -> ClResult<MailQueued> {
@@ -3012,24 +2978,12 @@ impl InvoiceStore for SqliteStore {
 
 	async fn invoice_documents_for(&self, ids: &[i64]) -> ClResult<Vec<InvoiceDocument>> {
 		self.in_ids(
-			"SELECT * FROM invoice_documents WHERE kind = 'PDF' AND invoice_id IN",
-			" ORDER BY invoice_id",
+			&format!("{DOC_SELECT} WHERE d.kind = 'PDF' AND d.invoice_id IN"),
+			" ORDER BY d.invoice_id",
 			ids,
 			document_row,
 		)
 		.await
-	}
-
-	async fn invoice_document_in_org(&self, sha256: &str, org_id: i64) -> ClResult<bool> {
-		sqlx::query_scalar(
-			"SELECT EXISTS (SELECT 1 FROM invoice_documents d JOIN invoices i ON i.id = d.invoice_id
-			  WHERE d.sha256 = ?1 AND i.org_id = ?2)",
-		)
-		.bind(sha256)
-		.bind(org_id)
-		.fetch_one(&mut *self.reader().await?)
-		.await
-		.db()
 	}
 
 	// -- currency

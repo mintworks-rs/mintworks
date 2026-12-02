@@ -114,6 +114,27 @@ impl Drop for TmpDb {
 	}
 }
 
+/// One Rune route per route-policy method, so the matrix covers script-declared policy. `drift`
+/// reads its `app.<verb>("…"` lines as the script's mounted routes.
+pub const SCRIPT: &str = r#"
+pub async fn main(app) {
+	app.member_role("reviewer", "MEMBER");
+	app.account_role("support");
+	app.get("/api/app/policy/none", seen).public().tier("public");
+	app.get("/api/app/policy/optional", seen).auth("optional").tier("public");
+	app.get("/api/app/policy/required", seen).auth("required");
+	app.get("/api/app/policy/org-admin", seen).role("org:admin");
+	app.get("/api/app/policy/member-role", seen).member_role("reviewer");
+	app.get("/api/app/policy/account-role", seen).account_role("support");
+	app.get("/api/app/policy/operator", seen).operator();
+	app.post("/api/app/policy/step-up", seen).step_up();
+}
+
+pub async fn seen(ctx, req) {
+	#{ actor: ctx.actor() }
+}
+"#;
+
 /// Composes what `bin/mintworks/src/app.rs` `compose` + `feature_crates` would for an app
 /// mounting every bundle — minus the `/api/{*rest}` catch-all, so an unmounted route is axum's
 /// empty-body 404/405.
@@ -123,34 +144,25 @@ async fn build() -> Fixture {
 	let store = SqliteStore::open(&tmp.config()).await.unwrap();
 	store.migrate(&[FRAMEWORK]).await.unwrap();
 
-	let gate = mintworks_auth::routes::consent_gate();
-	let routes = mintworks_script::routes::MOUNTS
-		.iter()
-		.fold(mintworks_core::app::Scoped::from(axum::Router::new()), |acc, name| {
-			acc.merge(mintworks_script::routes::resolve(name, &gate).unwrap())
-		});
-
 	let docs: Arc<dyn mintworks_pdf::DocumentStore> = Arc::new(store.clone());
-	let doc_hook = Arc::new(mintworks_pdf::DocumentHook {
-		docs: Arc::clone(&docs),
-		data_dir: tmp.0.to_string_lossy().into_owned(),
-	});
-	let b = AppBuilder::new()
+	let doc_hook = Arc::new(mintworks_pdf::DocumentHook { docs: Arc::clone(&docs) });
+	// The installs register the bundles; `jobs_workers: Some(0)` keeps their seeds inert.
+	let b = mintworks_core::install(AppBuilder::new(), ());
+	let b = mintworks_auth::install(b, ());
+	let b = mintworks_invoice::install(b, mintworks_invoice::InvoiceConfig::default());
+	let b = mintworks_billing::install(
+		b,
+		mintworks_billing::BillingConfig {
+			providers: PaymentProviders::new().with(Arc::new(Stub("stub"))),
+		},
+	);
+	let b = mintworks_pdf::install(b, mintworks_pdf::PdfConfig { root: tmp.0.clone() });
+	let b = b
 		.config(tmp.config())
 		.store(Arc::new(store.clone()) as Arc<dyn CoreStore>)
-		.settings(mintworks_auth::SETTINGS)
-		.ref_purposes(mintworks_auth::REF_PURPOSES)
 		.settings(mintworks_email::SETTINGS)
-		.settings(mintworks_invoice::SETTINGS)
-		.settings(mintworks_core::blob::SETTINGS)
-		.settings(mintworks_nav::SETTINGS)
-		.settings(mintworks_billing::SETTINGS)
-		.settings(mintworks_plans::SETTINGS)
 		.settings(mintworks_spend::SETTINGS)
-		.secrets(mintworks_auth::SECRETS)
 		.secrets(mintworks_email::SECRETS)
-		.secrets(mintworks_nav::SECRETS)
-		.secrets(mintworks_plans::SECRETS)
 		// The boot refuses a blank required key; jobs never run, so none of these is used.
 		.setting_default("email.from", "matrix@app.invalid")
 		.setting_default("email.smtp.host", "127.0.0.1")
@@ -167,7 +179,6 @@ async fn build() -> Fixture {
 		.extension(Arc::new(store.clone()) as Arc<dyn InvoiceStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn NavStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn BillingStore>)
-		.extension(Arc::new(PaymentProviders::new().with(Arc::new(Stub("stub")))))
 		.hook::<AccountExport, _, _>({
 			let h = Arc::clone(&doc_hook);
 			move |_, _, input: ExportInput| {
@@ -182,15 +193,28 @@ async fn build() -> Fixture {
 		.extension(docs)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_entitle::EntitleStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_plans::PlanStore>)
-		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_spend::SpendStore>)
-		.extension(Arc::new(mintworks_plans::events::Recurrence)
-			as Arc<dyn mintworks_billing::provider::RecurrenceHook>);
-	let b = mintworks_nav::install(b);
-	let b = mintworks_entitle::install(b, []);
-	let b = mintworks_plans::install(b, []);
+		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_spend::SpendStore>);
+	let b = mintworks_nav::install(b, mintworks_nav::NavConfig { live: false });
+	let b = mintworks_entitle::install(b, mintworks_entitle::EntitleConfig::default());
+	let b = mintworks_plans::install(b, mintworks_plans::PlansConfig::default());
 	#[cfg(feature = "ai")]
 	let b = ai(b, &store, &tmp, &mock.uri()).await;
+	// Last: the script's `routes::build` resolves against every bundle registered above.
+	let b = mintworks_script::ScriptApp::new(
+		vec![("matrix.rn".to_owned(), SCRIPT.to_owned())],
+		tmp.0.clone(),
+	)
+	.install(b, |b, _| Ok(b))
+	.await
+	.unwrap();
 
+	// Every registered bundle, through the same lookup `app.mount` uses.
+	let gate = mintworks_auth::routes::consent_gate();
+	let routes = b
+		.bundle_names()
+		.fold(mintworks_core::app::Scoped::from(axum::Router::new()), |acc, name| {
+			acc.merge(mintworks_script::routes::resolve(&b, name, &gate).unwrap())
+		});
 	let (app, router) = b.routes(routes).into_service().await.unwrap();
 	let pwd_hash = mintworks_auth::register::hash_password(PASSWORD.to_owned()).await.unwrap();
 	let orgs = objects::topology(&store, &pwd_hash, &mock.uri()).await;
@@ -244,12 +268,10 @@ async fn ai(b: AppBuilder, store: &SqliteStore, tmp: &TmpDb, mock: &str) -> AppB
 		auth(),
 	));
 	let threads = Arc::clone(&app_db) as Arc<dyn mintworks_agent::ThreadStore>;
-	let agent_hook =
-		Arc::new(mintworks_agent::AgentHook { threads: Arc::clone(&threads), orgs: auth() });
 	let base: &'static str = Box::leak(mock.to_owned().into_boxed_str());
-	b.settings(mintworks_llm::SETTINGS)
+	let b = b
+		.settings(mintworks_llm::SETTINGS)
 		.secrets(mintworks_llm::SECRETS)
-		.settings(mintworks_agent::SETTINGS)
 		.settings(mintworks_search::SETTINGS)
 		.secrets(mintworks_search::SECRETS)
 		.setting_default("llm.kind.matrix", "fake")
@@ -281,31 +303,9 @@ async fn ai(b: AppBuilder, store: &SqliteStore, tmp: &TmpDb, mock: &str) -> AppB
 				Ok(())
 			}
 		})
-		.extension(mintworks_agent::RunPool::default())
-		.extension(Arc::new(mintworks_agent::Skills::load(&tmp.0).unwrap()))
-		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_agent::AgentRunStore>)
-		.extension(Arc::clone(&threads))
-		.hook::<AccountExport, _, _>({
-			let h = Arc::clone(&agent_hook);
-			move |_, _, input: ExportInput| {
-				let h = Arc::clone(&h);
-				async move { input.section("agent", h.export(&input.account).await?) }
-			}
-		})
-		.hook::<AccountErase, _, _>({
-			let h = Arc::clone(&agent_hook);
-			move |_, _, acc| {
-				let h = Arc::clone(&h);
-				async move { h.erase(&acc).await }
-			}
-		})
-		.hook::<mintworks_auth::hooks::OrgDeleted, _, _>(move |_, _, org| {
-			let h = Arc::clone(&agent_hook);
-			async move {
-				let _ = h.org_deleted(&org).await;
-				Ok(())
-			}
-		})
+		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_agent::AgentRunStore>);
+	let skills = mintworks_agent::Skills::load(&tmp.0).unwrap();
+	mintworks_agent::install(b, mintworks_agent::AgentConfig { skills, threads, orgs: auth() })
 		.extension(mintworks_search::Fixtures::default())
 		.extension(Arc::new(
 			mintworks_search::SearchBackends::new()

@@ -40,7 +40,7 @@ pub async fn check(
 	Json(req): Json<CheckBody>,
 ) -> ClResult<Json<TokenCheck>> {
 	let ctx = Ctx::public("auth.tokens.check").with_ip(ip);
-	Ok(Json(Auth::new(app).check_token(&ctx, req.purpose, &req.token).await?))
+	Ok(Json(Auth::from_app(&app)?.check_token(&ctx, req.purpose, &req.token).await?))
 }
 
 // vim: ts=4

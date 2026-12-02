@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The payment handlers and the three route bundles this crate exposes.
 //!
-//! **Handlers decide nothing.** Each one deserializes, calls exactly one function in
-//! [`crate::allocate`] or [`crate::webhook`], and serializes. Authorization comes from
+//! **Handlers decide nothing.** Each one deserializes, calls exactly one [`crate::Billing`] method
+//! or [`crate::webhook`] function, and serializes. The view builders here are projections the
+//! `Billing::*_view` methods call. Authorization comes from
 //! `ctx.actor`, never from which bundle a request arrived through.
 
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use mintworks_core::prelude::*;
 use mintworks_invoice::ids::InvoiceId;
 use serde::{Deserialize, Serialize};
 
+use crate::Billing;
 use crate::allocate::{self, Allocation, ManualPayment, StartRequest};
 use crate::ids::PaymentId;
 use crate::store::Payment;
@@ -95,7 +97,7 @@ pub struct PaymentView {
 }
 
 impl PaymentView {
-	fn new(p: Payment, allocations: Vec<AllocationView>) -> Self {
+	pub(crate) fn new(p: Payment, allocations: Vec<AllocationView>) -> Self {
 		Self {
 			uid: p.uid,
 			kind: p.kind,
@@ -189,8 +191,8 @@ fn view(a: crate::store::PaymentAllocation, currency: &CurrencyCode) -> Allocati
 	}
 }
 
-async fn hydrate(app: &App, ctx: &Ctx, p: Payment) -> ClResult<PaymentView> {
-	let rows = allocate::allocations_of(app, ctx, std::slice::from_ref(&p)).await?;
+pub(crate) async fn hydrate(billing: &Billing, ctx: &Ctx, p: Payment) -> ClResult<PaymentView> {
+	let rows = billing.allocations_of(ctx, std::slice::from_ref(&p)).await?;
 	let currency = p.currency.clone();
 	let allocations = rows.into_iter().map(|a| view(a, &currency)).collect();
 	Ok(PaymentView::new(p, allocations))
@@ -198,7 +200,7 @@ async fn hydrate(app: &App, ctx: &Ctx, p: Payment) -> ClResult<PaymentView> {
 
 /// One read for the whole page, rather than [`hydrate`] per row. Grouped before the view is
 /// built: an allocation is formatted in its *payment's* currency.
-fn hydrate_all(
+pub(crate) fn hydrate_all(
 	rows: Vec<Payment>,
 	allocations: Vec<crate::store::PaymentAllocation>,
 ) -> Vec<PaymentView> {
@@ -221,7 +223,7 @@ fn hydrate_all(
 }
 
 /// [`hydrate_all`] with each payment's buyer org attached.
-fn hydrate_operator(
+pub(crate) fn hydrate_operator(
 	rows: Vec<Payment>,
 	allocations: Vec<crate::store::PaymentAllocation>,
 	buyers: &HashMap<i64, mintworks_invoice::store::Buyer>,
@@ -240,24 +242,18 @@ async fn pay(
 	Path(uid): Path<InvoiceId>,
 	Json(body): Json<PayBody>,
 ) -> ClResult<(StatusCode, Json<PayResponse>)> {
-	let (payment, redirect_url) = allocate::start(
-		&app,
-		&ctx,
-		&uid,
-		StartRequest {
-			provider: body.provider,
-			request_id: body.request_id,
-			return_url: body.return_url,
-			locale: body.locale,
-		},
-	)
-	.await?;
-	let payment = hydrate(&app, &ctx, payment).await?;
+	let req = StartRequest {
+		provider: body.provider,
+		request_id: body.request_id,
+		return_url: body.return_url,
+		locale: body.locale,
+	};
+	let (payment, redirect_url) = Billing::from_app(&app)?.start_view(&ctx, &uid, req).await?;
 	Ok((StatusCode::CREATED, Json(PayResponse { payment, redirect_url })))
 }
 
-/// The [`ListQuery`] as a store filter, and its clamped limit.
-fn payment_filter(q: &ListQuery) -> ClResult<(crate::store::PaymentFilter<'_>, i64)> {
+/// The [`ListQuery`] as a store filter, its limit clamped.
+fn payment_filter(q: &ListQuery) -> ClResult<crate::store::PaymentFilter<'_>> {
 	let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 	// Mapped here, not in `FromStr`: this is the one place the value is client text, and
 	// `PaymentState::FromStr` answers `Error::internal` — a 500 on a typed query string.
@@ -276,12 +272,12 @@ fn payment_filter(q: &ListQuery) -> ClResult<(crate::store::PaymentFilter<'_>, i
 		received_from: q.received_from,
 		received_to: q.received_to,
 	};
-	Ok((filter, limit))
+	Ok(filter)
 }
 
 /// The `uid`, never `p.id`: ids are global rather than per org, so a sequential cursor handed
 /// any org a cross-org row-volume oracle (`mintworks_core::ids`).
-fn next_cursor(rows: &[Payment], limit: i64) -> Option<String> {
+pub(crate) fn next_cursor(rows: &[Payment], limit: i64) -> Option<String> {
 	(i64::try_from(rows.len()).unwrap_or(i64::MAX) == limit)
 		.then(|| rows.last().map(|p| p.uid.to_string()))
 		.flatten()
@@ -292,10 +288,8 @@ async fn list(
 	ctx: Ctx,
 	Query(q): Query<ListQuery>,
 ) -> ClResult<Json<Page<PaymentView>>> {
-	let (filter, limit) = payment_filter(&q)?;
-	let (rows, allocations) = allocate::list(&app, &ctx, &filter).await?;
-	let next_cursor = next_cursor(&rows, limit);
-	Ok(Json(Page { items: hydrate_all(rows, allocations), next_cursor }))
+	let filter = payment_filter(&q)?;
+	Ok(Json(Billing::from_app(&app)?.list_view(&ctx, &filter).await?))
 }
 
 /// `GET /api/admin/payments`: `org`, a buyer org uid, beside [`ListQuery`]. A second extractor
@@ -322,11 +316,8 @@ async fn operator_list(
 	Query(q): Query<ListQuery>,
 	Query(OrgQuery { org }): Query<OrgQuery>,
 ) -> ClResult<Json<Page<OperatorPaymentView>>> {
-	let (filter, limit) = payment_filter(&q)?;
-	let (rows, allocations, buyers) =
-		allocate::operator_list(&app, &ctx, org.as_ref(), &filter).await?;
-	let next_cursor = next_cursor(&rows, limit);
-	Ok(Json(Page { items: hydrate_operator(rows, allocations, &buyers), next_cursor }))
+	let filter = payment_filter(&q)?;
+	Ok(Json(Billing::from_app(&app)?.operator_list_view(&ctx, org.as_ref(), &filter).await?))
 }
 
 /// `POST /api/admin/invoices/{uid}/refresh`
@@ -335,7 +326,7 @@ async fn operator_refresh(
 	ctx: Ctx,
 	Path(uid): Path<InvoiceId>,
 ) -> ClResult<Json<Page<allocate::RefreshedPayment>>> {
-	let items = allocate::operator_refresh_invoice(&app, &ctx, &uid).await?;
+	let items = Billing::from_app(&app)?.operator_refresh_invoice(&ctx, &uid).await?;
 	Ok(Json(Page { items, next_cursor: None }))
 }
 
@@ -344,8 +335,7 @@ async fn get_payment(
 	ctx: Ctx,
 	Path(uid): Path<PaymentId>,
 ) -> ClResult<Json<PaymentView>> {
-	let payment = allocate::payment(&app, &ctx, &uid).await?;
-	Ok(Json(hydrate(&app, &ctx, payment).await?))
+	Ok(Json(Billing::from_app(&app)?.payment_view(&ctx, &uid).await?))
 }
 
 async fn invoice_payments(
@@ -353,13 +343,13 @@ async fn invoice_payments(
 	ctx: Ctx,
 	Path(uid): Path<InvoiceId>,
 ) -> ClResult<Json<Page<PaymentView>>> {
-	let rows = allocate::for_invoice(&app, &ctx, &uid).await?;
-	let allocations = allocate::allocations_of(&app, &ctx, &rows).await?;
-	Ok(Json(Page { items: hydrate_all(rows, allocations), next_cursor: None }))
+	let items = Billing::from_app(&app)?.for_invoice_view(&ctx, &uid).await?;
+	Ok(Json(Page { items, next_cursor: None }))
 }
 
-async fn list_providers(State(app): State<App>, _ctx: Ctx) -> ClResult<Json<Page<ProviderView>>> {
-	let items = crate::provider::list_providers(&app)?
+async fn list_providers(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Page<ProviderView>>> {
+	let items = Billing::from_app(&app)?
+		.providers(&ctx)?
 		.into_iter()
 		.map(|(id, caps)| ProviderView { id, caps })
 		.collect();
@@ -377,22 +367,17 @@ async fn manual(
 		let (amount, currency) = amount_in(&a.amount)?;
 		allocations.push(Allocation { invoice_uid: a.invoice_uid.clone(), amount, currency });
 	}
-	let payment = allocate::manual(
-		&app,
-		&ctx,
-		ManualPayment {
-			org_uid: body.org_uid,
-			kind: body.kind,
-			amount,
-			currency,
-			received_at: body.received_at,
-			ext_ref: body.ext_ref,
-			note: body.note,
-			allocations,
-		},
-	)
-	.await?;
-	Ok((StatusCode::CREATED, Json(hydrate(&app, &ctx, payment).await?)))
+	let req = ManualPayment {
+		org_uid: body.org_uid,
+		kind: body.kind,
+		amount,
+		currency,
+		received_at: body.received_at,
+		ext_ref: body.ext_ref,
+		note: body.note,
+		allocations,
+	};
+	Ok((StatusCode::CREATED, Json(Billing::from_app(&app)?.manual_view(&ctx, req).await?)))
 }
 
 async fn add_allocation(
@@ -402,13 +387,9 @@ async fn add_allocation(
 	Json(body): Json<AllocationBody>,
 ) -> ClResult<StatusCode> {
 	let (amount, currency) = amount_in(&body.amount)?;
-	allocate::allocate(
-		&app,
-		&ctx,
-		&uid,
-		&Allocation { invoice_uid: body.invoice_uid, amount, currency },
-	)
-	.await?;
+	Billing::from_app(&app)?
+		.allocate(&ctx, &uid, &Allocation { invoice_uid: body.invoice_uid, amount, currency })
+		.await?;
 	Ok(StatusCode::CREATED)
 }
 
@@ -419,26 +400,24 @@ async fn refund(
 	Json(body): Json<RefundBody>,
 ) -> ClResult<Json<PaymentView>> {
 	let amount = body.amount.as_ref().map(amount_in).transpose()?;
-	let payment = crate::refund::refund(&app, &ctx, &uid, amount, body.reason).await?;
-	Ok(Json(hydrate(&app, &ctx, payment).await?))
+	Ok(Json(Billing::from_app(&app)?.refund_view(&ctx, &uid, amount, body.reason).await?))
 }
 
-/// `POST /api/invoices/{uid}/payments/manual` — answers with the invoice, as the client expects.
+/// `POST /api/payments/manual` — answers with the invoice, as the client expects.
 async fn record_transfer(
 	State(app): State<App>,
 	ctx: Ctx,
-	Path(uid): Path<InvoiceId>,
 	Json(body): Json<mintworks_invoice::routes::ManualPaymentBody>,
 ) -> ClResult<Json<mintworks_invoice::routes::InvoiceView>> {
-	let full = allocate::record_transfer_view(
-		&app,
-		&ctx,
-		&uid,
-		body.amount.as_ref(),
-		&body.paid_on,
-		body.request_id.as_deref(),
-	)
-	.await?;
+	let full = Billing::from_app(&app)?
+		.record_transfer_view(
+			&ctx,
+			&body.invoice_uid,
+			body.amount.as_ref(),
+			&body.paid_on,
+			body.request_id.as_deref(),
+		)
+		.await?;
 	Ok(Json(mintworks_invoice::routes::InvoiceView::of(full)))
 }
 
@@ -476,7 +455,7 @@ pub fn org(gate: &RouteGate) -> Router<App> {
 /// in [`allocate::record_transfer`].
 pub fn org_manage(gate: &RouteGate) -> Router<App> {
 	let bundle = Router::new()
-		.route("/api/invoices/{uid}/payments/manual", post(record_transfer))
+		.route("/api/payments/manual", post(record_transfer))
 		.layer(axum::middleware::from_fn_with_state(
 			mintworks_core::ratelimit::AUTHENTICATED,
 			mintworks_core::ratelimit::scoped_account_mw,

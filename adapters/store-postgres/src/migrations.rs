@@ -433,6 +433,41 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	if from < 30 {
+		// The object store is gone; nothing reads its rows.
+		sqlx::raw_sql("DROP TABLE IF EXISTS object_index; DROP TABLE IF EXISTS objects;")
+			.execute(&mut *conn)
+			.await
+			.db()?;
+	}
+	if from < 31 {
+		// The PDF moves into `blobs`; no deployment holds documents, so nothing is carried over.
+		sqlx::raw_sql(
+			"DELETE FROM documents;
+			DROP INDEX idx_documents_sha;
+			ALTER TABLE documents DROP COLUMN sha256, DROP COLUMN bytes,
+				ADD COLUMN blob_id BIGINT REFERENCES blobs(id) ON DELETE CASCADE;
+			CREATE INDEX idx_documents_blob ON documents(blob_id);",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
+	if from < 32 {
+		// The invoice PDF row points at its blob; no deployment holds invoices, so nothing is
+		// carried over.
+		sqlx::raw_sql(
+			"DELETE FROM invoice_documents;
+			DROP INDEX idx_invoice_document_sha;
+			ALTER TABLE invoice_documents DROP COLUMN sha256, DROP COLUMN bytes,
+				ADD COLUMN blob_id BIGINT NOT NULL REFERENCES blobs(id);
+			CREATE INDEX idx_invoice_documents_blob ON invoice_documents(blob_id);
+			CREATE INDEX IF NOT EXISTS idx_blob_refs_ref ON blob_refs(ref);",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
 	Ok(())
 }
 

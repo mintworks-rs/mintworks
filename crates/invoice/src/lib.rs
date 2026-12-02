@@ -12,15 +12,15 @@
 pub mod bulk;
 pub(crate) mod catalog;
 pub mod currency;
-pub mod download;
+mod download;
 pub mod draft;
 pub mod events;
-pub mod filing;
+mod filing;
 pub mod hooks;
 pub mod ids;
 pub mod issue;
 pub mod mail;
-pub mod manage;
+mod manage;
 pub mod mnb;
 pub mod money;
 pub mod numbering;
@@ -69,11 +69,52 @@ pub use vies::ViesResult;
 use mintworks_core::app::AppBuilder;
 use mintworks_core::settings::SettingDef;
 
-/// Declares [`events`], [`hooks`] and the [`ids`] prefixes, and registers the boot step that enables every code in
-/// `currency.enabled`. Settings, jobs and seeds stay the application's; `on_init`s run in
-/// registration order, so call this before anything that prices in a configured currency.
-pub fn install(builder: AppBuilder) -> AppBuilder {
+/// What [`install`] takes. `tx_scope` is the adapter's transaction the in-tx hook points
+/// (`BeforeIssue`/`OnDelete`/`OnStorno`) run in; `None` registers none.
+#[derive(Default)]
+pub struct InvoiceConfig {
+	pub tx_scope: Option<std::sync::Arc<dyn hooks::TxScope>>,
+}
+
+/// Registers [`SETTINGS`], the alert source, the MNB/draft/PDF/mail jobs and their seeds;
+/// declares [`events`], [`hooks`] and the [`ids`] prefixes; and registers the boot step that
+/// enables every code in `currency.enabled`. The `Arc<dyn InvoiceStore>` extension stays the
+/// application's. `on_init`s run in registration order, so call this before anything that
+/// prices in a configured currency.
+pub fn install(builder: AppBuilder, cfg: InvoiceConfig) -> AppBuilder {
+	use mintworks_core::app::RouterScopeExt;
+	let builder = match cfg.tx_scope {
+		Some(scope) => builder.extension(scope),
+		None => builder,
+	};
 	builder
+		.bundle("invoice.org_read", |g| routes::org_read(g).scope("invoice"))
+		.bundle("invoice.org_parties", |g| routes::org_parties(g).scope("invoice"))
+		.bundle("invoice.org_services", |g| routes::org_services(g).scope("invoice"))
+		.bundle("invoice.org_invoices", |g| routes::org_invoices(g).scope("invoice"))
+		// Unscoped, like `auth.*`: an API key must not mint a seller or set NAV credentials.
+		.bundle("invoice.org_seller", |g| routes::org_seller(g).into())
+		.bundle("invoice.org_mail", |g| routes::org_mail(g).scope("invoice"))
+		.bundle("invoice.org_manage", |g| routes::org_manage(g).scope("invoice"))
+		.bundle("invoice.operator", |g| routes::operator(g).into())
+		.bundle("invoice.public", |_| routes::public().scope("invoice"))
+		.settings(SETTINGS)
+		.alerts(service_api::alerts)
+		.try_jobs(|runner, app| {
+			let store = service_api::store(&app)?;
+			mnb::register(runner, app.clone());
+			draft::register(runner, app.clone(), std::sync::Arc::clone(&store));
+			pdf::register(runner, app.clone(), std::sync::Arc::clone(&store));
+			mail::register(runner, app, store);
+			Ok(())
+		})
+		// `register` installs handlers only: without these, abandoned drafts are never swept, an
+		// invoice whose RENDER_PDF was never enqueued never gets one, and no MNB rate is fetched.
+		.on_init(|app| async move {
+			draft::seed(&app.store).await?;
+			mail::seed(&app.store).await?;
+			mintworks_core::job::seed_periodic(&app.store, mnb::KIND).await
+		})
 		.id_prefix(ids::PartyId::PREFIX, "mintworks-invoice")
 		.id_prefix(ids::SellerId::PREFIX, "mintworks-invoice")
 		.id_prefix(ids::ServiceId::PREFIX, "mintworks-invoice")

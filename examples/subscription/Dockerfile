@@ -59,7 +59,6 @@ COPY --from=rust-builder /app/target/release-lto/mintworks /usr/bin/mintworks
 # The Rune sources compile at startup.
 # `.dockerignore` keeps `app/.env` (MASTER_KEY) out of the context.
 COPY --from=rust-builder /app/examples/subscription/app /app/script
-COPY --from=rust-builder /app/templates/email /app/templates/email
 COPY --from=rust-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=rust-builder /lib64/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2
 COPY --from=rust-builder /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libc.so.6 /lib/x86_64-linux-gnu/libm.so.6 /lib/x86_64-linux-gnu/libssl.so.3 /lib/x86_64-linux-gnu/libcrypto.so.3 /lib/x86_64-linux-gnu/libz.so.1 /lib/x86_64-linux-gnu/libzstd.so.1 /lib/x86_64-linux-gnu/
@@ -70,7 +69,6 @@ ENV DB_PATH=/app/data/subscription.db
 ENV DATA_DIR=/app/data
 # Absolute: `dist_dir` joins it onto the app directory, which an absolute path replaces.
 ENV DIST_DIR=/app/dist
-ENV EMAIL_TEMPLATE_DIR=/app/templates/email
 ENV LISTEN=0.0.0.0:80
 ENV RUST_LOG=info
 # No MASTER_KEY, BASE_URL, EMAIL_* or DEPLOYMENT_ENV default: each is deployment-specific,

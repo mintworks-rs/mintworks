@@ -335,7 +335,7 @@ fn a_4xx_carrying_real_nav_error_xml_keeps_navs_own_code() {
 }
 
 /// `tokenExchange` answering a 200 whose body is not a NAV reply is an outage, not a
-/// credentials failure: `E-NAV-CREDENTIALS` would tell the tenant to reconnect over it.
+/// credentials failure: `E-NAV-CREDENTIALS` would tell the org to reconnect over it.
 #[tokio::test]
 async fn an_unreadable_token_exchange_reply_is_transport_not_bad_credentials() {
 	let server = MockServer::builder().start().await;
@@ -722,7 +722,7 @@ async fn a_server_error_without_a_func_code_stays_an_outage() {
 }
 
 /// A 500 reaches `rejected` now, where the code decides: a refusal on that status names the
-/// tenant's credentials, and NAV's own failure must not tell a tenant to reconnect.
+/// org's credentials, and NAV's own failure must not tell an org to reconnect.
 #[tokio::test]
 async fn a_token_exchange_fault_on_a_500_is_read_by_its_code() {
 	let server = MockServer::builder().start().await;

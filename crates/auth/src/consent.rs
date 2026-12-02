@@ -206,13 +206,13 @@ pub async fn legal(
 ) -> ClResult<Json<LegalBody>> {
 	let ctx = ctx.unwrap_or_else(|| Ctx::public("auth.legal"));
 	let kind = parse_kind(&app, &kind)?;
-	let doc = Auth::new(app).legal_document(&ctx, kind, q.locale.as_deref()).await?;
+	let doc = Auth::from_app(&app)?.legal_document(&ctx, kind, q.locale.as_deref()).await?;
 	Ok(Json(doc))
 }
 
 /// `GET /api/consents` — the latest row per kind for the calling account.
 pub async fn list(State(app): State<App>, ctx: Ctx) -> ClResult<Json<Items<ConsentBody>>> {
-	Ok(Json(Items { items: Auth::new(app).list_consents(&ctx).await? }))
+	Ok(Json(Items { items: Auth::from_app(&app)?.list_consents(&ctx).await? }))
 }
 
 /// `POST /api/consents` — records an acceptance of the wording currently in force. A
@@ -231,7 +231,7 @@ pub async fn record(
 		org_uid: req.org_uid,
 		user_agent: headers.get(USER_AGENT).and_then(|v| v.to_str().ok()).map(str::to_owned),
 	};
-	let recorded = Auth::new(app).record_consent(&ctx, &grant).await?;
+	let recorded = Auth::from_app(&app)?.record_consent(&ctx, &grant).await?;
 	Ok((StatusCode::CREATED, Json(recorded)))
 }
 
@@ -243,7 +243,7 @@ pub async fn withdraw(
 	ctx: Ctx,
 ) -> ClResult<StatusCode> {
 	let kind = parse_kind(&app, &kind)?;
-	Auth::new(app).withdraw_consent(&ctx, kind).await?;
+	Auth::from_app(&app)?.withdraw_consent(&ctx, kind).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 

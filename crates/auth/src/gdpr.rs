@@ -20,10 +20,6 @@
 //! - `orgs.name` where `kind = 'PERSONAL'` — an invited account's personal org is named with
 //!   its **full address** (`org::add_member`) and a self-registered one with the local
 //!   part, so the column is personal data and the export dumps it.
-//! - `objects` under that personal org — `body` blanked, and the `object_index` rows derived
-//!   from it dropped. An ext blob or a script object is not the invoice document, so no
-//!   retention floor reaches it. Blanking it is what classifies it as personal data, so the
-//!   export hands the same rows over under the same scope.
 //! - `blobs` (through `mintworks_core::blob::BlobHook`) — the personal org's deleted, the
 //!   account's uploads elsewhere keep their row but lose their `name`.
 //!
@@ -160,17 +156,6 @@ pub(crate) const EXPORT: &[ExportSection] = &[
 			"created_at",
 			"updated_at",
 		],
-		scaled: &[],
-		mask: &[],
-	},
-	// Erasure blanks these bodies, which classifies them as personal data; Art. 15 and Art. 20
-	// then reach exactly the same rows. `type` and `uid` come along because a bare body says
-	// nothing about what it extends. No `id`: an internal row id, and the paging cursor.
-	ExportSection {
-		key: "objects",
-		table: "objects",
-		scope: PersonalOrg,
-		columns: &["type", "uid", "body", "created_at", "updated_at"],
 		scaled: &[],
 		mask: &[],
 	},
@@ -398,11 +383,6 @@ pub(crate) const ERASURE: ErasurePlan = ErasurePlan {
 	],
 	// The addresses a mail went to; the row stays as the record that a mail was sent.
 	invoice_emails: &[("recipient", Some("")), ("cc", Some("[]"))],
-	// An opaque JSON body has no columns to blank, so the entry is the whole of it. The value is
-	// **bound**, not interpolated, so it is the two characters an empty JSON object is and not a
-	// quoted SQL literal — `'{}'` would store text no `json_extract` can read. Non-empty is what
-	// turns the scrub on: the store drops the `object_index` rows in the same transaction.
-	objects: &[("body", Some("{}"))],
 	agent_runs: &[("spec", Some("{}")), ("error", None), ("account_id", None)],
 	// All three are account-scoped credential tables, and the account row is anonymized rather than
 	// deleted, so no `ON DELETE CASCADE` ever reaches them: an erased account keeping a live
@@ -535,7 +515,7 @@ pub struct DeleteResponse {
 /// personal org, so an **organisation** the account merely owns — other members' rows —
 /// never leaves.
 pub async fn export(State(app): State<App>, ctx: Ctx) -> ClResult<Response> {
-	let (uid, doc) = Auth::new(app).export_account(&ctx).await?;
+	let (uid, doc) = Auth::from_app(&app)?.export_account(&ctx).await?;
 	let mut resp = Json(doc).into_response();
 	let disposition = format!("attachment; filename=\"export_{}.json\"", uid.as_str());
 	let value = HeaderValue::from_str(&disposition)
@@ -552,7 +532,7 @@ pub async fn delete(
 	ctx: Ctx,
 	Json(req): Json<DeleteRequest>,
 ) -> ClResult<Json<DeleteResponse>> {
-	let erased = Auth::new(app).erase_account(&ctx, &req.confirm_email).await?;
+	let erased = Auth::from_app(&app)?.erase_account(&ctx, &req.confirm_email).await?;
 	Ok(Json(DeleteResponse {
 		status: erased.status,
 		anonymized_at: erased.anonymized_at,

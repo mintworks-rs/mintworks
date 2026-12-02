@@ -119,6 +119,11 @@ impl AppState {
 	}
 }
 
+/// Extension marking an app built by the `mintworks test` runner: unlocks test-only handle
+/// methods (`Nav::force_verdict`) that ship in the production binary.
+#[derive(Clone, Copy, Debug)]
+pub struct TestHarness;
+
 /// Cheap to clone — an `Arc<AppState>` with the state's fields reachable directly.
 #[derive(Clone)]
 pub struct App(Arc<AppState>);
@@ -223,7 +228,12 @@ pub struct AppBuilder {
 	ref_purposes: Vec<&'static [RefPurpose]>,
 	setting_defaults: Vec<SettingDefault>,
 	secrets: Vec<&'static [&'static str]>,
+	bundles: Vec<(&'static str, BundleFn)>,
 }
+
+/// A named route bundle, mountable by [`AppBuilder::bundle_named`]: it receives the consent gate
+/// (and may ignore it) and returns its routes with their API-key scope prefix already applied.
+pub type BundleFn = fn(&crate::auth_mw::RouteGate) -> Scoped;
 
 impl AppBuilder {
 	/// Installs the tracing subscriber as a side effect; calling it twice is harmless.
@@ -279,11 +289,37 @@ impl AppBuilder {
 		self
 	}
 
+	/// Registers a route bundle under `name` (`"invoice.org_read"`), for an application to mount
+	/// by name — normally from the owning crate's `install`. Registering a name twice fails
+	/// [`build`](Self::build).
+	pub fn bundle(mut self, name: &'static str, f: BundleFn) -> Self {
+		self.bundles.push((name, f));
+		self
+	}
+
+	/// The bundle registered as `name`, built with `gate`; `None` for an unregistered name.
+	#[must_use]
+	pub fn bundle_named(&self, name: &str, gate: &crate::auth_mw::RouteGate) -> Option<Scoped> {
+		self.bundles.iter().find(|(n, _)| *n == name).map(|(_, f)| f(gate))
+	}
+
+	/// Every registered bundle name, in registration order.
+	pub fn bundle_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+		self.bundles.iter().map(|(n, _)| *n)
+	}
+
 	/// Parks state of any type in `AppState`, read back with
 	/// `app.extensions.get::<T>()`.
 	pub fn extension<T: Clone + Send + Sync + 'static>(mut self, val: T) -> Self {
 		self.extensions.insert(val);
 		self
+	}
+
+	/// What [`extension`](Self::extension) parked so far, for code that runs before `build`
+	/// (the script declaration pass reads `Host::state` through it).
+	#[must_use]
+	pub fn extensions(&self) -> &Extensions {
+		&self.extensions
 	}
 
 	/// Declares a crate's settings: `.settings(mintworks_nav::SETTINGS)`. `mintworks-core`'s own
@@ -424,6 +460,12 @@ impl AppBuilder {
 		for p in self.ref_purposes.iter().flat_map(|s| s.iter()) {
 			if ref_purposes.insert(p.name, p).is_some() {
 				return Err(Error::internal(format!("ref purpose '{}' declared twice", p.name)));
+			}
+		}
+		let mut bundles = BTreeSet::new();
+		for (name, _) in &self.bundles {
+			if !bundles.insert(*name) {
+				return Err(Error::internal(format!("route bundle '{name}' registered twice")));
 			}
 		}
 		let mut prefixes: HashMap<&str, &str> =

@@ -23,7 +23,6 @@ use mintworks_core::{
 	App, AppBuilder, ClResult,
 	config::Config,
 	error::Error,
-	objects::ObjectStore,
 	settings::{SettingDef, env_name},
 	store::CoreStore,
 };
@@ -51,24 +50,6 @@ macro_rules! account_data {
 		.hook::<AccountErase, _, _>(move |_, _, acc| {
 			let h = Arc::clone(&er);
 			async move { h.erase(&acc).await }
-		})
-	}};
-}
-
-/// `$b` with an `OrgDeleted` hook calling `$h.org_deleted`. Logged, not returned: an `Err` would
-/// skip the implementations after this one.
-#[cfg(feature = "ai")]
-macro_rules! org_deleted {
-	($b:expr, $label:literal, $h:expr) => {{
-		let h = Arc::clone(&$h);
-		$b.hook::<mintworks_auth::hooks::OrgDeleted, _, _>(move |_, _, org| {
-			let h = Arc::clone(&h);
-			async move {
-				if let Err(e) = h.org_deleted(&org).await {
-					tracing::error!(org = org.as_str(), concat!($label, " org_deleted: {}"), e);
-				}
-				Ok(())
-			}
 		})
 	}};
 }
@@ -102,12 +83,6 @@ pub static SETTINGS: &[SettingDef] = &[
 		"A postgres:// URL putting the framework database on PostgreSQL instead of DB_PATH; environment-only, needs --features postgres.",
 	),
 ];
-
-/// The framework's handlebars templates, which live at the repository root rather than inside
-/// `mintworks-email`. A default, not a row, so `EMAIL_TEMPLATE_DIR` still overrides it — and it has
-/// to, for a binary copied out of its checkout: an image carries `templates/email/` and points
-/// the variable at it, as `examples/booking/Dockerfile` already does for the Rust example.
-const TEMPLATE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/email");
 
 /// Opens the store, migrates it, composes everything the script declared and hands back the
 /// builder. Returning the builder rather than serving is what lets a test harness reach the
@@ -182,7 +157,9 @@ async fn build_tests_on<S: FrameworkStore + Clone>(
 		.map_err(|e| Error::internal(format!("{}: {e}", root.display())))?;
 	let (builder, script) = compose(dir, config, &store, &app_db, true, ext)?;
 	// Example identities are compiled in for `test` only; a suite must not need `.env` to boot.
-	let builder = builder.setting_default("deployment.env", "test");
+	let builder = builder
+		.setting_default("deployment.env", "test")
+		.extension(mintworks_core::app::TestHarness);
 	let gateway = gateway_configured(&store).await?;
 	let seeded: Arc<dyn FrameworkStore> = Arc::new(store.clone());
 	let (builder, suite) = script
@@ -295,26 +272,14 @@ fn compose<S: FrameworkStore + Clone>(
 		api = api.fallback_service(spa(&dist));
 	}
 
-	let mut builder = mintworks_auth::install(AppBuilder::new())
+	let builder = mintworks_auth::install(AppBuilder::new(), ())
 		.config(config)
 		.store(Arc::new(store.clone()) as Arc<dyn CoreStore>)
 		.settings(SETTINGS)
-		.settings(mintworks_auth::SETTINGS)
-		.ref_purposes(mintworks_auth::REF_PURPOSES)
-		.settings(mintworks_email::SETTINGS)
-		.secrets(mintworks_auth::SECRETS)
-		.secrets(mintworks_email::SECRETS)
-		.setting_default("email.template_dir", TEMPLATE_DIR)
 		.extension(Arc::new(store.clone()) as Arc<dyn AuthStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_core::refs::RefStore>)
-		.unscoped_routes(api)
-		.jobs(|runner, app| {
-			mintworks_auth::job::register(runner, app.clone());
-			mintworks_email::job::register(runner, app);
-		})
-		// No framework crate calls it, so a bad `email.template_dir` is otherwise a job failing
-		// at send time rather than a boot failure.
-		.on_init(|app: App| async move { mintworks_email::check_email_settings(&app).await })
+		.unscoped_routes(api);
+	let mut builder = mintworks_email::install(builder, ())
 		.on_init({
 			let legal = dir.join("legal");
 			move |app: App| async move { publish_legal(&app, &legal, !with_tests).await }
@@ -327,26 +292,22 @@ fn compose<S: FrameworkStore + Clone>(
 		builder = builder.setting_default("email.app_template_dir", path);
 	}
 
-	let objects: Arc<dyn ObjectStore> = Arc::new(store.clone());
 	// The framework's transaction, over the framework's database.
 	let hook = Arc::new(StoreTxHook(store.clone()));
 	// The script's own database: a different file, so no `db::` statement can reach a framework
 	// table. Its tables are **not** a schema `Module` either — they carry no version, are
 	// reconciled declaratively from the declaration, and never reach `schema_version`.
-	let app = ScriptApp::new(sources, objects, fs_root)
+	let app = ScriptApp::new(sources, fs_root)
 		.tx_hook(hook)
 		.app_db(app_db.db())
 		.modules(ext.modules.clone());
-	let builder = match &ext.configure {
-		Some(f) => f(builder),
-		None => builder,
-	};
+	let builder = ext.configure.iter().fold(builder, |b, f| f(b));
 	Ok((builder, app))
 }
 
-/// Registers what a feature crate needs beyond its routes: its settings, secrets, store
-/// extension, jobs and alert source. `ScriptApp::install` mounts the bundles; naming these
-/// symbols is the composition root's job.
+/// Calls each enabled feature crate's `install` and registers what is adapter construction:
+/// the store extensions, the payment and search engines, the fakes. `ScriptApp::install` mounts
+/// the bundles; `entitle` and `plans` are installed there, where the declarations are.
 ///
 /// `live` is false on the test path: with real NAV credentials in the application's `.env`, the
 /// suite's job drain would file its throwaway invoices to the tax authority on every run. Only
@@ -368,56 +329,25 @@ fn feature_crates<S: FrameworkStore + Clone>(
 	// registers its own `on_init` after, and `AppBuilder::build` runs them in order.
 	let (db, declared) = (app_db.clone(), features.clone());
 	b = b.on_init(move |_: App| async move { db.migrate(&declared).await });
-	// Blobs are framework-wide, not a feature. `register` installs the handler only; without the
-	// seed the sweep never runs and unclaimed uploads stay on disk forever.
+	// Blobs are framework-wide, not a feature.
 	let blobs = Arc::new(mintworks_core::blob::BlobHook { store: Arc::new(store.clone()) });
-	b = account_data!(b.settings(mintworks_core::blob::SETTINGS), "blobs", blobs)
-		.jobs(mintworks_core::blob::register)
-		.on_init(|app: App| async move { mintworks_core::blob::seed(&app.store).await });
+	b = account_data!(mintworks_core::install(b, ()), "blobs", blobs);
 	// The spend ledger is framework-wide too: a non-`ai` app budgets its own paid API calls.
-	b = b
-		.settings(mintworks_spend::SETTINGS)
-		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_spend::SpendStore>)
-		.alerts(mintworks_spend::alerts);
+	b = mintworks_spend::install(b, ())
+		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_spend::SpendStore>);
 	// NAV reports invoices, so `nav` without `invoice` would resolve its `InvoiceStore` out of
 	// an empty extension map at job time rather than at boot.
 	if features.contains("invoice") || features.contains("nav") {
-		let invoices: Arc<dyn InvoiceStore> = Arc::new(store.clone());
-		let (draft, pdf, mail) =
-			(Arc::clone(&invoices), Arc::clone(&invoices), Arc::clone(&invoices));
-		b = mintworks_invoice::install(b)
-			.settings(mintworks_invoice::SETTINGS)
-			.extension(invoices)
-			.extension(store.tx_scope())
-			.alerts(mintworks_invoice::service_api::alerts)
-			.jobs(move |runner, app| {
-				mintworks_invoice::mnb::register(runner, app.clone());
-				mintworks_invoice::draft::register(runner, app.clone(), draft);
-				mintworks_invoice::pdf::register(runner, app.clone(), pdf);
-				mintworks_invoice::mail::register(runner, app, mail);
-			})
-			// `register` installs handlers only — the same reason the billing seeds below exist.
-			// Without these, abandoned drafts are never swept, an invoice whose RENDER_PDF was
-			// never enqueued never gets one, and no MNB rate is ever fetched.
-			.on_init(|app: App| async move {
-				mintworks_invoice::draft::seed(&app.store).await?;
-				mintworks_invoice::mail::seed(&app.store).await?;
-				mintworks_core::job::seed_periodic(&app.store, mintworks_invoice::mnb::KIND).await
-			});
+		let cfg = mintworks_invoice::InvoiceConfig { tx_scope: Some(store.tx_scope()) };
+		b = mintworks_invoice::install(b, cfg)
+			.extension(Arc::new(store.clone()) as Arc<dyn InvoiceStore>);
 	}
 	if features.contains("nav") {
 		// `mintworks` compiles in no `nav.software_*` identity: NAV registers software per
 		// developer and `mintworks` is not one deployment. An application compiles its own in
 		// with `app.setting_default_for`, or its environment supplies it.
-		b = b
-			.settings(mintworks_nav::SETTINGS)
-			.secrets(mintworks_nav::SECRETS)
-			.extension(Arc::new(store.clone()) as Arc<dyn NavStore>)
-			.alerts(mintworks_nav::alerts);
-		b = mintworks_nav::install(b);
-		if live {
-			b = b.jobs(mintworks_nav::job::register);
-		}
+		b = mintworks_nav::install(b, mintworks_nav::NavConfig { live })
+			.extension(Arc::new(store.clone()) as Arc<dyn NavStore>);
 	}
 	if features.contains("billing") {
 		// Constructed before `build()` because the extension map is frozen by it, and handed the
@@ -437,80 +367,59 @@ fn feature_crates<S: FrameworkStore + Clone>(
 				.with(Arc::clone(&fake) as Arc<dyn mintworks_billing::provider::PaymentProvider>);
 			b = b.extension(fake);
 		}
-		b = mintworks_billing::install(b)
-			.settings(mintworks_billing::SETTINGS)
+		b = mintworks_billing::install(b, mintworks_billing::BillingConfig { providers })
 			.secrets(mintworks_payment_barion::SECRETS)
 			.extension(Arc::new(store.clone()) as Arc<dyn BillingStore>)
-			// Registered even when empty: every billing route reads it.
-			.extension(Arc::new(providers))
-			.alerts(mintworks_billing::alerts)
-			.jobs(|runner, app| {
-				mintworks_billing::dunning::register(runner, app.clone());
-				mintworks_billing::sweep::register(runner, app);
-			})
-			// `register` installs handlers only. With no first job the periodic chains never
-			// start, so an abandoned card payment never expires, its invoice stays PENDING and
-			// discard and pay-by-transfer are refused forever.
 			.on_init(move |app: App| {
 				let attach = Arc::clone(&attach);
 				async move {
 					attach.attach(&app);
-					mintworks_billing::dunning::seed(&app.store).await?;
-					mintworks_billing::sweep::seed(&app.store).await
+					Ok(())
 				}
 			});
 	}
 	if features.contains("pdf") {
-		// The store, not a `Documents` handle: the extension map is frozen before an `App` exists.
 		let docs: Arc<dyn mintworks_pdf::DocumentStore> = Arc::new(store.clone());
-		let (root, job_docs) = (dir.to_path_buf(), Arc::clone(&docs));
-		let data_dir = b.configured().map(|c| c.data_dir.clone()).unwrap_or_default();
-		let hook = Arc::new(mintworks_pdf::DocumentHook { docs: Arc::clone(&docs), data_dir });
-		b = account_data!(mintworks_pdf::install(b), "documents", hook)
-			.extension(docs)
-			.jobs(move |runner, app| mintworks_pdf::register(runner, app, root, Some(job_docs)));
+		let hook = Arc::new(mintworks_pdf::DocumentHook { docs: Arc::clone(&docs) });
+		let cfg = mintworks_pdf::PdfConfig { root: dir.to_path_buf() };
+		b = account_data!(mintworks_pdf::install(b, cfg), "documents", hook).extension(docs);
 	}
 	if features.contains("entitle") {
-		// The declarations are `mintworks-script`'s to install: this closure sees no `Decls`.
 		b = b.extension(Arc::new(store.clone()) as Arc<dyn mintworks_entitle::EntitleStore>);
 	}
 	if features.contains("plans") {
-		// `mintworks_plans::install` (the offers, their reconcile) is `mintworks-script`'s, like
-		// `entitle`.
-		b = b
-			.settings(mintworks_plans::SETTINGS)
-			.secrets(mintworks_plans::SECRETS)
-			.extension(Arc::new(store.clone()) as Arc<dyn mintworks_plans::PlanStore>)
-			.extension(Arc::new(mintworks_plans::events::Recurrence)
-				as Arc<dyn mintworks_billing::provider::RecurrenceHook>)
-			.jobs(mintworks_plans::renew::register)
-			.on_init(|app: App| async move { mintworks_plans::renew::seed(&app.store).await });
+		b = b.extension(Arc::new(store.clone()) as Arc<dyn mintworks_plans::PlanStore>);
 	}
 	#[cfg(feature = "ai")]
 	if features.contains("llm") {
-		// One `LlmState` per app: every `fake`-kind provider shares its queue, which is what
-		// `test::llm_script` pushes into. Prompts load once, at boot, from `<app-dir>/packs`.
-		b = b
-			.settings(mintworks_llm::SETTINGS)
-			.secrets(mintworks_llm::SECRETS)
-			.extension(mintworks_llm::LlmState::default())
-			.extension(Arc::new(mintworks_llm::Prompts::load(dir)?));
+		// Prompts load once, at boot, from `<app-dir>/packs`.
+		let prompts = mintworks_llm::Prompts::load(dir)?;
+		b = mintworks_llm::install(b, mintworks_llm::LlmConfig { prompts });
 	}
 	#[cfg(feature = "ai")]
 	if features.contains("memory") {
-		// One handle for `memory::`, the erase hook and the agent tools.
-		let memory = Arc::new(mintworks_memory::Memory::new(
-			app_db.memory(),
-			Arc::new(store.clone()) as Arc<dyn AuthStore>,
-		));
-		b = account_data!(b.extension(Arc::clone(&memory)), "memory", memory);
-		b = org_deleted!(b, "memory", memory);
+		let cfg = mintworks_memory::MemoryConfig {
+			store: app_db.memory(),
+			orgs: Arc::new(store.clone()) as Arc<dyn AuthStore>,
+		};
+		// Logged, not returned: an `Err` would skip the implementations after this one.
+		b = mintworks_memory::install(b, cfg).hook::<mintworks_auth::hooks::OrgDeleted, _, _>(
+			|app, _, org| async move {
+				let res = match mintworks_memory::Memory::from_app(&app) {
+					Ok(m) => m.org_deleted(&org).await,
+					Err(e) => Err(e),
+				};
+				if let Err(e) = res {
+					tracing::error!(org = org.as_str(), "memory org_deleted: {}", e);
+				}
+				Ok(())
+			},
+		);
 	}
 	#[cfg(feature = "ai")]
 	if features.contains("agent") {
 		// `app.feature("agent")` implies `llm` and `memory`, so both blocks above ran. The
 		// script registers its `app.tool`s as the `mintworks_agent::Tools` extension itself.
-		let threads = app_db.threads();
 		// From `<app-dir>/skills`, at boot; `Agent` offers `skill_read` over it.
 		let skills = mintworks_agent::Skills::load(dir)?;
 		let list = skills.list();
@@ -519,20 +428,13 @@ fn feature_crates<S: FrameworkStore + Clone>(
 			.map(|s| format!("{} (+{} refs)", s.name, s.references.len()))
 			.collect();
 		tracing::info!(count = list.len(), skills = names.join(", "), "skills loaded");
-		let agent = Arc::new(mintworks_agent::AgentHook {
-			threads: Arc::clone(&threads),
+		let cfg = mintworks_agent::AgentConfig {
+			skills,
+			threads: app_db.threads(),
 			orgs: Arc::new(store.clone()) as Arc<dyn AuthStore>,
-		});
-		b = mintworks_agent::install(b)
-			.settings(mintworks_agent::SETTINGS)
-			.extension(mintworks_agent::RunPool::default())
-			.extension(Arc::new(skills))
-			.extension(Arc::new(store.clone()) as Arc<dyn mintworks_agent::AgentRunStore>)
-			.extension(Arc::clone(&threads));
-		b = account_data!(b, "agent", agent);
-		b = org_deleted!(b, "agent", agent)
-			// No silent resume: whatever a previous process left live ends `interrupted`.
-			.on_init(|app: App| async move { mintworks_agent::pool::sweep(&app).await.map(|_| ()) });
+		};
+		b = mintworks_agent::install(b, cfg)
+			.extension(Arc::new(store.clone()) as Arc<dyn mintworks_agent::AgentRunStore>);
 	}
 	#[cfg(feature = "ai")]
 	if features.contains("search") {
@@ -547,10 +449,8 @@ fn feature_crates<S: FrameworkStore + Clone>(
 			.with_provider(Arc::new(fixtures.clone()))
 			.with_fetcher(Arc::new(mintworks_fetch_jina::Jina))
 			.with_fetcher(Arc::new(fixtures.clone()));
-		b = mintworks_search::install(b)
-			.settings(mintworks_search::SETTINGS)
-			.secrets(mintworks_search::SECRETS)
-			// The crate names no engine; a suite selects its fakes with `app.test_default`.
+		b = mintworks_search::install(b, mintworks_search::SearchConfig { backends })
+			// The crate names no engine; a suite selects its fakes with `app.test_setting`.
 			.setting_default("search.provider", "linkup")
 			.setting_default("search.fetcher", "jina")
 			// jina.ai/pricing (2026-09-29): $50 per 1B tokens at 0.8807 EUR/USD, rounded up.
@@ -558,7 +458,6 @@ fn feature_crates<S: FrameworkStore + Clone>(
 			// docs.linkup.so pricing: $0.005 per standard `searchResults` call, rounded up.
 			.setting_default("search.price.linkup", "4500")
 			.extension(fixtures)
-			.extension(Arc::new(backends))
 			.extension(Arc::new(store.clone()) as Arc<dyn mintworks_search::SearchStore>);
 	}
 	Ok(b)
@@ -581,7 +480,7 @@ async fn nav_seed(app: &App) -> ClResult<()> {
 			// the gap in is one restart rather than three.
 			ready &= app.secrets.status(key).await?.set;
 		}
-		// No early return: the sweep still seeds, and a tenant seller files with its own org's
+		// No early return: the sweep still seeds, and an org seller files with its own org's
 		// secrets, never these.
 		if !ready {
 			tracing::warn!(
@@ -626,7 +525,7 @@ async fn publish_legal(app: &App, dir: &Path, strict: bool) -> ClResult<()> {
 			None => Ok(()),
 		};
 	}
-	let auth = mintworks_auth::service_api::Auth::new(app.clone());
+	let auth = mintworks_auth::service_api::Auth::from_app(app)?;
 	let sys = mintworks_core::ctx::Ctx::system("legal");
 	let mut docs = vec![
 		(LegalKind::Tos, "terms.md".to_owned(), "Terms of Service".to_owned(), false),
@@ -1019,7 +918,6 @@ pub trait FrameworkStore:
 	+ mintworks_plans::PlanStore
 	+ mintworks_pdf::DocumentStore
 	+ mintworks_spend::SpendStore
-	+ ObjectStore
 	+ AiStores
 	+ 'static
 {
@@ -1042,7 +940,7 @@ macro_rules! framework_store {
 		impl FrameworkStore for $store {
 			async fn run_scoped(&self, body: TxBody<'_>) -> ClResult<serde_json::Value> {
 				let tx = self.write_tx().await?;
-				// No timeout here: `tx::with` puts `script.tx_timeout_ms` on `body` itself, and a
+				// No timeout here: `tx::run` puts `script.tx_timeout_ms` on `body` itself, and a
 				// second one around `run` would abandon an open transaction mid-commit.
 				match <$store>::scope_writes(&tx, body).await {
 					Ok(v) => {
@@ -1053,7 +951,7 @@ macro_rules! framework_store {
 						// `e` is the answer, not the rollback's own failure: losing the block's
 						// errCode to a secondary fault turns a 409 the client handles into a 500.
 						if let Err(fault) = tx.rollback().await {
-							tracing::error!(error = %fault, "rolling back a tx::with block failed");
+							tracing::error!(error = %fault, "rolling back a tx::run block failed");
 						}
 						Err(e)
 					}
@@ -1108,7 +1006,7 @@ framework_store!(SqliteStore);
 #[cfg(feature = "postgres")]
 framework_store!(PgStore);
 
-/// How a script's `tx::with` block becomes a real transaction.
+/// How a script's `tx::run` block becomes a real core-DB transaction (the app-DB one nests inside).
 ///
 /// Nothing is rebound: every store trait object the `App` holds is this same store, and
 /// `scope_writes` makes each pooled handle on the task join `tx` for the duration of the body.

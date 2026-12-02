@@ -14,13 +14,13 @@ use axum::http::header::{COOKIE, LOCATION, SET_COOKIE};
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use http_body_util::BodyExt;
-use mintworks_auth::oauth::{self, OauthProvider, OauthProviders, ProviderKind, Verified};
 use mintworks_auth::register;
 use mintworks_auth::service_api::{Auth, Credentials, LoginOutcome};
 use mintworks_auth::store::{
 	AccountStatus, AuthStore, LegalKind, NewAccount, NewConsent, NewLegalDoc, NewOauthIdentity,
 	NewTotpCredential,
 };
+use mintworks_auth::{OAUTH_STATE_COOKIE, OauthProvider, OauthProviders, ProviderKind, Verified};
 use mintworks_core::auth_mw::{ACCESS_COOKIE, ClientIp};
 use mintworks_core::ctx::{Actor, Ctx};
 use mintworks_core::settings::SettingDef;
@@ -193,7 +193,7 @@ fn set_cookies(resp: &Response) -> Vec<String> {
 /// The `oauth_state` value a response set, if any.
 fn state_cookie(resp: &Response) -> Option<String> {
 	set_cookies(resp).iter().find_map(|c| {
-		let v = c.strip_prefix(&format!("{}=", oauth::STATE_COOKIE))?.split(';').next()?;
+		let v = c.strip_prefix(&format!("{}=", OAUTH_STATE_COOKIE))?.split(';').next()?;
 		(!v.is_empty()).then(|| v.to_owned())
 	})
 }
@@ -227,7 +227,7 @@ async fn callback_as(
 	access: Option<&str>,
 ) -> Response {
 	let cookie = [
-		cookie.map(|c| format!("{}={c}", oauth::STATE_COOKIE)),
+		cookie.map(|c| format!("{}={c}", OAUTH_STATE_COOKIE)),
 		access.map(|a| format!("{ACCESS_COOKIE}={a}")),
 	]
 	.into_iter()
@@ -316,13 +316,14 @@ fn ctx_for(account: &mintworks_auth::store::Account) -> Ctx {
 		ses: Some(Timestamp::now().0),
 		request_id: String::new(),
 		on_behalf_of: None,
+		escalated: false,
 		impersonated: false,
 	}
 }
 
 async fn access_token(app: &App, email: &str) -> String {
 	let creds = Credentials { email: email.to_owned(), password: PASSWORD.to_owned(), pow: None };
-	match Auth::new(app.clone()).login(&Ctx::system("test"), &creds).await.unwrap() {
+	match Auth::from_app(app).unwrap().login(&Ctx::system("test"), &creds).await.unwrap() {
 		LoginOutcome::Signed(t) => t.access_token,
 		LoginOutcome::TotpRequired { .. } => panic!("a one-factor account was expected"),
 	}
@@ -563,7 +564,7 @@ async fn link_mode_attaches_an_identity_with_a_different_email() {
 	let ident = h.store.oauth_identity_by_subject("plain", "7").await.unwrap().unwrap();
 	assert_eq!(ident.account_id, acct.id);
 
-	let listed = oauth::oauth_identities(&h.app, &ctx_for(&acct)).await.unwrap();
+	let listed = Auth::from_app(&h.app).unwrap().oauth_identities(&ctx_for(&acct)).await.unwrap();
 	assert_eq!(listed.len(), 1);
 	assert_eq!(listed[0].provider, "plain");
 	assert!(h.store.account_by_email("elsewhere@e.st").await.unwrap().is_none());
@@ -592,7 +593,11 @@ async fn the_last_way_to_sign_in_cannot_be_unlinked() {
 	login(&h, "oidp").await;
 	let social = h.store.account_by_email("only@e.st").await.unwrap().unwrap();
 	let uid = h.store.oauth_identities(social.id).await.unwrap().remove(0).uid;
-	let err = oauth::oauth_unlink(&h.app, &ctx_for(&social), &uid).await.unwrap_err();
+	let err = Auth::from_app(&h.app)
+		.unwrap()
+		.oauth_unlink(&ctx_for(&social), &uid)
+		.await
+		.unwrap_err();
 	assert_eq!(err.parts().1, "E-AUTH-OAUTH-LAST-METHOD");
 	assert_eq!(h.store.oauth_identities(social.id).await.unwrap().len(), 1);
 
@@ -600,7 +605,11 @@ async fn the_last_way_to_sign_in_cannot_be_unlinked() {
 	let with_pwd = account(&h.store, "pwd@e.st", true).await;
 	link_identity(&h.store, with_pwd.id, "plain", "9").await;
 	let uid = h.store.oauth_identities(with_pwd.id).await.unwrap().remove(0).uid;
-	oauth::oauth_unlink(&h.app, &ctx_for(&with_pwd), &uid).await.unwrap();
+	Auth::from_app(&h.app)
+		.unwrap()
+		.oauth_unlink(&ctx_for(&with_pwd), &uid)
+		.await
+		.unwrap();
 	assert!(h.store.oauth_identities(with_pwd.id).await.unwrap().is_empty());
 }
 

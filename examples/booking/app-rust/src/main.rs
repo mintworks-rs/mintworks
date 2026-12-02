@@ -29,7 +29,6 @@ async fn main() -> ClResult<()> {
 	// is listed first because `bookings.org_id` references `orgs(id)`.
 	store.migrate(&[FRAMEWORK, EXAMPLE]).await?;
 
-	let invoices: Arc<dyn InvoiceStore> = Arc::new(store.clone());
 	// Constructed before `build()` because the extension map is frozen by it, and handed the
 	// `App` from `on_init`, which is where the credentials it reads become resolvable.
 	let barion = Arc::new(BarionProvider::deferred());
@@ -50,18 +49,7 @@ async fn main() -> ClResult<()> {
 	let builder = AppBuilder::new()
 		.config(config)
 		.store(Arc::new(store.clone()) as Arc<dyn CoreStore>)
-		// Registering a crate's slice is what opts this deployment into being asked for that
-		// crate's configuration at boot; `mintworks-core`'s own is always registered.
-		.settings(mintworks_auth::SETTINGS)
-		.ref_purposes(mintworks_auth::REF_PURPOSES)
-		.settings(mintworks_email::SETTINGS)
-		.settings(mintworks_invoice::SETTINGS)
-		.settings(mintworks_nav::SETTINGS)
-		.settings(mintworks_billing::SETTINGS)
 		.settings(booking::SETTINGS)
-		.secrets(mintworks_auth::SECRETS)
-		.secrets(mintworks_email::SECRETS)
-		.secrets(mintworks_nav::SECRETS)
 		.secrets(mintworks_payment_barion::SECRETS);
 	let builder = NAV_SOFTWARE_TEST
 		.iter()
@@ -69,20 +57,23 @@ async fn main() -> ClResult<()> {
 	let builder = NAV_SOFTWARE_PROD
 		.iter()
 		.fold(builder, |b, &(k, v)| b.setting_default_for("production", k, v));
-	let builder = mintworks_nav::install(builder);
-	mintworks_invoice::install(builder)
+	// Each crate's `install` registers its settings, secrets, jobs, seeds and alert source;
+	// installing a crate is what opts this deployment into being asked for its configuration.
+	let builder = mintworks_auth::install(builder, ());
+	let builder = mintworks_email::install(builder, ());
+	let builder = mintworks_nav::install(builder, mintworks_nav::NavConfig { live: true });
+	let builder =
+		mintworks_billing::install(builder, mintworks_billing::BillingConfig { providers });
+	mintworks_invoice::install(builder, mintworks_invoice::InvoiceConfig::default())
 		// `Nav` and `Invoices` resolve their stores out of this map at call time, so a missing
 		// extension is a job failing at runtime rather than a compile error.
 		.extension(Arc::new(store.clone()) as Arc<dyn AuthStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_core::refs::RefStore>)
-		.extension(Arc::clone(&invoices))
+		.extension(Arc::new(store.clone()) as Arc<dyn InvoiceStore>)
 		// The same handle a fourth time, behind this application's own trait: consumer tables
 		// share the framework's database file and its transactions.
 		.extension(Arc::new(store.clone()) as Arc<dyn BookingStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn BillingStore>)
-		// Registered even when empty: `mintworks_billing::provider::providers` is an error when the
-		// extension is missing, and every billing route reads it.
-		.extension(Arc::new(providers))
 		.extension(Arc::new(store) as Arc<dyn NavStore>)
 		// Assembled in `routes::api` so `tests/flow.rs` drives the same thing the browser does.
 		// `api()` hands back a `Scoped`, which carries the registered scope prefixes; `Scoped::with`
@@ -92,23 +83,9 @@ async fn main() -> ClResult<()> {
 				.merge(mintworks_core::refs::routes(&mintworks_auth::routes::consent_gate()))
 				.with(|r| r.fallback_service(spa(&booking::dist_dir()))),
 		)
-		// `ALERT_SWEEP` only knows about jobs; a NAV rejection ends its job successfully, so
-		// without these three the sweep never sees `A-NAV-REJECTED`, `A-RATE-MISSING` or
-		// `A-BOOKING-ORPHANED` at all.
-		.alerts(mintworks_nav::alerts)
-		.alerts(mintworks_invoice::service_api::alerts)
-		.alerts(mintworks_billing::alerts)
+		// `ALERT_SWEEP` only knows about jobs; a booking orphan ends no job, so without this the
+		// sweep never sees `A-BOOKING-ORPHANED`.
 		.alerts(bookings::alerts)
-		.jobs(move |runner, app| {
-			mintworks_auth::job::register(runner, app.clone());
-			mintworks_email::job::register(runner, app.clone());
-			mintworks_invoice::mnb::register(runner, app.clone());
-			mintworks_invoice::draft::register(runner, app.clone(), Arc::clone(&invoices));
-			mintworks_invoice::pdf::register(runner, app.clone(), invoices);
-			mintworks_billing::dunning::register(runner, app.clone());
-			mintworks_billing::sweep::register(runner, app.clone());
-			mintworks_nav::job::register(runner, app);
-		})
 		.on_init(move |app| {
 			let attach = Arc::clone(&attach);
 			async move {
