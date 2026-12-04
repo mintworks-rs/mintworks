@@ -138,7 +138,7 @@ where
 
 	assert!(store.job_result_by_key("pdf:doc:x").await.unwrap().is_none());
 	let id = store
-		.job_enqueue("RENDER_DOC", "{}", Some("pdf:doc:x"), Timestamp(0))
+		.job_enqueue("RENDER_DOC", "{}", Some("pdf:doc:x"), Timestamp(0), None)
 		.await
 		.unwrap()
 		.unwrap();

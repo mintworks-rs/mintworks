@@ -2067,6 +2067,7 @@ fn poll_job(batch_uid: &str) -> mintworks_core::job::Job {
 		kind: mintworks_nav::job::KIND_NAV_POLL.to_owned(),
 		payload: mintworks_nav::job::batch_payload(batch_uid),
 		attempts: 1,
+		origin: None,
 	}
 }
 

@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use mintworks_core::ids::BlobId;
-use mintworks_core::job::Job;
+use mintworks_core::job::{Job, JobOrigin};
 use mintworks_core::prelude::*;
 use mintworks_core::store::{
 	ApiKey, AuditEntry, Blob, CoreStore, JobCount, Role, SettingChainRow, TokenAccount,
@@ -24,9 +24,14 @@ use crate::{
 /// Bounded rather than `ACQUIRE_TIMEOUT`: the wait must not become the caller's error.
 const DETACHED_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `job_enqueue`'s insert, shared with `resolve_and_enqueue`.
-pub(crate) const JOB_INSERT: &str = "INSERT INTO jobs (kind, payload, dedup_key, run_at, created_at) \
-	 VALUES (?, ?, ?, ?, ?) ON CONFLICT (dedup_key) DO NOTHING RETURNING id";
+/// Every `jobs` insert: `job_enqueue` and the in-transaction enqueues (`resolve_and_enqueue`
+/// and its siblings), which bind no origin.
+pub(crate) const JOB_INSERT: &str = "INSERT INTO jobs (kind, payload, dedup_key, run_at, created_at, \
+	 confined_org_id, on_behalf_of, via_key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+	 ON CONFLICT (dedup_key) DO NOTHING RETURNING id";
+
+/// `job_claim`'s row: `(id, kind, payload, attempts, confined_org_id, on_behalf_of, via_key_id)`.
+type JobRow = (i64, String, String, i64, Option<i64>, Option<i64>, Option<i64>);
 
 #[async_trait]
 impl CoreStore for SqliteStore {
@@ -229,6 +234,7 @@ impl CoreStore for SqliteStore {
 		payload: &str,
 		dedup_key: Option<&str>,
 		run_at: Timestamp,
+		origin: Option<&JobOrigin>,
 	) -> ClResult<Option<i64>> {
 		let id = sqlx::query_scalar(JOB_INSERT)
 			.bind(kind)
@@ -236,6 +242,9 @@ impl CoreStore for SqliteStore {
 			.bind(dedup_key)
 			.bind(run_at.0)
 			.bind(Timestamp::now().0)
+			.bind(origin.map(|o| o.org_id))
+			.bind(origin.and_then(|o| o.on_behalf_of))
+			.bind(origin.and_then(|o| o.key_id))
 			.fetch_optional(&mut *self.conn().await?)
 			.await
 			.db()?;
@@ -247,7 +256,7 @@ impl CoreStore for SqliteStore {
 		// before this runs, so the reader's snapshot already carries it.
 		let found: Option<i64> = sqlx::query_scalar(
 			"SELECT 1 FROM jobs WHERE kind = ? AND status IN ('PENDING','RUNNING') AND id <> ? \
-			 LIMIT 1",
+			 AND confined_org_id IS NULL LIMIT 1",
 		)
 		.bind(kind)
 		// Ids are a positive `INTEGER PRIMARY KEY`, so -1 excludes nothing.
@@ -266,6 +275,7 @@ impl CoreStore for SqliteStore {
 			 SELECT ?, '{}', NULL, ?, ? \
 			 WHERE NOT EXISTS ( \
 			     SELECT 1 FROM jobs WHERE kind = ? AND status IN ('PENDING','RUNNING') \
+			     AND confined_org_id IS NULL \
 			 ) RETURNING id",
 		)
 		.bind(kind)
@@ -334,19 +344,25 @@ impl CoreStore for SqliteStore {
 	/// `idx_job_status` and sorted the whole PENDING backlog per claim, on the writer
 	/// connection every other write queues behind. This query must never degrade to a sort.
 	async fn job_claim(&self, now: Timestamp) -> ClResult<Option<Job>> {
-		let row: Option<(i64, String, String, i64)> = sqlx::query_as(
+		let row: Option<JobRow> = sqlx::query_as(
 			"UPDATE jobs SET status = 'RUNNING', attempts = attempts + 1, claimed_at = ? \
 			 WHERE id = (SELECT id FROM jobs INDEXED BY idx_job_claim \
 			 WHERE status = 'PENDING' AND run_at <= ? \
 			 ORDER BY run_at, id LIMIT 1) \
-			 RETURNING id, kind, payload, attempts",
+			 RETURNING id, kind, payload, attempts, confined_org_id, on_behalf_of, via_key_id",
 		)
 		.bind(now.0)
 		.bind(now.0)
 		.fetch_optional(&mut *self.conn().await?)
 		.await
 		.db()?;
-		Ok(row.map(|(id, kind, payload, attempts)| Job { id, kind, payload, attempts }))
+		Ok(row.map(|(id, kind, payload, attempts, org, on_behalf_of, key_id)| Job {
+			id,
+			kind,
+			payload,
+			attempts,
+			origin: org.map(|org_id| JobOrigin { org_id, on_behalf_of, key_id }),
+		}))
 	}
 
 	async fn job_complete(&self, id: i64, now: Timestamp) -> ClResult<u64> {
@@ -443,19 +459,41 @@ impl CoreStore for SqliteStore {
 
 	/// `attempts = 0` because a revive starts over: with `jobs.max_attempts.<KIND>` set, leaving the
 	/// count would re-terminate on the first failure. `payload = ?` because `job_complete` blanked it.
-	async fn job_revive(&self, dedup_key: &str, payload: &str, run_at: Timestamp) -> ClResult<u64> {
+	/// `confined_org_id IS NULL`: the reviver (`job::ensure`) is framework code, so it never
+	/// takes over a confined row a request chose the key of.
+	async fn job_revive(
+		&self,
+		dedup_key: &str,
+		kind: &str,
+		payload: &str,
+		run_at: Timestamp,
+	) -> ClResult<u64> {
 		let done = sqlx::query(
 			"UPDATE jobs SET status = 'PENDING', attempts = 0, payload = ?, run_at = ?, \
 			 done_at = NULL, last_error = NULL, err_code = NULL \
-			 WHERE dedup_key = ? AND status IN ('FAILED', 'DONE')",
+			 WHERE dedup_key = ? AND kind = ? AND confined_org_id IS NULL \
+			 AND status IN ('FAILED', 'DONE')",
 		)
 		.bind(payload)
 		.bind(run_at.0)
 		.bind(dedup_key)
+		.bind(kind)
 		.execute(&mut *self.conn().await?)
 		.await
 		.db()?;
 		Ok(done.rows_affected())
+	}
+
+	async fn job_key_live(&self, dedup_key: &str, kind: &str) -> ClResult<bool> {
+		sqlx::query_scalar(
+			"SELECT EXISTS (SELECT 1 FROM jobs WHERE dedup_key = ? AND kind = ? \
+			 AND confined_org_id IS NULL AND status IN ('PENDING','RUNNING'))",
+		)
+		.bind(dedup_key)
+		.bind(kind)
+		.fetch_one(&mut *self.reader().await?)
+		.await
+		.db()
 	}
 
 	/// `claimed_at IS NULL` catches rows claimed before this column existed, once.
@@ -630,6 +668,14 @@ impl CoreStore for SqliteStore {
 			.one(api_key_row)
 	}
 
+	async fn api_key_by_id(&self, id: i64) -> ClResult<Option<ApiKey>> {
+		sqlx::query(sqlx::AssertSqlSafe(format!("{} WHERE k.id = ?", api_key_select())))
+			.bind(id)
+			.fetch_optional(&mut *self.reader().await?)
+			.await
+			.one(api_key_row)
+	}
+
 	async fn touch_api_key(&self, id: i64, at: Timestamp) -> ClResult<()> {
 		sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
 			.bind(at.0)
@@ -647,10 +693,11 @@ impl CoreStore for SqliteStore {
 	) -> ClResult<Option<(i64, Role)>> {
 		let row: Option<(i64, Option<i64>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
 			"{}
-			 SELECT o.id, ({BEST_ROLE}) FROM orgs o WHERE o.uid = ? AND o.status = 'ACTIVE'",
-			ancestors("uid = ?", true, true)
+			 SELECT o.id, ({}) FROM orgs o WHERE o.uid = ? AND o.status = 'ACTIVE'",
+			ancestors("uid = ?", true, true),
+			best(false)
 		)))
-		// Bind order is load-bearing: the CTE's `?`, then `BEST_ROLE`'s, then the outer one.
+		// Bind order is load-bearing: the CTE's `?`, then `best`'s, then the outer one.
 		.bind(org_uid)
 		.bind(account_id)
 		.bind(org_uid)
@@ -661,18 +708,11 @@ impl CoreStore for SqliteStore {
 	}
 
 	async fn org_role(&self, account_id: i64, org_id: i64) -> ClResult<Option<Role>> {
-		let rank: Option<i64> = sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(format!(
-			"{}
-			 SELECT ({BEST_ROLE})",
-			ancestors("id = ?", true, true)
-		)))
-		.bind(org_id)
-		.bind(account_id)
-		.fetch_optional(&mut *self.reader().await?)
-		.await
-		.db()?
-		.flatten();
-		Ok(rank.map(role_of))
+		role_on(self, account_id, org_id, false).await
+	}
+
+	async fn org_reach_role(&self, account_id: i64, org_id: i64) -> ClResult<Option<Role>> {
+		role_on(self, account_id, org_id, true).await
 	}
 
 	async fn root_org_id(&self) -> ClResult<i64> {
@@ -927,10 +967,36 @@ impl CoreStore for SqliteStore {
 	}
 }
 
-/// The cycle guard on the ancestor walk: `orgs.parent_id` permits a cycle and a recursive CTE
-/// over one would spin. `create_org` can only parent onto an existing ancestor, so this `LIMIT`
-/// is the standing guard against a row written by other means.
-pub(crate) const MAX_ORG_DEPTH: i64 = 16;
+pub(crate) use mintworks_auth::store::MAX_ORG_DEPTH;
+
+/// Which `m` (joined on `anc`) counts: accepted, `inherits` above the anchor (at every depth
+/// for `reach_only`), on a walk reaching `ROOT`. The anchored spelling, for
+/// `org_role` and an API key's `member`; [`live_orgs`] is the multi-start one, and the
+/// `my_orgs_agrees_with_org_role` conformance test keeps the two in agreement. `kind = 'ROOT'`,
+/// not `parent_id IS NULL`: a parentless non-root org is legal and reaches nothing.
+fn reach(reach_only: bool) -> String {
+	format!(
+		"m.accepted_at IS NOT NULL AND {} AND EXISTS (SELECT 1 FROM anc ra JOIN orgs ro ON ro.id = \
+		 ra.id WHERE ro.kind = 'ROOT')",
+		if reach_only { "m.inherits" } else { "(anc.depth = 0 OR m.inherits)" }
+	)
+}
+
+/// `WITH RECURSIVE … live(id)`: each org `start` (a crate-literal `SELECT id …` that may bind
+/// `?1`) yields whose ancestor walk reaches `ROOT` through `ACTIVE` orgs, itself included.
+pub(crate) fn live_orgs(start: &str) -> String {
+	format!(
+		"WITH RECURSIVE up(start, id, parent_id, depth) AS (
+		         SELECT o.id, o.id, o.parent_id, 0 FROM orgs o
+		          WHERE o.id IN ({start}) AND o.status = 'ACTIVE'
+		   UNION ALL
+		         SELECT up.start, p.id, p.parent_id, up.depth + 1 FROM up JOIN orgs p ON p.id = up.parent_id
+		          WHERE p.status = 'ACTIVE' AND up.depth < {}
+		 ),
+		 live(id) AS (SELECT up.start FROM up JOIN orgs r ON r.id = up.id WHERE r.kind = 'ROOT')",
+		MAX_ORG_DEPTH - 1
+	)
+}
 
 /// The one `api_keys` read: the key row plus the account, org and membership columns every
 /// caller needs. `a.status`/`o.status` are aliased because a named mapper cannot tell two
@@ -941,17 +1007,19 @@ pub(crate) const MAX_ORG_DEPTH: i64 = 16;
 /// its holder reaches only through an ancestor is accepted rather than dead on the next request.
 /// The **anchor** ignores `ACTIVE` so a suspended org answers through its own `org_status`; the
 /// **step** requires it so a suspended ancestor stops carrying a membership, as `org_role` does.
+/// The membership filter is [`reach`], shared with [`best`].
 pub(crate) fn api_key_select() -> String {
 	format!(
 		"SELECT k.id, k.uid, k.org_id, k.account_id, k.name, \
 		 k.prefix, k.key_hash, k.scopes, k.created_at, k.last_used_at, k.expires_at, \
 		 k.revoked_at, a.status AS account_status, o.status AS org_status, \
 		 EXISTS ({} SELECT 1 FROM anc JOIN memberships m ON m.org_id = anc.id \
-		          WHERE m.account_id = k.account_id AND m.accepted_at IS NOT NULL) AS member \
+		          WHERE m.account_id = k.account_id AND {reach}) AS member \
 		 FROM api_keys k \
 		 JOIN accounts a ON a.id = k.account_id \
 		 JOIN orgs o ON o.id = k.org_id",
-		ancestors("id = k.org_id", false, true)
+		ancestors("id = k.org_id", false, true),
+		reach = reach(false)
 	)
 }
 
@@ -998,11 +1066,37 @@ pub(crate) fn ancestors(anchor: &str, anchor_active: bool, step_active: bool) ->
 }
 
 /// The highest role `?` holds anywhere on `anc`, as a rank, or `NULL` for none. `memberships`
-/// stores the role as text with no ordering, so the rank is built here rather than compared in
-/// SQL; [`role_of`] maps it back.
-const BEST_ROLE: &str = "SELECT MAX(CASE m.role WHEN 'OWNER' THEN 3 WHEN 'ADMIN' THEN 2 ELSE 1 END)
-	   FROM memberships m JOIN anc ON m.org_id = anc.id
-	  WHERE m.account_id = ? AND m.accepted_at IS NOT NULL";
+/// stores the role as text with no ordering, so the rank is built here; [`role_of`] maps it back.
+/// Which rows count is [`reach`].
+fn best(reach_only: bool) -> String {
+	format!(
+		"SELECT MAX(CASE m.role WHEN 'OWNER' THEN 3 WHEN 'ADMIN' THEN 2 ELSE 1 END) FROM \
+		 memberships m JOIN anc ON m.org_id = anc.id WHERE m.account_id = ? AND {}",
+		reach(reach_only)
+	)
+}
+
+/// `org_role`, or with `reach_only` `org_reach_role`: see [`best`].
+async fn role_on(
+	store: &SqliteStore,
+	account_id: i64,
+	org_id: i64,
+	reach_only: bool,
+) -> ClResult<Option<Role>> {
+	let rank: Option<i64> = sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(format!(
+		"{}
+		 SELECT ({})",
+		ancestors("id = ?", true, true),
+		best(reach_only)
+	)))
+	.bind(org_id)
+	.bind(account_id)
+	.fetch_optional(&mut *store.reader().await?)
+	.await
+	.db()?
+	.flatten();
+	Ok(rank.map(role_of))
+}
 
 fn role_of(rank: i64) -> Role {
 	match rank {

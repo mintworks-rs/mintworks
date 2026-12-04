@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `Ctx` as an opaque Rune handle: read accessors only, and no constructor script can reach.
+//! `Ctx` as an opaque Rune handle: read accessors and the step-up check, and no constructor
+//! script can reach.
 
 use mintworks_core::{Actor, App, ClResult, Ctx};
-use rune::{Any, ContextError, Module};
+use rune::{Any, ContextError, Module, runtime::Ref};
 
 use crate::value::ScriptError;
 
@@ -67,6 +68,23 @@ fn actor(this: &ScriptCtx) -> &'static str {
 	}
 }
 
+/// `ctx.impersonated()` — whether an operator is reading as this account. An escalated ctx
+/// keeps the flag.
+#[rune::function(instance)]
+fn impersonated(this: &ScriptCtx) -> bool {
+	this.ctx.impersonated
+}
+
+/// `ctx.require_step_up()` — `auth_mw::require_stepup` on this ctx: 401 `E-AUTH-STEPUP` when the
+/// credential is stale, 403 `E-AUTH-STEPUP-IMPOSSIBLE` with none behind it (key, impersonation,
+/// public). Call it before `sys::escalate`: a `System` ctx always passes.
+#[rune::function(instance)]
+async fn require_step_up(this: Ref<ScriptCtx>) -> Result<(), ScriptError> {
+	let (app, ctx) = (this.app.clone(), this.ctx.clone());
+	drop(this);
+	mintworks_core::auth_mw::require_stepup(&app, &ctx).await.map_err(ScriptError)
+}
+
 /// Registers the `ctx` handle and its accessors.
 ///
 /// # Errors
@@ -75,6 +93,8 @@ pub fn module() -> Result<Module, ContextError> {
 	let mut m = Module::new();
 	m.ty::<ScriptCtx>()?;
 	m.function_meta(actor)?;
+	m.function_meta(impersonated)?;
+	m.function_meta(require_step_up)?;
 	Ok(m)
 }
 

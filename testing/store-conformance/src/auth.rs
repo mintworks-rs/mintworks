@@ -194,6 +194,10 @@ where
 
 	let key = store.api_key_by_prefix("mmmmmmmm").await.unwrap().unwrap();
 	assert_eq!(key.revoked_at, Some(Timestamp(1_000)));
+	// `api_key_by_id` reads the same row, revoked or not.
+	let by_id = store.api_key_by_id(key.id).await.unwrap().unwrap();
+	assert_eq!((by_id.prefix.as_str(), by_id.revoked_at), ("mmmmmmmm", Some(Timestamp(1_000))));
+	assert!(store.api_key_by_id(key.id + 1_000).await.unwrap().is_none());
 }
 
 /// Removal ends *this* org and nothing else. The middleware's org lookup must stop
@@ -327,7 +331,7 @@ where
 
 	assert!(
 		store
-			.set_app_role(org.id, member.id, Some("teacher"), Role::Admin)
+			.set_app_role(org.id, member.id, Some("teacher"), Role::Admin, true)
 			.await
 			.unwrap()
 	);
@@ -346,14 +350,14 @@ where
 
 	assert!(
 		!store
-			.set_app_role(org.id, owner.id, Some("teacher"), Role::Admin)
+			.set_app_role(org.id, owner.id, Some("teacher"), Role::Admin, true)
 			.await
 			.unwrap()
 	);
 	assert_eq!(store.membership_role(org.id, owner.id).await.unwrap(), Some(Role::Owner));
 	assert!(
 		!store
-			.set_app_role(org.id, stranger.id, Some("teacher"), Role::Admin)
+			.set_app_role(org.id, stranger.id, Some("teacher"), Role::Admin, true)
 			.await
 			.unwrap()
 	);
@@ -380,7 +384,7 @@ where
 	};
 	let at = Timestamp::now();
 
-	let join = |role, app_role| store.join_membership(org.id, member.id, role, app_role, at);
+	let join = |role, app_role| store.join_membership(org.id, member.id, role, app_role, None, at);
 	assert!(join(Role::Member, Some(Some("student"))).await.unwrap());
 	assert_eq!(
 		store.accepted_membership_role(org.id, member.id).await.unwrap(),
@@ -401,7 +405,7 @@ where
 
 	assert!(
 		!store
-			.join_membership(org.id, owner.id, Role::Member, Some(Some("student")), at)
+			.join_membership(org.id, owner.id, Role::Member, Some(Some("student")), None, at)
 			.await
 			.unwrap()
 	);
@@ -1238,7 +1242,7 @@ where
 	grant(h, class.id, pupil.id, "MEMBER").await;
 	assert!(
 		store
-			.set_app_role(class.id, pupil.id, Some("student"), Role::Member)
+			.set_app_role(class.id, pupil.id, Some("student"), Role::Member, true)
 			.await
 			.unwrap()
 	);
@@ -1375,8 +1379,8 @@ where
 }
 
 /// `parent_id` is a plain nullable self-reference, so nothing in the schema stops an operator
-/// from closing a loop. The `LIMIT 16` in the recursive CTE is the standing guard: the walk
-/// returns rather than spinning.
+/// from closing a loop. The depth `LIMIT` in the recursive CTE is the standing guard: the walk
+/// returns rather than spinning, and a loop never reaches `ROOT`, so it resolves no role.
 pub async fn the_ancestor_walk_terminates_on_a_cycle<H: Harness>()
 where
 	H::Store: AuthStore + CoreStore,
@@ -1388,10 +1392,12 @@ where
 	let (boss, _) = store.create_account(&new_account("boss@e.st"), &[]).await.unwrap();
 	let a = store.create_org(OrgKind::Shared, root, "A Kft.", boss.id, None).await.unwrap();
 	let b = store.create_org(OrgKind::Shared, a.id, "B Kft.", boss.id, None).await.unwrap();
+	// The control: while the chain reaches root, B's anchor membership is read.
+	assert_eq!(store.org_role(boss.id, b.id).await.unwrap(), Some(Role::Owner));
 	h.exec("UPDATE orgs SET parent_id = ? WHERE id = ?", &[json!(b.id), json!(a.id)])
 		.await;
 
-	assert_eq!(store.org_role(boss.id, b.id).await.unwrap(), Some(Role::Owner));
+	assert_eq!(store.org_role(boss.id, b.id).await.unwrap(), None);
 }
 
 /// The root org's `owner_account_id` is `NULL`, so the "other members" count compared
@@ -1559,8 +1565,10 @@ where
 	}
 }
 
-/// All three ancestor walks anchor on `status = 'ACTIVE'`, so a suspended root would strip
-/// every inherited role at once — including the operator authority that is the only way back.
+/// Every ancestor walk (`org_role`, `org_membership_role`, the API key's `member`, and the
+/// `my_orgs`/`member_uids` liveness check) needs `ROOT` reached through `ACTIVE` orgs, so a
+/// suspended root would darken every org at once — including the operator authority that is
+/// the only way back.
 pub async fn the_root_org_cannot_be_suspended<H: Harness>()
 where
 	H::Store: AuthStore + CoreStore,
@@ -1583,6 +1591,304 @@ where
 		.await
 		.unwrap();
 	assert_eq!(store.org_by_id(shared.id).await.unwrap().unwrap().status, OrgStatus::Suspended);
+}
+
+/// A suspended org darkens its whole subtree: no role on a child for a member of the child or
+/// of an ancestor, no live key, nothing listed. A parentless non-root org never reaches `ROOT`.
+pub async fn a_suspended_org_darkens_its_subtree<H: Harness>()
+where
+	H::Store: AuthStore + CoreStore,
+{
+	let h = fresh!(H, "subtree-dark");
+	let store = h.store();
+	let root = store.root_org_id().await.unwrap();
+	let (boss, _) = store.create_account(&new_account("dark-boss@e.st"), &[]).await.unwrap();
+	let (staff, _) = store.create_account(&new_account("dark-staff@e.st"), &[]).await.unwrap();
+	let (kid, _) = store.create_account(&new_account("dark-kid@e.st"), &[]).await.unwrap();
+	store.set_account_status(kid.id, AccountStatus::Active).await.unwrap();
+	let parent = store.create_org(OrgKind::Shared, root, "Anya", boss.id, None).await.unwrap();
+	let child = store
+		.create_org(OrgKind::Shared, parent.id, "Lanya", boss.id, None)
+		.await
+		.unwrap();
+	grant(&h, parent.id, staff.id, "ADMIN").await;
+	grant(&h, child.id, kid.id, "MEMBER").await;
+	store
+		.create_api_key(
+			&NewApiKey {
+				org_id: child.id,
+				account_id: kid.id,
+				name: "CI".to_owned(),
+				prefix: "dddddddd".to_owned(),
+				key_hash: "sha256-hex".to_owned(),
+				scopes: "[\"invoice:read\"]".to_owned(),
+				expires_at: None,
+			},
+			i64::MAX,
+		)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(store.org_role(staff.id, child.id).await.unwrap(), Some(Role::Admin));
+	assert!(store.api_key_by_prefix("dddddddd").await.unwrap().unwrap().member);
+
+	store
+		.update_org(parent.id, None, Patch::Undefined, Some(OrgStatus::Suspended))
+		.await
+		.unwrap();
+	for who in [staff.id, kid.id] {
+		assert_eq!(store.org_role(who, child.id).await.unwrap(), None, "{who}");
+		assert_eq!(store.org_membership_role(who, child.uid.as_str()).await.unwrap(), None);
+		let facts = store.my_orgs(who, 1000).await.unwrap();
+		assert!(facts.iter().all(|f| f.uid != child.uid && f.uid != parent.uid), "{who}");
+	}
+	let reached = store.member_uids(staff.id, None, None, 100).await.unwrap();
+	assert_eq!(reached, vec![staff.uid.clone()], "only staff's own personal org is left");
+	let key = store.api_key_by_prefix("dddddddd").await.unwrap().unwrap();
+	assert!(!key.member, "a key below a suspended org is dark");
+	assert_eq!(key.org_status.as_str(), "ACTIVE", "and still answers through its own org");
+
+	h.exec(
+		"INSERT INTO orgs (uid, parent_id, kind, name, created_at)
+			VALUES ('org_orphan', NULL, 'SHARED', 'Orphan Kft.', 0)",
+		&[],
+	)
+	.await;
+	let orphan = h.scalar_i64("SELECT id FROM orgs WHERE uid = 'org_orphan'", &[]).await;
+	grant(&h, orphan, kid.id, "OWNER").await;
+	assert_eq!(store.org_role(kid.id, orphan).await.unwrap(), None, "parentless is not ROOT");
+}
+
+/// A membership with `inherits = false` keeps its rank on its own org; `true` passes it down.
+/// `join_membership`'s `None` keeps the stored flag.
+pub async fn a_non_inheriting_membership_stays_on_its_own_org<H: Harness>()
+where
+	H::Store: AuthStore + CoreStore,
+{
+	let h = fresh!(H, "inherits");
+	let store = h.store();
+	let root = store.root_org_id().await.unwrap();
+	let (boss, _) = store.create_account(&new_account("inh-boss@e.st"), &[]).await.unwrap();
+	let (teacher, _) = store.create_account(&new_account("inh-teacher@e.st"), &[]).await.unwrap();
+	let parent = store.create_org(OrgKind::Shared, root, "School", boss.id, None).await.unwrap();
+	let child = store
+		.create_org(OrgKind::Shared, parent.id, "Class", boss.id, None)
+		.await
+		.unwrap();
+	let (pupil, _) = store.create_account(&new_account("inh-pupil@e.st"), &[]).await.unwrap();
+	grant(&h, parent.id, teacher.id, "MEMBER").await;
+	grant(&h, child.id, pupil.id, "MEMBER").await;
+
+	assert!(
+		store
+			.set_app_role(parent.id, teacher.id, Some("teacher"), Role::Admin, false)
+			.await
+			.unwrap()
+	);
+	assert_eq!(store.org_role(teacher.id, parent.id).await.unwrap(), Some(Role::Admin));
+	assert_eq!(store.org_role(teacher.id, child.id).await.unwrap(), None);
+	assert_eq!(store.org_membership_role(teacher.id, child.uid.as_str()).await.unwrap(), None);
+	let facts = store.my_orgs(teacher.id, 1000).await.unwrap();
+	assert!(facts.iter().all(|f| f.uid != child.uid), "the switcher agrees with org_role");
+	let reached = store.member_uids(teacher.id, None, None, 100).await.unwrap();
+	assert!(!reached.contains(&pupil.uid), "member_uids stops at the parent too");
+
+	let at = Timestamp::now();
+	assert!(
+		store
+			.join_membership(parent.id, teacher.id, Role::Admin, None, None, at)
+			.await
+			.unwrap()
+	);
+	assert_eq!(store.org_role(teacher.id, child.id).await.unwrap(), None, "None keeps the flag");
+
+	assert!(
+		store
+			.join_membership(parent.id, teacher.id, Role::Admin, Some(None), Some(true), at)
+			.await
+			.unwrap()
+	);
+	assert_eq!(store.org_role(teacher.id, child.id).await.unwrap(), Some(Role::Admin));
+	assert!(
+		store
+			.my_orgs(teacher.id, 1000)
+			.await
+			.unwrap()
+			.iter()
+			.any(|f| f.uid == child.uid)
+	);
+	let reached = store.member_uids(teacher.id, None, None, 100).await.unwrap();
+	assert!(reached.contains(&pupil.uid));
+}
+
+/// `org_reach_role` is the role a grant on the org may pass down: inheriting rows only, the
+/// org's own included, on a live walk.
+pub async fn org_reach_role_counts_only_inheriting_rows<H: Harness>()
+where
+	H::Store: AuthStore + CoreStore,
+{
+	let h = fresh!(H, "reach-role");
+	let store = h.store();
+	let root = store.root_org_id().await.unwrap();
+	let (boss, _) = store.create_account(&new_account("rr-boss@e.st"), &[]).await.unwrap();
+	let (tutor, _) = store.create_account(&new_account("rr-tutor@e.st"), &[]).await.unwrap();
+	let (dean, _) = store.create_account(&new_account("rr-dean@e.st"), &[]).await.unwrap();
+	let top = store.create_org(OrgKind::Shared, root, "Top", boss.id, None).await.unwrap();
+	let school = store
+		.create_org(OrgKind::Shared, top.id, "School", boss.id, None)
+		.await
+		.unwrap();
+	grant(&h, school.id, tutor.id, "MEMBER").await;
+	assert!(
+		store
+			.set_app_role(school.id, tutor.id, Some("tutor"), Role::Admin, false)
+			.await
+			.unwrap()
+	);
+	grant(&h, top.id, dean.id, "ADMIN").await;
+
+	assert_eq!(store.org_role(tutor.id, school.id).await.unwrap(), Some(Role::Admin));
+	assert_eq!(store.org_reach_role(tutor.id, school.id).await.unwrap(), None);
+	assert_eq!(store.org_reach_role(dean.id, school.id).await.unwrap(), Some(Role::Admin));
+	h.exec("UPDATE orgs SET status = 'SUSPENDED' WHERE id = ?", &[json!(top.id)])
+		.await;
+	assert_eq!(store.org_reach_role(dean.id, school.id).await.unwrap(), None);
+}
+
+/// `my_orgs` (multi-start `live_orgs`) and `org_role` (anchored `reach`) are two
+/// spellings of one rule: an org is listed exactly when it has a role.
+pub async fn my_orgs_agrees_with_org_role<H: Harness>()
+where
+	H::Store: AuthStore + CoreStore,
+{
+	let h = fresh!(H, "my-orgs-agree");
+	let store = h.store();
+	let root = store.root_org_id().await.unwrap();
+	let (boss, _) = store.create_account(&new_account("ag-boss@e.st"), &[]).await.unwrap();
+	let (tutor, _) = store.create_account(&new_account("ag-tutor@e.st"), &[]).await.unwrap();
+	let (head, _) = store.create_account(&new_account("ag-head@e.st"), &[]).await.unwrap();
+	let p = store.create_org(OrgKind::Shared, root, "P", boss.id, None).await.unwrap();
+	let c = store.create_org(OrgKind::Shared, p.id, "C", boss.id, None).await.unwrap();
+	h.exec(
+		"INSERT INTO orgs (uid, parent_id, kind, name, created_at)
+			VALUES ('org_agree_x', NULL, 'SHARED', 'X', 0)",
+		&[],
+	)
+	.await;
+	let x = h.scalar_i64("SELECT id FROM orgs WHERE uid = 'org_agree_x'", &[]).await;
+	grant(&h, p.id, tutor.id, "MEMBER").await;
+	assert!(
+		store
+			.set_app_role(p.id, tutor.id, Some("tutor"), Role::Admin, false)
+			.await
+			.unwrap()
+	);
+	grant(&h, p.id, head.id, "ADMIN").await;
+	grant(&h, x, head.id, "OWNER").await;
+
+	let accounts = [boss.id, tutor.id, head.id];
+	let orgs = [(p.id, p.uid.clone()), (c.id, c.uid.clone())];
+	agree(store, "live", &accounts, &orgs).await;
+	assert_eq!(store.org_role(tutor.id, c.id).await.unwrap(), None, "non-inheriting stops at P");
+	assert_eq!(store.org_role(head.id, c.id).await.unwrap(), Some(Role::Admin));
+	assert_eq!(store.org_role(head.id, x).await.unwrap(), None, "parentless is not ROOT");
+
+	h.exec("UPDATE orgs SET status = 'SUSPENDED' WHERE id = ?", &[json!(p.id)])
+		.await;
+	agree(store, "suspended", &accounts, &orgs).await;
+	assert_eq!(store.org_role(head.id, c.id).await.unwrap(), None);
+}
+
+/// `org_depth` counts parent steps whatever the status; a parentless or unknown org is `0`.
+pub async fn org_depth_counts_parent_steps<H: Harness>()
+where
+	H::Store: AuthStore + CoreStore,
+{
+	let h = fresh!(H, "org-depth");
+	let store = h.store();
+	let root = store.root_org_id().await.unwrap();
+	let (boss, _) = store.create_account(&new_account("od-boss@e.st"), &[]).await.unwrap();
+	let p = store.create_org(OrgKind::Shared, root, "P", boss.id, None).await.unwrap();
+	let c = store.create_org(OrgKind::Shared, p.id, "C", boss.id, None).await.unwrap();
+	h.exec("UPDATE orgs SET status = 'SUSPENDED' WHERE id = ?", &[json!(p.id)])
+		.await;
+	assert_eq!(store.org_depth(root).await.unwrap(), 0);
+	assert_eq!(store.org_depth(c.id).await.unwrap(), 2);
+	assert_eq!(store.org_depth(i64::MAX).await.unwrap(), 0);
+}
+
+/// For each account: `my_orgs` lists each of `orgs` exactly when `org_role` is `Some`, and never
+/// the parentless `org_agree_x`.
+async fn agree<S: AuthStore + CoreStore>(
+	store: &S,
+	label: &str,
+	accounts: &[i64],
+	orgs: &[(i64, mintworks_core::ids::OrgId)],
+) {
+	for &acc in accounts {
+		let listed = store.my_orgs(acc, 1000).await.unwrap();
+		for (id, uid) in orgs {
+			let role = store.org_role(acc, *id).await.unwrap();
+			let shown = listed.iter().any(|f| &f.uid == uid);
+			assert_eq!(shown, role.is_some(), "{label}: account {acc} on {uid}");
+		}
+		assert!(listed.iter().all(|f| f.uid.as_str() != "org_agree_x"), "{label}");
+	}
+}
+
+/// `is_root_admin` reads the same row `org_role` does: a root ADMIN is an operator whatever its
+/// `inherits` (the service never writes `false` on root, `Auth::grant_inherits`).
+pub async fn is_root_admin_agrees_with_org_role_on_root<H: Harness>()
+where
+	H::Store: AuthStore + CoreStore,
+{
+	let h = fresh!(H, "root-admin-inherits");
+	let store = h.store();
+	let root = store.root_org_id().await.unwrap();
+	let (op, _) = store.create_account(&new_account("ri-op@e.st"), &[]).await.unwrap();
+	grant(&h, root, op.id, "MEMBER").await;
+	assert!(!store.account_by_id(op.id).await.unwrap().unwrap().is_root_admin);
+	for inherits in [false, true] {
+		assert!(store.set_app_role(root, op.id, None, Role::Admin, inherits).await.unwrap());
+		assert_eq!(store.org_role(op.id, root).await.unwrap(), Some(Role::Admin));
+		assert!(store.account_by_id(op.id).await.unwrap().unwrap().is_root_admin, "{inherits}");
+		let tok = store.account_for_token(op.uid.as_str()).await.unwrap().unwrap();
+		assert!(tok.is_root_admin, "{inherits}");
+	}
+}
+
+/// The new owner's row drops a non-inheriting label: OWNER rows cannot be relabelled later, so a
+/// stuck `inherits = false` would keep the owner out of its own org's children for good.
+pub async fn ownership_transfer_makes_the_new_owner_inherit<H: Harness>()
+where
+	H::Store: AuthStore + CoreStore,
+{
+	let h = fresh!(H, "transfer-inherits");
+	let store = h.store();
+	let root = store.root_org_id().await.unwrap();
+	let (boss, _) = store.create_account(&new_account("ti-boss@e.st"), &[]).await.unwrap();
+	let (heir, _) = store.create_account(&new_account("ti-heir@e.st"), &[]).await.unwrap();
+	let parent = store
+		.create_org_as(OrgKind::Shared, root, "School", boss.id, None, Some("principal"))
+		.await
+		.unwrap();
+	let child = store
+		.create_org(OrgKind::Shared, parent.id, "Class", boss.id, None)
+		.await
+		.unwrap();
+	grant(&h, parent.id, heir.id, "MEMBER").await;
+	assert!(
+		store
+			.set_app_role(parent.id, heir.id, Some("teacher"), Role::Admin, false)
+			.await
+			.unwrap()
+	);
+	assert_eq!(store.org_role(heir.id, child.id).await.unwrap(), None);
+
+	assert!(store.transfer_org_ownership(parent.id, boss.id, heir.id).await.unwrap());
+	assert_eq!(store.org_role(heir.id, child.id).await.unwrap(), Some(Role::Owner));
+	let labelled = "SELECT COUNT(*) FROM memberships WHERE org_id = ? AND app_role IS NOT NULL";
+	assert_eq!(h.scalar_i64(labelled, &[json!(parent.id)]).await, 0, "the old owner's label goes");
 }
 
 /// `idx_org_root` makes `kind = 'ROOT'` single-row; `parent_id IS NULL` is not constrained by

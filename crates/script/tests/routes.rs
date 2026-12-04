@@ -356,6 +356,11 @@ async fn seed(store: &SqliteStore, consented: bool) {
 /// A real access token for the seeded account, minted against the app's own signing key — the
 /// middleware verifies it exactly as it verifies a browser's.
 async fn token(app: &App, org: &str) -> String {
+	token_with(app, org, Some(mintworks_core::types::Timestamp::now().0), None).await
+}
+
+/// [`token`] with its `auth_at` and `imp` claims chosen: a stale or an impersonation token.
+async fn token_with(app: &App, org: &str, auth_at: Option<i64>, imp: Option<&str>) -> String {
 	let key = app
 		.secrets
 		.get_or_create(mintworks_core::auth_mw::JWT_SECRET_KEY, 32)
@@ -367,9 +372,9 @@ async fn token(app: &App, org: &str) -> String {
 		rol: Some("OWNER".to_owned()),
 		opr: false,
 		ep: 0,
-		auth_at: Some(mintworks_core::types::Timestamp::now().0),
+		auth_at,
 		ses: None,
-		imp: None,
+		imp: imp.map(str::to_owned),
 		typ: None,
 		iat: 0,
 		exp: i64::from(u32::MAX),
@@ -450,6 +455,58 @@ async fn a_public_route_needs_no_token_and_a_gated_one_does() {
 	let (status, body) = call(&router, "GET", "/api/sudo", Some(&tok), None).await;
 	assert_eq!(status, StatusCode::OK, "{body}");
 	assert_eq!(body["actor"], "system");
+}
+
+/// `ctx.require_step_up()` is the step-up a route owes before `sys::escalate`, which a `System`
+/// ctx would otherwise pass unchecked; `ctx.impersonated()` survives the escalation.
+#[tokio::test]
+async fn require_step_up_refuses_stale_and_impersonation_tokens_before_escalating() {
+	const CTX_SRC: &str = r#"
+pub async fn main(app) {
+	app.get("/api/who", who).auth("optional").tier("public");
+	app.post("/api/guarded", guarded);
+}
+
+pub async fn who(ctx, req) {
+	#{ actor: ctx.actor(), impersonated: ctx.impersonated() }
+}
+
+pub async fn guarded(ctx, req) {
+	ctx.require_step_up().await?;
+	let sys = sys::escalate(ctx)?;
+	#{ actor: sys.actor(), impersonated: sys.impersonated() }
+}
+"#;
+	let (_db, app, router, _store) =
+		serve_src("ctx-stepup", mintworks_auth::routes::consent_gate(), true, CTX_SRC, false).await;
+
+	let (status, body) = call(&router, "GET", "/api/who", None, None).await;
+	assert_eq!((status, body["actor"].as_str()), (StatusCode::OK, Some("public")), "{body}");
+	assert_eq!(body["impersonated"], false);
+
+	let tok = token(&app, ORG_A).await;
+	let (status, body) = call(&router, "POST", "/api/guarded", Some(&tok), None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(
+		(body["actor"].as_str(), &body["impersonated"]),
+		(Some("system"), &Json::Bool(false))
+	);
+
+	let stale = Some(mintworks_core::types::Timestamp::now().0 - 24 * 3600);
+	let tok = token_with(&app, ORG_A, stale, None).await;
+	let (status, body) = call(&router, "POST", "/api/guarded", Some(&tok), None).await;
+	assert_eq!((status, err_code(&body)), (StatusCode::UNAUTHORIZED, "E-AUTH-STEPUP"), "{body}");
+
+	let tok = token_with(&app, ORG_A, None, Some(ACCOUNT)).await;
+	let (status, body) = call(&router, "GET", "/api/who", Some(&tok), None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!((body["actor"].as_str(), &body["impersonated"]), (Some("user"), &Json::Bool(true)));
+	let (status, body) = call(&router, "POST", "/api/guarded", Some(&tok), None).await;
+	assert_eq!(
+		(status, err_code(&body)),
+		(StatusCode::FORBIDDEN, "E-AUTH-STEPUP-IMPOSSIBLE"),
+		"{body}"
+	);
 }
 
 /// `put_seller` is framework-only: `on_init` may call it, a request handler may not — not even
@@ -698,6 +755,383 @@ pub async fn status_escalated(ctx, req) {
 		let (status, body) = call(&router, "GET", path, Some(&tok), None).await;
 		assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
 		assert_eq!(err_code(&body), "E-AUTH-FORBIDDEN", "{path}");
+	}
+}
+
+/// A job enqueued from a request runs escalated but confined to the enqueuer's org, so its
+/// handler cannot `sys::in_org` elsewhere; an anonymous request has no org to confine it to.
+#[tokio::test]
+async fn a_request_enqueued_job_runs_confined_and_an_anonymous_enqueue_is_forbidden() {
+	const CONFINE: &str = r#"
+pub async fn main(app) {
+	app.table("marks", #{ cols: #{ outcome: "TEXT NOT NULL" } });
+	app.job("CONFINED", confined);
+	app.get("/api/enqueue", enqueue);
+	app.get("/api/enqueue-public", enqueue).public().tier("public");
+	app.get("/api/marks", marks);
+}
+
+pub async fn enqueue(ctx, req) {
+	jobs::enqueue(ctx, "CONFINED", #{}, #{}).await?;
+	#{ ok: true }
+}
+
+pub async fn marks(ctx, req) {
+	#{ items: db::query(ctx, "SELECT outcome FROM marks", []).await? }
+}
+
+pub async fn confined(ctx, payload) {
+	match sys::in_org(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D").await {
+		Err(e) if e.code() == "E-AUTH-FORBIDDEN" => {
+			db::exec(ctx, "INSERT INTO marks (outcome) VALUES ('CNF')", []).await?;
+		}
+		Err(e) => return Err(err::app(500, "E-APP-LEAK", `in_org: ${e.code()}`)),
+		Ok(octx) => {
+			db::exec(octx, "INSERT INTO marks (outcome) VALUES ('LEAK')", []).await?;
+		}
+	}
+}
+"#;
+	let (_db, app, router, store) =
+		serve_src("jobs-confined", mintworks_auth::routes::consent_gate(), true, CONFINE, false)
+			.await;
+	let (status, body) = call(&router, "GET", "/api/enqueue-public", None, None).await;
+	assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+	assert_eq!(err_code(&body), "E-AUTH-FORBIDDEN");
+
+	let tok = token(&app, ORG_A).await;
+	let (status, body) = call(&router, "GET", "/api/enqueue", Some(&tok), None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	let confined: String = sqlx::query_scalar(
+		"SELECT o.uid FROM jobs j JOIN orgs o ON o.id = j.confined_org_id WHERE j.kind = 'CONFINED'",
+	)
+	.fetch_one(store.read_pool())
+	.await
+	.unwrap();
+	assert_eq!(confined, ORG_A, "the job row is not confined to ORG_A");
+
+	// The default workers run it; the marker reads `CNF` only once `in_org` refused.
+	let mut marks = serde_json::Value::Null;
+	for _ in 0..100 {
+		(_, marks) = call(&router, "GET", "/api/marks", Some(&tok), None).await;
+		if marks["items"].as_array().is_some_and(|a| !a.is_empty()) {
+			break;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+	}
+	assert_eq!(marks["items"], json!([{ "outcome": "CNF" }]), "the confined job escaped ORG_A");
+}
+
+/// The runner seeds an `app.every` chain itself; a script-queued copy would carry a request's
+/// payload into a chain that re-enqueues forever.
+#[tokio::test]
+async fn jobs_enqueue_refuses_a_periodic_kind() {
+	const SRC: &str = r#"
+pub async fn main(app) {
+	app.every("TICK", 3600, tick);
+	app.get("/api/enqueue", enqueue);
+}
+
+pub async fn enqueue(ctx, req) {
+	jobs::enqueue(ctx, "TICK", #{}, #{}).await?;
+	#{ ok: true }
+}
+
+pub async fn tick(ctx, payload) {}
+"#;
+	let (_db, app, router, store) =
+		serve_src("jobs-periodic", mintworks_auth::routes::consent_gate(), true, SRC, false).await;
+	let tok = token(&app, ORG_A).await;
+	let (status, body) = call(&router, "GET", "/api/enqueue", Some(&tok), None).await;
+	assert_eq!(
+		(status, err_code(&body)),
+		(StatusCode::INTERNAL_SERVER_ERROR, "E-SCRIPT-RUNTIME"),
+		"{body}"
+	);
+	// Not a total: the boot-seeded chain runs and reschedules, so it holds one row or two.
+	let confined: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM jobs WHERE kind = 'TICK' AND confined_org_id IS NOT NULL",
+	)
+	.fetch_one(store.read_pool())
+	.await
+	.unwrap();
+	assert_eq!(confined, 0);
+}
+
+/// An impersonation session acts as its target: a job it queued would outlive the session.
+#[tokio::test]
+async fn jobs_enqueue_refuses_an_impersonation_session() {
+	const SRC: &str = r#"
+pub async fn main(app) {
+	app.job("WORK", work);
+	app.get("/api/enqueue", enqueue);
+}
+
+pub async fn enqueue(ctx, req) {
+	jobs::enqueue(ctx, "WORK", #{}, #{}).await?;
+	#{ ok: true }
+}
+
+pub async fn work(ctx, payload) {}
+"#;
+	let (_db, app, router, store) =
+		serve_src("jobs-impersonated", mintworks_auth::routes::consent_gate(), true, SRC, false)
+			.await;
+	let tok = token_with(&app, ORG_A, None, Some(ACCOUNT)).await;
+	let (status, body) = call(&router, "GET", "/api/enqueue", Some(&tok), None).await;
+	assert_eq!((status, err_code(&body)), (StatusCode::FORBIDDEN, "E-AUTH-FORBIDDEN"), "{body}");
+	let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE kind = 'WORK'")
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(jobs, 0);
+}
+
+/// Runs one `CONFINED` job, set up by `seed` and confined to the org `org_sql` selects (bound to
+/// `ORG_A`) for `on_behalf_of`, until it records an error: `(err_code, status)`. A seeded
+/// `key_job` API key is recorded as the key that queued it.
+async fn confined_job_outcome(
+	name: &str,
+	seed: &str,
+	org_sql: &str,
+	on_behalf_of: Option<&str>,
+) -> (Option<String>, String) {
+	const SRC: &str = r#"
+pub async fn main(app) {
+	app.job("CONFINED", confined);
+}
+
+pub async fn confined(ctx, payload) {}
+"#;
+	let (_db, _app, _router, store) =
+		serve_src(name, mintworks_auth::routes::consent_gate(), true, SRC, false).await;
+	let pool = store.write_pool();
+	for stmt in seed.split(';').filter(|s| !s.trim().is_empty()) {
+		sqlx::query(sqlx::AssertSqlSafe(
+			stmt.replace("{ORG_A}", ORG_A).replace("{ACCOUNT}", ACCOUNT),
+		))
+		.execute(pool)
+		.await
+		.unwrap();
+	}
+	sqlx::query(sqlx::AssertSqlSafe(format!(
+		"INSERT INTO jobs (kind, run_at, created_at, confined_org_id, on_behalf_of, via_key_id)
+		 VALUES ('CONFINED', 0, 0, ({org_sql}), (SELECT id FROM accounts WHERE uid = ?),
+		   (SELECT id FROM api_keys WHERE uid = 'key_job'))"
+	)))
+	.bind(ORG_A)
+	.bind(on_behalf_of)
+	.execute(pool)
+	.await
+	.unwrap();
+	wait_job(store.read_pool(), "CONFINED").await
+}
+
+/// Polls the `kind` job until an attempt finished: `(err_code, status)`.
+async fn wait_job(pool: &sqlx::SqlitePool, kind: &str) -> (Option<String>, String) {
+	for _ in 0..100 {
+		let row: Option<(Option<String>, String)> =
+			sqlx::query_as("SELECT err_code, status FROM jobs WHERE kind = ?")
+				.bind(kind)
+				.fetch_optional(pool)
+				.await
+				.unwrap();
+		if let Some(row) = row.filter(|r| r.0.is_some() || r.1 == "DONE") {
+			return row;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+	}
+	panic!("{kind} never finished an attempt");
+}
+
+/// The `key_job` API key on `{ORG_A}` for `{ACCOUNT}`.
+const KEY_JOB: &str =
+	"INSERT INTO api_keys (uid, org_id, account_id, name, prefix, key_hash, created_at)
+	 SELECT 'key_job', o.id, a.id, 'k', 'jobjobjo', '', 0
+	 FROM orgs o, accounts a WHERE o.uid = '{ORG_A}' AND a.uid = '{ACCOUNT}'";
+
+/// The control for the gate below: a live org and a current member run the job.
+#[tokio::test]
+async fn a_confined_job_of_a_member_runs() {
+	let (err, status) = confined_job_outcome(
+		"jobs-member-runs",
+		"",
+		"SELECT id FROM orgs WHERE uid = ?",
+		Some(ACCOUNT),
+	)
+	.await;
+	assert_eq!((err, status.as_str()), (None, "DONE"));
+}
+
+/// A confined job of a suspended org fails at once: suspension is terminal for it.
+#[tokio::test]
+async fn a_confined_job_does_not_run_in_a_suspended_org() {
+	let (err, status) = confined_job_outcome(
+		"jobs-suspended",
+		"UPDATE orgs SET status = 'SUSPENDED' WHERE uid = '{ORG_A}'",
+		"SELECT id FROM orgs WHERE uid = ?",
+		None,
+	)
+	.await;
+	assert_eq!((err.as_deref(), status.as_str()), (Some("E-AUTH-FORBIDDEN"), "FAILED"));
+}
+
+/// The gate read only the org's own status: a child of a suspended parent ran its jobs.
+#[tokio::test]
+async fn a_confined_job_fails_under_a_suspended_ancestor() {
+	let (err, status) = confined_job_outcome(
+		"jobs-suspended-parent",
+		"INSERT INTO orgs (uid, parent_id, kind, name, created_at)
+		   VALUES ('org_child', (SELECT id FROM orgs WHERE uid = '{ORG_A}'), 'SHARED', 'Child', 0);
+		 UPDATE orgs SET status = 'SUSPENDED' WHERE uid = '{ORG_A}'",
+		"SELECT id FROM orgs WHERE uid = 'org_child' AND ? IS NOT NULL",
+		None,
+	)
+	.await;
+	assert_eq!((err.as_deref(), status.as_str()), (Some("E-AUTH-FORBIDDEN"), "FAILED"));
+}
+
+/// A gone org never comes back, so its job fails at once rather than spending its retries.
+#[tokio::test]
+async fn a_confined_job_of_a_gone_org_fails_terminally() {
+	let (err, status) =
+		confined_job_outcome("jobs-gone-org", "", "SELECT 999999 WHERE ? IS NOT NULL", None).await;
+	assert_eq!((err.as_deref(), status.as_str()), (Some("E-AUTH-FORBIDDEN"), "FAILED"));
+}
+
+/// The job acts for its enqueuer: once they are no longer a member it must not run for them.
+#[tokio::test]
+async fn a_confined_job_of_a_removed_member_fails_without_running() {
+	let (err, status) = confined_job_outcome(
+		"jobs-removed-member",
+		"DELETE FROM memberships WHERE account_id = (SELECT id FROM accounts WHERE uid = '{ACCOUNT}')",
+		"SELECT id FROM orgs WHERE uid = ?",
+		Some(ACCOUNT),
+	)
+	.await;
+	assert_eq!((err.as_deref(), status.as_str()), (Some("E-AUTH-FORBIDDEN"), "FAILED"));
+}
+
+/// A job queued by an API key ran on after the key was revoked.
+#[tokio::test]
+async fn a_confined_job_of_a_revoked_key_fails_without_running() {
+	for (name, revoke, want) in [
+		("jobs-live-key", "", (None, "DONE")),
+		(
+			"jobs-revoked-key",
+			"; UPDATE api_keys SET revoked_at = 1",
+			(Some("E-AUTH-FORBIDDEN"), "FAILED"),
+		),
+		(
+			"jobs-foreign-key",
+			"; INSERT INTO orgs (uid, parent_id, kind, name, created_at)
+			   VALUES ('org_other', (SELECT id FROM orgs WHERE kind = 'ROOT'), 'SHARED', 'O', 0);
+			 UPDATE api_keys SET org_id = (SELECT id FROM orgs WHERE uid = 'org_other')",
+			(Some("E-AUTH-FORBIDDEN"), "FAILED"),
+		),
+	] {
+		let (err, status) = confined_job_outcome(
+			name,
+			&format!("{KEY_JOB}{revoke}"),
+			"SELECT id FROM orgs WHERE uid = ?",
+			Some(ACCOUNT),
+		)
+		.await;
+		assert_eq!((err.as_deref(), status.as_str()), want, "{name}");
+	}
+}
+
+/// A confined job's ctx carried no key, so a job it queued escaped the key's revocation.
+#[tokio::test]
+async fn a_job_queued_by_a_key_confined_job_dies_with_the_key() {
+	const SRC: &str = r#"
+pub async fn main(app) {
+	app.job("CONFINED", confined);
+	app.job("SECOND", second);
+}
+
+pub async fn confined(ctx, payload) {
+	jobs::enqueue(ctx, "SECOND", #{}, #{ run_at: 4102444800 }).await?;
+}
+
+pub async fn second(ctx, payload) {}
+"#;
+	let (_db, _app, _router, store) =
+		serve_src("jobs-key-chain", mintworks_auth::routes::consent_gate(), true, SRC, false).await;
+	let pool = store.write_pool();
+	sqlx::query(sqlx::AssertSqlSafe(
+		KEY_JOB.replace("{ORG_A}", ORG_A).replace("{ACCOUNT}", ACCOUNT),
+	))
+	.execute(pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO jobs (kind, run_at, created_at, confined_org_id, on_behalf_of, via_key_id)
+		 VALUES ('CONFINED', 0, 0, (SELECT id FROM orgs WHERE uid = ?1),
+		   (SELECT id FROM accounts WHERE uid = ?2), (SELECT id FROM api_keys WHERE uid = 'key_job'))",
+	)
+	.bind(ORG_A)
+	.bind(ACCOUNT)
+	.execute(pool)
+	.await
+	.unwrap();
+	assert_eq!(wait_job(store.read_pool(), "CONFINED").await, (None, "DONE".to_owned()));
+	sqlx::query(
+		"UPDATE api_keys SET revoked_at = 1; UPDATE jobs SET run_at = 0 WHERE kind = 'SECOND'",
+	)
+	.execute(pool)
+	.await
+	.unwrap();
+	let (err, st) = wait_job(store.read_pool(), "SECOND").await;
+	assert_eq!((err.as_deref(), st.as_str()), (Some("E-AUTH-FORBIDDEN"), "FAILED"));
+}
+
+/// An optional route degrades to anonymous when the token's account is stale, rather than
+/// answering an error the route never promised.
+#[tokio::test]
+async fn an_optional_route_treats_a_stale_epoch_token_as_anonymous() {
+	const SRC: &str = r#"
+pub async fn main(app) {
+	app.get("/api/who", who).auth("optional").tier("public");
+}
+
+pub async fn who(ctx, req) {
+	#{ actor: ctx.actor() }
+}
+"#;
+	let (_db, app, router, store) =
+		serve_src("optional-stale", mintworks_auth::routes::consent_gate(), true, SRC, false).await;
+	sqlx::query("UPDATE accounts SET token_epoch = 1 WHERE uid = ?")
+		.bind(ACCOUNT)
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	let tok = token(&app, ORG_A).await;
+	let (status, body) = call(&router, "GET", "/api/who", Some(&tok), None).await;
+	assert_eq!((status, body["actor"].as_str()), (StatusCode::OK, Some("public")), "{body}");
+}
+
+/// An optional route drops a token that owes consent, but only under a gate: `RouteGate::none()`
+/// publishes no documents, so nothing is owed and every user would otherwise turn anonymous.
+#[tokio::test]
+async fn an_optional_route_drops_unconsented_tokens_only_when_gated() {
+	const SRC: &str = r#"
+pub async fn main(app) {
+	app.get("/api/who", who).auth("optional").tier("public");
+}
+
+pub async fn who(ctx, req) {
+	#{ actor: ctx.actor() }
+}
+"#;
+	for (name, gate, want) in [
+		("optional-gated", mintworks_auth::routes::consent_gate(), "public"),
+		("optional-ungated", RouteGate::none(), "user"),
+	] {
+		let (_db, app, router, _store) = serve_src(name, gate, false, SRC, false).await;
+		let tok = token(&app, ORG_A).await;
+		let (status, body) = call(&router, "GET", "/api/who", Some(&tok), None).await;
+		assert_eq!((status, body["actor"].as_str()), (StatusCode::OK, Some(want)), "{name} {body}");
 	}
 }
 
@@ -2364,6 +2798,91 @@ pub async fn init(ctx) {
 	.await
 	.unwrap();
 	assert_eq!(org.as_deref(), Some(ORG_B), "ORG_B did not run after ORG_A failed");
+}
+
+#[tokio::test]
+async fn a_bad_member_role_declaration_fails_the_install() {
+	for (name, body) in [
+		("member-role-one-arg", r#"app.member_role("tutor");"#),
+		("member-role-four-args", r#"app.member_role("tutor", "ADMIN", #{}, 1);"#),
+		("member-role-int-rank", r#"app.member_role("tutor", 1);"#),
+		("member-role-int-inherit", r#"app.member_role("tutor", "ADMIN", #{ inherit: 1 });"#),
+		("member-role-unknown-key", r#"app.member_role("tutor", "ADMIN", #{ inherits: false });"#),
+	] {
+		let src = format!("pub async fn main(app) {{ {body} }}");
+		let (_db, builder, _store) =
+			install(name, mintworks_auth::routes::consent_gate(), true, &src, true).await;
+		let Err(e) = builder else {
+			panic!("{name} installed");
+		};
+		assert!(e.to_string().contains("member_role"), "{name}: {e}");
+	}
+}
+
+/// `app.member_role` lets the rank reach a child org by default; `#{inherit: false}` stops it
+/// at the org the role was set on. Set through `auth::set_member_role`, so the declared flag is
+/// what reaches `memberships.inherits`.
+#[tokio::test]
+async fn an_app_role_rank_reaches_a_child_org_unless_declared_not_to() {
+	const CHILD: &str = "org_01JCZ5X8K9N7QW3M6R2T4V8Y0H";
+	for (role, reaches) in [("teacher", true), ("tutor", false)] {
+		let src = format!(
+			r#"
+pub async fn main(app) {{
+	app.member_role("teacher", "ADMIN");
+	app.member_role("tutor", "ADMIN", #{{ inherit: false }});
+	app.get("/api/admin", admin).role("org:admin");
+	app.on_init(init);
+}}
+
+pub async fn init(ctx) {{
+	auth::set_member_role(ctx, #{{ org: "{ORG_A}", account: "{ACCOUNT}", appRole: "{role}" }}).await?;
+}}
+
+pub async fn admin(ctx, req) {{
+	#{{ ok: true }}
+}}
+"#
+		);
+		let (_db, builder, store) = install(
+			&format!("inherit-{role}"),
+			mintworks_auth::routes::consent_gate(),
+			true,
+			&src,
+			false,
+		)
+		.await;
+		let pool = store.write_pool();
+		// The seeded OWNER row is not settable: make it a plain MEMBER, and hang CHILD under ORG_A.
+		sqlx::query(
+			"UPDATE memberships SET role = 'MEMBER' WHERE org_id = (SELECT id FROM orgs WHERE uid = ?)",
+		)
+		.bind(ORG_A)
+		.execute(pool)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO orgs (uid, parent_id, kind, name, owner_account_id, created_at)
+			 VALUES (?, (SELECT id FROM orgs WHERE uid = ?), 'SHARED', 'C', 1, 0)",
+		)
+		.bind(CHILD)
+		.bind(ORG_A)
+		.execute(pool)
+		.await
+		.unwrap();
+		let (app, router) = builder.unwrap().into_service().await.unwrap();
+		let tok = token(&app, CHILD).await;
+		let (status, json) = call(&router, "GET", "/api/admin", Some(&tok), None).await;
+		if reaches {
+			assert_eq!(status, StatusCode::OK, "{role}: {json}");
+		} else {
+			assert_eq!(
+				(status, err_code(&json)),
+				(StatusCode::FORBIDDEN, "E-AUTH-FORBIDDEN"),
+				"{role}"
+			);
+		}
+	}
 }
 
 // vim: ts=4

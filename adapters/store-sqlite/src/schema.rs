@@ -19,7 +19,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`] — or, for a change the `create` pass has no DDL for, a one-time
 /// data migration there. No block below [`OLDEST_UPGRADABLE`] survives.
-pub const VERSION: i64 = 60;
+pub const VERSION: i64 = 61;
 
 /// The oldest version this build upgrades from. Every database in the wild is v12 or newer, so
 /// the blocks below it are deleted, not kept as history. Raise this and delete the blocks below
@@ -149,7 +149,12 @@ CREATE TABLE jobs (
 	-- during a rolling deploy flipped a live sibling's `RUNNING` rows back to `PENDING` and both
 	-- processes ran the same handler.
 	claimed_at	INTEGER,
-	result		TEXT				-- a handler's output, read back by dedup_key
+	result		TEXT,				-- a handler's output, read back by dedup_key
+	-- The enqueuer's confinement (`JobOrigin`); non-NULL `confined_org_id` is the confined flag.
+	-- Nullable, no FK.
+	confined_org_id	INTEGER,
+	on_behalf_of	INTEGER,				-- the account a confined job acts for
+	via_key_id	INTEGER				-- the API key that queued it, re-checked at run time
 );
 
 -- `(run_at, id)`, not `(run_at)`: the latter cannot serve `ORDER BY run_at, id`, so the planner
@@ -289,6 +294,8 @@ CREATE TABLE memberships (
 	accepted_at	INTEGER,
 	-- An `app.member_role` name; direct only, never inherited. `role` stays the rank.
 	app_role	TEXT,
+	-- Whether `role` reaches descendant orgs. 0 only for a non-inheriting app role.
+	inherits	INTEGER NOT NULL DEFAULT 1,
 	created_at	INTEGER NOT NULL,
 	PRIMARY KEY (org_id, account_id)
 ) WITHOUT ROWID;

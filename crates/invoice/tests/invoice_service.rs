@@ -4108,12 +4108,14 @@ async fn suspending_an_org_withdraws_the_authority_it_delegates() {
 		.await
 		.unwrap();
 
-	// The direct membership survives; the inherited one does not.
-	invoices.sync_services(&as_user(3), &[]).await.unwrap();
-	assert_eq!(
-		invoices.sync_services(&as_user(2), &[]).await.unwrap_err().parts().1,
-		"E-AUTH-FORBIDDEN"
-	);
+	// A suspended ancestor darkens its whole subtree: the direct membership goes too.
+	for account in [3, 2] {
+		assert_eq!(
+			invoices.sync_services(&as_user(account), &[]).await.unwrap_err().parts().1,
+			"E-AUTH-FORBIDDEN",
+			"account {account}"
+		);
+	}
 }
 
 /// The one-line draft the tests above share.

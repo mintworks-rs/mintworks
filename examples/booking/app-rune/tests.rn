@@ -202,17 +202,25 @@ pub async fn a_note_the_draft_refuses_rolls_the_checkout_back() {
 }
 
 /// Every `booking` query is scoped by `db::org` and the escalated ctx keeps `org_id`, so another
-/// org's booking is absent rather than forbidden — a 403 would confirm it exists.
+/// org's booking is absent rather than forbidden — a 403 would confirm it exists — and another
+/// org's checkout cannot claim it.
 #[test]
 pub async fn another_orgs_bookings_are_invisible() {
 	let s = test::session()?;
 	default_party(`${s.token}`).await?;
+	default_party(`${s.tokenB}`).await?;
 	new_booking(`${s.token}`, "CONSULT", "2026-09-10", 1000000).await?;
-	let issued = checkout_as(`${s.token}`, "TRANSFER").await?;
 
 	let listed = test::request("GET", "/api/bookings", Some(`${s.tokenB}`), ()).await?;
 	assert_eq!(listed.status, 200);
 	assert_eq!(listed.body.items.len(), 0);
+	assert_eq!(checkout_as(`${s.tokenB}`, "TRANSFER").await?.status, 204);
+	let mine = test::request("GET", "/api/bookings", Some(`${s.token}`), ()).await?;
+	assert_eq!(mine.body.items.len(), 1);
+	assert_eq!(mine.body.items[0].invoiceUid, ());
+
+	let issued = checkout_as(`${s.token}`, "TRANSFER").await?;
+	assert_eq!(issued.status, 200);
 
 	let seen = test::request("DELETE", `/api/invoices/${issued.body.uid}`, Some(`${s.tokenB}`), ()).await?;
 	assert_eq!(seen.status, 404);

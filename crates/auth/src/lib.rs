@@ -54,8 +54,8 @@ pub use oauth::{
 	ProviderKind, STATE_COOKIE as OAUTH_STATE_COOKIE, Verified,
 };
 pub use org::{
-	AccountRoles, InviteCodeOpts, MemberBody, MemberRoles, OrgDetail, OrgPatch, OrgSummary,
-	SwitchResponse,
+	AccountRoles, InviteCodeOpts, MemberBody, MemberRole, MemberRoles, OrgDetail, OrgPatch,
+	OrgSummary, SwitchResponse,
 };
 pub use pow::{Challenge, Proof};
 // `LoginBody`/`Status` would collide with `token::LoginBody` and read as something else at the

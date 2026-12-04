@@ -304,7 +304,13 @@ pub async fn gate(req: Request, next: Next) -> Response {
 	}
 }
 
-async fn outstanding(app: &App, claims: &Claims) -> ClResult<Vec<LegalKind>> {
+/// The documents `claims`' account still owes a consent for; empty when it owes none. What
+/// [`gate`] refuses on, and what an optional script route drops the token on.
+///
+/// # Errors
+/// `E-AUTH-TOKEN` for a stale `token_epoch` or an unknown account, the unusable-account error
+/// of `login::ensure_usable`, and the store's.
+pub async fn outstanding(app: &App, claims: &Claims) -> ClResult<Vec<LegalKind>> {
 	let store = routes::store(app)?;
 	let account = login::account_from_claims(store.as_ref(), claims).await?;
 	crate::token::consents_required(app, store.as_ref(), &account).await

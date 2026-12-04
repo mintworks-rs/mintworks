@@ -39,6 +39,11 @@ pub enum OrgStatus {
 	Suspended,
 }
 
+/// The org tree's depth cap, in rows of an ancestor walk (the anchor included): a recursive CTE
+/// over a `parent_id` cycle would spin. Every adapter's walk stops here, so an org deeper than
+/// this reaches no `ROOT` and nobody's role; `create_org_in` refuses to build one.
+pub const MAX_ORG_DEPTH: i64 = 16;
+
 /// `memberships.role`. Defined in `mintworks-core` because [`mintworks_core::store::CoreStore`]
 /// returns it from the per-request ancestor walk, and re-exported here so
 /// `mintworks_auth::store::Role` keeps resolving.
@@ -538,7 +543,7 @@ pub trait AuthStore: Send + Sync + 'static {
 	}
 
 	/// [`AuthStore::create_org`] with the owner membership's `app_role` set in the same
-	/// transaction, so the creator's label never lags the org.
+	/// transaction, so the creator's label never lags the org. The `OWNER` row always inherits.
 	#[allow(clippy::too_many_arguments)]
 	async fn create_org_as(
 		&self,
@@ -635,29 +640,34 @@ pub trait AuthStore: Send + Sync + 'static {
 	/// `false` if the row exists and is the `OWNER`'s: the precondition lives in the statement
 	/// because the service's own check reads the reader pool, where a concurrent
 	/// `transfer_org_ownership` is invisible. Inserting a new `OWNER` row is unaffected.
+	/// An inserted row always inherits and no cap applies: a grant of reach goes through `Auth`.
 	async fn put_membership(&self, org_id: i64, account_id: i64, role: Role) -> ClResult<bool>;
 
 	/// An invite's redemption in one upsert: a new row is inserted accepted at `at`; an existing
-	/// one takes `role`, takes `app_role` only when it is `Some`, and keeps an earlier
-	/// `accepted_at`. `false` when the row is the `OWNER`'s, as [`AuthStore::put_membership`].
+	/// one takes `role`, takes `app_role` and `inherits` only when each is `Some`, and keeps an
+	/// earlier `accepted_at`. A new row with `inherits: None` inherits. `false` when the row is
+	/// the `OWNER`'s, as [`AuthStore::put_membership`].
 	async fn join_membership(
 		&self,
 		org_id: i64,
 		account_id: i64,
 		role: Role,
 		app_role: Option<Option<&str>>,
+		inherits: Option<bool>,
 		at: Timestamp,
 	) -> ClResult<bool>;
 
-	/// Sets `app_role` and `role` together on an existing membership, in one `UPDATE`. `false`
-	/// if there is no such row, or it is the `OWNER`'s — the same in-statement precondition
-	/// [`AuthStore::put_membership`] carries. `put_membership` leaves `app_role` alone.
+	/// Sets `app_role`, `role` and `inherits` together on an existing membership, in one
+	/// `UPDATE`. `false` if there is no such row, or it is the `OWNER`'s — the same in-statement
+	/// precondition [`AuthStore::put_membership`] carries. `put_membership` leaves `app_role`
+	/// alone. `inherits` is whether `role` reaches descendant orgs; a plain rank passes `true`.
 	async fn set_app_role(
 		&self,
 		org_id: i64,
 		account_id: i64,
 		app_role: Option<&str>,
 		role: Role,
+		inherits: bool,
 	) -> ClResult<bool>;
 
 	/// `false` if there was no such membership, or it is the `OWNER`'s — the statement carries
@@ -680,15 +690,21 @@ pub trait AuthStore: Send + Sync + 'static {
 	async fn members(&self, org_id: i64, limit: i64) -> ClResult<Vec<Member>>;
 
 	/// Every accepted direct membership of `account_id`, plus every descendant of an org where
-	/// it holds `ADMIN` or above, in one recursive query. `ROOT` is never expanded; the walk
-	/// down carries only `ACTIVE` orgs and stops at `MAX_ORG_DEPTH`, the ancestor walk's cycle
-	/// guard. More than `cap` orgs is [`too_many`], never a truncated list.
+	/// it holds an inheriting `ADMIN` or above, in one recursive query. A membership counts only
+	/// on an org whose ancestor walk reaches `ROOT` through `ACTIVE` orgs, as `org_role`'s does.
+	/// `ROOT` is never expanded; the walk down carries only `ACTIVE` orgs and stops at
+	/// `MAX_ORG_DEPTH`, the ancestor walk's cycle guard. More than `cap` orgs is [`too_many`],
+	/// never a truncated list.
 	async fn my_orgs(&self, account_id: i64, cap: i64) -> ClResult<Vec<OrgFact>>;
 
+	/// How many parent steps lie above `org_id`, whatever their status, counted over at most
+	/// [`MAX_ORG_DEPTH`] rows: `0` for a parentless or unknown org.
+	async fn org_depth(&self, org_id: i64) -> ClResult<i64>;
+
 	/// The distinct accepted members of every org `account_id` administers effectively — its
-	/// direct `ADMIN`/`OWNER` orgs (not `ROOT`) and their descendants — filtered by the
-	/// member's direct `app_role` and its direct rank at least `min_rank`. Past `cap`:
-	/// [`too_many`].
+	/// direct `ADMIN`/`OWNER` orgs (not `ROOT`, live as in [`AuthStore::my_orgs`]) and, when that
+	/// membership `inherits`, their descendants — filtered by the member's direct `app_role` and
+	/// its direct rank at least `min_rank`. Past `cap`: [`too_many`].
 	async fn member_uids(
 		&self,
 		account_id: i64,

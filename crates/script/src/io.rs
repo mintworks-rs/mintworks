@@ -53,7 +53,8 @@ pub struct IoProfile {
 	pub env: bool,
 	/// `sys::escalate`. Gated like the other three and for the same reason: an org-level script
 	/// that could re-actor its ctx as `Actor::System` would be no boundary at all.
-	/// Also `jobs::` (an enqueued job runs as System) and `email::` (mail to any address).
+	/// Also `jobs::` (a job queued from a request runs escalated, confined to that org) and
+	/// `email::` (mail to any address).
 	pub sys: bool,
 	/// Every `fs` path resolves under this root. `None` with `fs: true` refuses to build — a
 	/// profile with no root would confine nothing, which is worse than one that fails to load.

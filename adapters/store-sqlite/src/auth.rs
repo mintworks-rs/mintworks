@@ -7,7 +7,7 @@
 //! every query binds primitives and every framework row is built by hand in the `*_row`
 //! helpers below. See `util.rs` for the conversion vocabulary.
 
-use crate::core::MAX_ORG_DEPTH;
+use crate::core::{MAX_ORG_DEPTH, ancestors, live_orgs};
 use async_trait::async_trait;
 // The *same* function `gdpr::rescale` looks these keys back up with, not a second copy.
 use mintworks_auth::gdpr::camel;
@@ -41,7 +41,12 @@ use crate::{
 const IS_ROOT_ADMIN: &str = "EXISTS (SELECT 1 FROM memberships m \
 	   WHERE m.account_id = accounts.id \
 	     AND m.org_id = (SELECT id FROM orgs WHERE kind = 'ROOT') \
-	     AND m.role IN ('ADMIN', 'OWNER') AND m.accepted_at IS NOT NULL) AS is_root_admin";
+	     AND m.role IN ('ADMIN', 'OWNER') AND m.accepted_at IS NOT NULL) \
+	   AS is_root_admin";
+
+/// [`live_orgs`]' start set for `my_orgs`/`member_uids`: every org `?1` has accepted.
+const MEMBER_ORGS: &str =
+	"SELECT org_id FROM memberships WHERE account_id = ?1 AND accepted_at IS NOT NULL";
 
 fn account_row(row: &SqliteRow) -> ClResult<Account> {
 	Ok(Account {
@@ -852,11 +857,20 @@ impl AuthStore for SqliteStore {
 			return Ok(false);
 		}
 
-		// Demoted to `ADMIN`, not removed: an owner handing the organisation over is still a
-		// member of it, and `remove_member` is the separate decision.
-		for (account_id, role) in [(from, "ADMIN"), (to, "OWNER")] {
-			sqlx::query("UPDATE memberships SET role = ? WHERE org_id = ? AND account_id = ?")
-				.bind(role)
+		// Demoted to `ADMIN`, not removed: `remove_member` is the separate decision. Both labels
+		// go, as neither still names its row's rank; an OWNER row is never relabelled.
+		for (account_id, sql) in [
+			(
+				from,
+				"UPDATE memberships SET role = 'ADMIN', app_role = NULL WHERE org_id = ? AND account_id = ?",
+			),
+			(
+				to,
+				"UPDATE memberships SET role = 'OWNER', app_role = NULL, inherits = 1 \
+				 WHERE org_id = ? AND account_id = ?",
+			),
+		] {
+			sqlx::query(sql)
 				.bind(org_id)
 				.bind(account_id)
 				.execute(&mut *tx.lock().await?)
@@ -1092,14 +1106,17 @@ impl AuthStore for SqliteStore {
 		account_id: i64,
 		role: Role,
 		app_role: Option<Option<&str>>,
+		inherits: Option<bool>,
 		at: Timestamp,
 	) -> ClResult<bool> {
 		// `role <> 'OWNER'` in the statement, for the same reason `put_membership` carries it.
 		let res = sqlx::query(
-			"INSERT INTO memberships (org_id, account_id, role, app_role, accepted_at, created_at)
-			 VALUES (?1, ?2, ?3, ?4, ?6, ?6)
+			"INSERT INTO memberships (org_id, account_id, role, app_role, inherits, accepted_at,
+			   created_at)
+			 VALUES (?1, ?2, ?3, ?4, COALESCE(?7, 1), ?6, ?6)
 			 ON CONFLICT (org_id, account_id) DO UPDATE SET role = excluded.role,
 			   app_role = CASE WHEN ?5 THEN excluded.app_role ELSE memberships.app_role END,
+			   inherits = COALESCE(?7, memberships.inherits),
 			   accepted_at = COALESCE(memberships.accepted_at, excluded.accepted_at)
 			   WHERE memberships.role <> 'OWNER'",
 		)
@@ -1109,6 +1126,7 @@ impl AuthStore for SqliteStore {
 		.bind(app_role.flatten())
 		.bind(app_role.is_some())
 		.bind(at.0)
+		.bind(inherits)
 		.execute(&mut *self.conn().await?)
 		.await
 		.db()?;
@@ -1121,14 +1139,16 @@ impl AuthStore for SqliteStore {
 		account_id: i64,
 		app_role: Option<&str>,
 		role: Role,
+		inherits: bool,
 	) -> ClResult<bool> {
 		// `role <> 'OWNER'` in the statement, for the same reason `put_membership` carries it.
 		let res = sqlx::query(
-			"UPDATE memberships SET app_role = ?, role = ?
+			"UPDATE memberships SET app_role = ?, role = ?, inherits = ?
 			 WHERE org_id = ? AND account_id = ? AND role <> 'OWNER'",
 		)
 		.bind(app_role)
 		.bind(role.as_str())
+		.bind(inherits)
 		.bind(org_id)
 		.bind(account_id)
 		.execute(&mut *self.conn().await?)
@@ -1168,17 +1188,31 @@ impl AuthStore for SqliteStore {
 		.all(member_row)
 	}
 
+	async fn org_depth(&self, org_id: i64) -> ClResult<i64> {
+		sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+			"{} SELECT COALESCE(MAX(depth), 0) FROM anc",
+			ancestors("id = ?", false, false)
+		)))
+		.bind(org_id)
+		.fetch_one(&mut *self.reader().await?)
+		.await
+		.db()
+	}
+
 	async fn my_orgs(&self, account_id: i64, cap: i64) -> ClResult<Vec<OrgFact>> {
 		// Down the tree, so a `depth` column bounds it rather than `core::ancestors`' row `LIMIT`,
 		// which would silently truncate a wide tree.
 		let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-			"WITH RECURSIVE d(id, lvl, depth) AS (
-			         SELECT m.org_id, CASE m.role WHEN 'OWNER' THEN 3 WHEN 'ADMIN' THEN 2 ELSE 1 END, 0
+			"{},
+			 d(id, lvl, inh, depth) AS (
+			         SELECT m.org_id, CASE m.role WHEN 'OWNER' THEN 3 WHEN 'ADMIN' THEN 2 ELSE 1 END,
+			                m.inherits, 0
 			           FROM memberships m WHERE m.account_id = ?1 AND m.accepted_at IS NOT NULL
+			            AND m.org_id IN (SELECT id FROM live)
 			   UNION ALL
-			         SELECT c.id, d.lvl, d.depth + 1
+			         SELECT c.id, d.lvl, d.inh, d.depth + 1
 			           FROM d JOIN orgs p ON p.id = d.id JOIN orgs c ON c.parent_id = d.id
-			          WHERE d.lvl >= 2 AND p.kind != 'ROOT' AND p.status = 'ACTIVE'
+			          WHERE d.lvl >= 2 AND d.inh AND p.kind != 'ROOT'
 			            AND c.status = 'ACTIVE' AND d.depth < {}
 			 )
 			 SELECT o.uid AS uid, o.kind AS kind, o.name AS name, p.uid AS parent_uid,
@@ -1190,6 +1224,7 @@ impl AuthStore for SqliteStore {
 			   LEFT JOIN memberships m
 			          ON m.org_id = o.id AND m.account_id = ?1 AND m.accepted_at IS NOT NULL
 			  GROUP BY o.id, p.uid, m.app_role ORDER BY o.created_at, o.id LIMIT ?2",
+			live_orgs(MEMBER_ORGS),
 			MAX_ORG_DEPTH - 1
 		)))
 		.bind(account_id)
@@ -1216,20 +1251,22 @@ impl AuthStore for SqliteStore {
 			_ => 1,
 		};
 		let uids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-			"WITH RECURSIVE d(id, depth) AS (
-			         SELECT o.id, 0 FROM memberships m JOIN orgs o ON o.id = m.org_id
+			"{},
+			 d(id, inh, depth) AS (
+			         SELECT o.id, m.inherits, 0 FROM memberships m JOIN orgs o ON o.id = m.org_id
 			          WHERE m.account_id = ?1 AND m.accepted_at IS NOT NULL
 			            AND m.role IN ('OWNER', 'ADMIN') AND o.kind != 'ROOT'
-			            AND o.status = 'ACTIVE'
+			            AND o.id IN (SELECT id FROM live)
 			   UNION ALL
-			         SELECT c.id, d.depth + 1 FROM orgs c JOIN d ON c.parent_id = d.id
-			          WHERE c.status = 'ACTIVE' AND d.depth < {}
+			         SELECT c.id, d.inh, d.depth + 1 FROM orgs c JOIN d ON c.parent_id = d.id
+			          WHERE d.inh AND c.status = 'ACTIVE' AND d.depth < {}
 			 )
 			 SELECT DISTINCT a.uid FROM d
 			   JOIN memberships m ON m.org_id = d.id JOIN accounts a ON a.id = m.account_id
 			  WHERE m.accepted_at IS NOT NULL AND (?2 IS NULL OR m.app_role = ?2)
 			    AND CASE m.role WHEN 'OWNER' THEN 3 WHEN 'ADMIN' THEN 2 ELSE 1 END >= ?3
 			  ORDER BY a.uid LIMIT ?4",
+			live_orgs(MEMBER_ORGS),
 			MAX_ORG_DEPTH - 1
 		)))
 		.bind(account_id)

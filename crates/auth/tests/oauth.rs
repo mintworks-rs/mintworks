@@ -318,6 +318,7 @@ fn ctx_for(account: &mintworks_auth::store::Account) -> Ctx {
 		on_behalf_of: None,
 		escalated: false,
 		impersonated: false,
+		via_key_id: None,
 	}
 }
 

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ClResult;
 use crate::ids::{AccountId, ApiKeyId, BlobId};
-use crate::job::Job;
+use crate::job::{Job, JobOrigin};
 use crate::types::Timestamp;
 
 /// One `audit_logs` row, exactly the columns the insert binds. `at` is stamped by
@@ -83,6 +83,19 @@ pub struct ApiKey {
 	/// An **accepted** membership on the key's org **or any ancestor of it** links the key's
 	/// account to it, at the read.
 	pub member: bool,
+}
+
+impl ApiKey {
+	/// Whether the key may act at `now`: unrevoked, unexpired, its account and org `ACTIVE`, and
+	/// its account still a member.
+	#[must_use]
+	pub fn usable(&self, now: Timestamp) -> bool {
+		self.revoked_at.is_none()
+			&& self.expires_at.is_none_or(|at| at > now)
+			&& self.account_status == "ACTIVE"
+			&& self.org_status == "ACTIVE"
+			&& self.member
+	}
 }
 
 /// API key input; the plaintext key never reaches the store.
@@ -260,20 +273,24 @@ pub trait CoreStore: Send + Sync + 'static {
 	// ---- jobs ----------------------------------------------------------------------
 
 	/// Queue a job. The new row's id, or `None` when `dedup_key` is already taken — a
-	/// collision is a no-op. A `None` key means no deduplication at all.
+	/// collision is a no-op. A `None` key means no deduplication at all. `origin` is stored
+	/// as `confined_org_id`/`on_behalf_of`/`via_key_id` and handed back on [`Job::origin`] by `job_claim`.
 	async fn job_enqueue(
 		&self,
 		kind: &str,
 		payload: &str,
 		dedup_key: Option<&str>,
 		run_at: Timestamp,
+		origin: Option<&JobOrigin>,
 	) -> ClResult<Option<i64>>;
 
-	/// Whether a job of this kind is still able to run (`PENDING` or `RUNNING`). `besides`
-	/// excludes one row — the reschedule path asks while its own job is still `RUNNING`.
+	/// Whether an unconfined job of this kind is still able to run (`PENDING` or `RUNNING`).
+	/// `besides` excludes one row — the reschedule path asks while its own job is still `RUNNING`.
+	/// A confined row never counts: it does not carry a periodic or `seed_next` chain.
 	async fn job_has_live(&self, kind: &str, besides: Option<i64>) -> ClResult<bool>;
 
-	/// Enqueue `kind` at `run_at` only if no `PENDING` or `RUNNING` row of that kind exists.
+	/// Enqueue `kind` at `run_at` only if no unconfined `PENDING` or `RUNNING` row of that kind
+	/// exists; a confined row of the kind cannot block the seed.
 	/// `Some(id)` when it was inserted, `None` when a live row already held the chain.
 	///
 	/// One statement, not [`Self::job_has_live`] + [`Self::job_enqueue`]: two processes booting
@@ -365,16 +382,28 @@ pub trait CoreStore: Send + Sync + 'static {
 		err_code: Option<&str>,
 	) -> ClResult<u64>;
 
-	/// Move the `FAILED` or `DONE` row holding `dedup_key` back to `PENDING` at `run_at`, with
-	/// `payload` rewritten and its attempt count and recorded failure cleared. Returns how many
-	/// rows moved; a `PENDING` or `RUNNING` row is left alone.
+	/// Move the unconfined `FAILED` or `DONE` row of `kind` holding `dedup_key` back to `PENDING`
+	/// at `run_at`, with `payload` rewritten and its attempt count and recorded failure cleared.
+	/// Returns how many rows moved; a live, confined or other-kind row is left alone — a request
+	/// body may choose the key, and reviving such a row would run it unconfined.
 	///
 	/// This overrides the once-only record a `dedup_key` otherwise is, so **the caller must have
 	/// proved from durable state that the run is needed**. [`crate::job::ensure`] is the way in.
 	/// Do not reach for this to "retry a job".
 	///
 	/// `payload` is re-supplied because `job_complete` blanks it.
-	async fn job_revive(&self, dedup_key: &str, payload: &str, run_at: Timestamp) -> ClResult<u64>;
+	async fn job_revive(
+		&self,
+		dedup_key: &str,
+		kind: &str,
+		payload: &str,
+		run_at: Timestamp,
+	) -> ClResult<u64>;
+
+	/// Whether the unconfined row of `kind` holding `dedup_key` is `PENDING` or `RUNNING`: the
+	/// twin of [`Self::job_revive`]'s filter, so [`crate::job::ensure`] never reads another
+	/// kind's or a confined row as its own live run.
+	async fn job_key_live(&self, dedup_key: &str, kind: &str) -> ClResult<bool>;
 
 	/// Put every `RUNNING` row claimed before `before` back to `PENDING`, except those of
 	/// `skip_kinds`; returns how many. Runs at boot with nothing skipped, then from
@@ -462,6 +491,9 @@ pub trait CoreStore: Send + Sync + 'static {
 	/// unknown — indistinguishable from a wrong hash on purpose.
 	async fn api_key_by_prefix(&self, prefix: &str) -> ClResult<Option<ApiKey>>;
 
+	/// The key with row id `id`, revoked or not; `None` when no such row exists.
+	async fn api_key_by_id(&self, id: i64) -> ClResult<Option<ApiKey>>;
+
 	/// Stamp `last_used_at`. The caller fires it only when the row it already read is stale,
 	/// so a busy key does not write once per request against the single writer connection.
 	async fn touch_api_key(&self, id: i64, at: Timestamp) -> ClResult<()>;
@@ -482,6 +514,11 @@ pub trait CoreStore: Send + Sync + 'static {
 	/// The same ancestor walk keyed by internal id, for [`crate::auth_mw::require_role_on`]
 	/// on a route that already resolved the org.
 	async fn org_role(&self, account_id: i64, org_id: i64) -> ClResult<Option<Role>>;
+
+	/// The role the account would have on a child of `org_id`: [`CoreStore::org_role`]'s walk
+	/// counting only `inherits` rows, the one on `org_id` included. What a grant on `org_id` may
+	/// pass down: a non-inheriting admin cannot hand out reach it lacks.
+	async fn org_reach_role(&self, account_id: i64, org_id: i64) -> ClResult<Option<Role>>;
 
 	/// The root org — the one row with `kind = 'ROOT'`, which
 	/// [`crate::auth_mw::require_operator`] gates on. Never a hardcoded id.

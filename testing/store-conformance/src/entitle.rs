@@ -459,6 +459,34 @@ where
 	assert!(stale(store, kid, Timestamp(110)).await.is_empty());
 }
 
+/// A seat on a class under a suspended school stops qualifying, as `org_role` does, but is not
+/// released: suspension is reversible, a release is not.
+pub async fn a_seat_under_a_suspended_ancestor_does_not_qualify_and_is_kept<H: Harness>()
+where
+	H::Store: EntitleStore + CoreStore,
+{
+	let h = fresh!(H, "entitle-seat-suspended-ancestor");
+	let store = h.store();
+	let (school, _) = seat_org(&h, store.root_org_id().await.unwrap(), "school").await;
+	let (class, _) = seat_org(&h, school, "class").await;
+	let kid = seat_account(&h, "k").await;
+	let other = seat_account(&h, "o").await;
+	seat_join(&h, class, kid).await;
+	seat_join(&h, class, other).await;
+	seat_grant(store, class, "seats", 2).await;
+	let at = Timestamp(100);
+	assert_eq!(store.seat_assign(class, "seats", kid, at).await.unwrap(), SeatOutcome::Inserted);
+	h.exec("UPDATE orgs SET status = 'SUSPENDED' WHERE id = ?", &[json!(school)])
+		.await;
+	assert!(seated(store, class).await.is_empty());
+	let got = store.seat_assign(class, "seats", other, at).await.unwrap();
+	assert_eq!(got, SeatOutcome::NotMember);
+	assert!(stale(store, kid, Timestamp(110)).await.is_empty());
+	assert_eq!(store.seats_of_account(kid).await.unwrap().len(), 1, "not released");
+	h.exec("UPDATE orgs SET status = 'ACTIVE' WHERE id = ?", &[json!(school)]).await;
+	assert_eq!(seated(store, class).await, ["acc_seat_k"]);
+}
+
 pub async fn seats_release_stale_spans_orgs<H: Harness>()
 where
 	H::Store: EntitleStore + CoreStore,

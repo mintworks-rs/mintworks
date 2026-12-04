@@ -156,8 +156,13 @@ impl Fx {
 	/// Runs the `INVOICE_MAIL` job of `uid` as its `attempts`-th try.
 	async fn deliver(&self, uid: &str, attempts: i64) -> Next {
 		let payload = serde_json::json!({ "orgId": ORG, "invoiceId": 0, "mailUid": uid });
-		let job =
-			Job { id: 0, kind: mail::KIND_MAIL.into(), payload: payload.to_string(), attempts };
+		let job = Job {
+			id: 0,
+			kind: mail::KIND_MAIL.into(),
+			payload: payload.to_string(),
+			attempts,
+			origin: None,
+		};
 		mail::deliver(&self.app, &self.store, &job).await.unwrap()
 	}
 

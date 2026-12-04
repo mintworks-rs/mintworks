@@ -211,7 +211,11 @@ async fn a_v48_database_gains_the_comparison_columns() {
 		 ALTER TABLE spend_budgets RENAME TO llm_budgets;
 		 ALTER TABLE spend_budget_windows RENAME TO llm_budget_windows;
 		 ALTER TABLE invoices DROP COLUMN keep_draft;
-		 DROP TABLE oauth_identities;",
+		 DROP TABLE oauth_identities;
+		 ALTER TABLE jobs DROP COLUMN confined_org_id;
+		 ALTER TABLE jobs DROP COLUMN on_behalf_of;
+		 ALTER TABLE jobs DROP COLUMN via_key_id;
+		 ALTER TABLE memberships DROP COLUMN inherits;",
 	)
 	.execute(store.write_pool())
 	.await
@@ -225,6 +229,40 @@ async fn a_v48_database_gains_the_comparison_columns() {
 	store.migrate(&[FRAMEWORK]).await.unwrap();
 
 	assert_eq!(shape(store.read_pool()).await, before);
+}
+
+#[tokio::test]
+async fn a_v60_membership_inherits_after_the_upgrade() {
+	let db = TmpDb::new("v60-inherits");
+	let store = open(&db).await;
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+	sqlx::raw_sql(
+		"ALTER TABLE memberships DROP COLUMN inherits;
+		 ALTER TABLE jobs DROP COLUMN confined_org_id;
+		 ALTER TABLE jobs DROP COLUMN on_behalf_of;
+		 ALTER TABLE jobs DROP COLUMN via_key_id;
+		 INSERT INTO accounts (id, uid, email, created_at) VALUES (900, 'acc_m', 'm@e.st', 0);
+		 INSERT INTO orgs (id, uid, kind, name, owner_account_id, created_at)
+		   VALUES (900, 'org_m', 'SHARED', 'M', 900, 0);
+		 INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
+		   VALUES (900, 900, 'ADMIN', 0, 0);",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	sqlx::query("UPDATE schema_version SET version = 60 WHERE module = ?")
+		.bind(schema::MODULE_NAME)
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+
+	let inherits: i64 = sqlx::query_scalar("SELECT inherits FROM memberships WHERE org_id = 900")
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(inherits, 1, "an existing membership must keep inheriting");
 }
 
 /// Every row a v12 database already holds comes through the upgrade untouched.

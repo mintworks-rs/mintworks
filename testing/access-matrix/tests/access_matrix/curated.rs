@@ -3,7 +3,7 @@
 //! `expect`. This file is the truth.
 
 use axum::http::{HeaderValue, Method};
-use mintworks_auth::store::{AuthStore, NewOauthIdentity, NewWebauthnCredential, OrgKind};
+use mintworks_auth::store::{AuthStore, NewOauthIdentity, NewWebauthnCredential, OrgKind, Role};
 use mintworks_billing::provider::PaymentState;
 use mintworks_billing::store::{BillingStore, NewPayment};
 use mintworks_core::blob::blob_path;
@@ -47,6 +47,14 @@ pub enum O {
 	Qr,
 	/// `qr?`: a session id nobody issued.
 	QrUnknown,
+	/// A fresh accepted `ADMIN` of the root org, keyed by uid, its email for [`B::TargetEmail`].
+	RootAdmin,
+	/// The same, as a plain `MEMBER`.
+	RootMember,
+	/// A fresh accepted, inheriting `ADMIN` of A, keyed by uid, its email for [`B::TargetEmail`].
+	AdminA,
+	/// The root org itself, keyed by uid.
+	RootOrg,
 }
 
 /// What is wrong with an [`O::InvoiceLink`], if anything: only this one fact differs per row.
@@ -72,6 +80,10 @@ pub enum B {
 	/// A consent grant that deserialises, so the request reaches the service rather than dying
 	/// in `Json` extraction (a non-authz 4xx, which `classify` reads as Allow).
 	Consent,
+	/// An `ADMIN` invite, so a root-org grant reaches `guard_root_grant`.
+	AdminInvite,
+	/// `{email}` of the row's object, for `DELETE /api/org/members`.
+	TargetEmail,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -402,7 +414,7 @@ pub const ROWS: &[Row] = &[
 	row("CU-220", "owner_a", "GET /api/app/policy/none", None, ALLOW, ".public() ignores a session"),
 	row("CU-221", "anon", "GET /api/app/policy/optional", None, ALLOW, "optional, no session"),
 	row("CU-222", "owner_a", "GET /api/app/policy/optional", None, ALLOW, "optional, with a session"),
-	row("CU-223", "no_consent", "GET /api/app/policy/optional", None, ALLOW, "optional is not consent-gated"),
+	row("CU-223", "no_consent", "GET /api/app/policy/optional", None, ALLOW, "optional is not consent-gated: the token is dropped, see the actor check"),
 	row("CU-224", "anon", "GET /api/app/policy/required", None, TOKEN, "required"),
 	row("CU-225", "member_a", "GET /api/app/policy/required", None, ALLOW, "required"),
 	row("CU-226", "no_consent", "GET /api/app/policy/required", None, CONSENT, "required is consent-gated"),
@@ -423,6 +435,35 @@ pub const ROWS: &[Row] = &[
 	row("CU-241", "key_a1_all", "POST /api/invoices", None, NOTFOUND, "a key minted on A1 reaches no ancestor, so not the seller it inherits from A (§api-keys)"),
 	row("CU-242", "key_a1_all", "POST /api/invoices/{uid}/issue", new(DraftInvoice, A1), NOTFOUND, "same rule as CU-241"),
 	row("CU-243", "owner_b", "POST /api/payments/manual", new(IssuedInvoice, A), NOTFOUND, "the body's invoiceUid is another org's: lookup is org-scoped (§payments)"),
+	// A root-org ADMIN grant mints an operator: operator plus step-up (`guard_root_grant`).
+	row("CU-244", "root_operator", "POST /api/org/members", None, ALLOW, "an operator with a fresh auth_at grants root ADMIN").body(B::AdminInvite),
+	row("CU-245", "root_operator_stale", "POST /api/org/members", None, STEPUP, "a root ADMIN grant is a step-up action").body(B::AdminInvite),
+	row("CU-246", "root_operator_imp", "POST /api/org/members", None, IMPOSSIBLE, "an impersonation token has no auth_at to refresh").body(B::AdminInvite),
+	row("CU-247", "root_operator", "PATCH /api/org/members/{accountUid}", Some(O::RootAdmin), ALLOW, "re-roling a root ADMIN, fresh"),
+	row("CU-248", "root_operator_stale", "PATCH /api/org/members/{accountUid}", Some(O::RootAdmin), STEPUP, "re-roling a root ADMIN is a step-up action"),
+	row("CU-249", "root_operator_imp", "PATCH /api/org/members/{accountUid}", Some(O::RootAdmin), IMPOSSIBLE, "no auth_at to refresh"),
+	row("CU-250", "root_operator", "DELETE /api/org/members/{accountUid}", Some(O::RootAdmin), ALLOW, "removing a root ADMIN, fresh"),
+	row("CU-251", "root_operator_stale", "DELETE /api/org/members/{accountUid}", Some(O::RootAdmin), STEPUP, "removing a root ADMIN is a step-up action"),
+	row("CU-252", "root_operator_imp", "DELETE /api/org/members/{accountUid}", Some(O::RootAdmin), IMPOSSIBLE, "no auth_at to refresh"),
+	row("CU-253", "root_operator", "DELETE /api/org/members", Some(O::RootAdmin), ALLOW, "removing a root ADMIN by email, fresh").body(B::TargetEmail),
+	row("CU-254", "root_operator_stale", "DELETE /api/org/members", Some(O::RootAdmin), STEPUP, "removing a root ADMIN by email is a step-up action").body(B::TargetEmail),
+	row("CU-255", "root_operator_imp", "DELETE /api/org/members", Some(O::RootAdmin), IMPOSSIBLE, "no auth_at to refresh").body(B::TargetEmail),
+	row("CU-256", "root_operator_stale", "POST /api/org/members", None, STEPUP, "a root MEMBER reads every org: any root grant is step-up"),
+	row("CU-257", "tutor_a", SWITCH, None, NOTFOUND, "a non-inheriting rank stops at A: A1 is not reached").body(B::Switch(A1)),
+	row("CU-258", "tutor_a", "POST /api/orgs/{uid}/members", new(Org, A), NOTFOUND, "the named org is A's child, which a non-inheriting ADMIN does not reach"),
+	row("CU-259", "tutor_a", "GET /api/org/members", None, ALLOW, "the non-inheriting rank holds on A itself"),
+	row("CU-260", "tutor_a", "PATCH /api/org/members/{accountUid}", new(ObjKind::Member, A), ALLOW, "re-roling on A is allowed; the grant cannot inherit (`Auth::grant_inherits`)"),
+	row("CU-261", "root_operator_stale", "DELETE /api/org/members/{accountUid}", Some(O::RootMember), STEPUP, "removing even a root MEMBER is a step-up action"),
+	row("CU-262", "root_operator_stale", "DELETE /api/org/members", Some(O::RootMember), STEPUP, "removing even a root MEMBER by email is a step-up action").body(B::TargetEmail),
+	row("CU-263", "tutor_a", "POST /api/orgs", None, FORBIDDEN, "a new org hangs under active A and inherits its admins: a non-inheriting ADMIN may not found it"),
+	row("CU-264", "tutor_a", "PATCH /api/org/members/{accountUid}", Some(O::AdminA), FORBIDDEN, "an inheriting ADMIN reaches A1, which a non-inheriting ADMIN cannot see (`Auth::guard_reach`)"),
+	row("CU-265", "tutor_a", "DELETE /api/org/members/{accountUid}", Some(O::AdminA), FORBIDDEN, "removing an inheriting ADMIN strips reach the caller lacks"),
+	row("CU-266", "tutor_a", "DELETE /api/org/members", Some(O::AdminA), FORBIDDEN, "removing an inheriting ADMIN by email strips reach the caller lacks").body(B::TargetEmail),
+	row("CU-267", "tutor_a", "DELETE /api/org/members/{accountUid}", new(ObjKind::Member, A), ALLOW, "a plain member of A stays manageable"),
+	// CU-244..246 through the named-org route, which runs the same `guard_root_grant`.
+	row("CU-268", "root_operator", "POST /api/orgs/{uid}/members", Some(O::RootOrg), ALLOW, "an operator with a fresh auth_at grants root ADMIN").body(B::AdminInvite),
+	row("CU-269", "root_operator_stale", "POST /api/orgs/{uid}/members", Some(O::RootOrg), STEPUP, "a root ADMIN grant is a step-up action").body(B::AdminInvite),
+	row("CU-270", "root_operator_imp", "POST /api/orgs/{uid}/members", Some(O::RootOrg), IMPOSSIBLE, "an impersonation token has no auth_at to refresh").body(B::AdminInvite),
 ];
 
 /// What a row's object resolved to.
@@ -434,6 +475,7 @@ struct Target {
 	look_for: String,
 	obj: Option<crate::objects::Obj>,
 	qr_secret: Option<String>,
+	email: Option<String>,
 }
 
 fn unique() -> u32 {
@@ -463,7 +505,7 @@ async fn a1_party(fx: &Fixture) {
 }
 
 fn plain(name: String, key: String) -> Target {
-	Target { name, look_for: key.clone(), key, obj: None, qr_secret: None }
+	Target { name, look_for: key.clone(), key, obj: None, qr_secret: None, email: None }
 }
 
 async fn target(fx: &'static Fixture, o: O, caller: &Subject) -> Target {
@@ -475,6 +517,7 @@ async fn target(fx: &'static Fixture, o: O, caller: &Subject) -> Target {
 			look_for: obj.key.clone(),
 			obj: Some(obj),
 			qr_secret: None,
+			email: None,
 		};
 		match o {
 			O::Canon(k, t) => from(fx.obj(k, t).clone()),
@@ -639,6 +682,21 @@ async fn target(fx: &'static Fixture, o: O, caller: &Subject) -> Target {
 				Target { qr_secret: Some(secret), ..plain("qr".into(), key) }
 			}
 			O::QrUnknown => plain("qr?".into(), "0".repeat(32)),
+			O::RootOrg => plain("root".into(), fx.orgs.root.uid.clone()),
+			O::RootAdmin | O::RootMember | O::AdminA => {
+				let role = if matches!(o, O::RootMember) { Role::Member } else { Role::Admin };
+				let (org, tag) = match o {
+					O::AdminA => (fx.orgs.a.id, "a"),
+					_ => (fx.orgs.root.id, "root"),
+				};
+				let mail =
+					format!("{tag}-{}-{}@matrix.invalid", role.as_str().to_lowercase(), unique());
+				let acct = account(&fx.store, &fx.pwd_hash, &mail).await;
+				fx.store.put_membership(org, acct.id, role).await.unwrap();
+				fx.store.accept_membership(org, acct.id, Timestamp::now()).await.unwrap();
+				let name = format!("{tag} {}", role.as_str());
+				Target { email: Some(mail), ..plain(name, acct.uid.into_string()) }
+			}
 		}
 	})
 	.await
@@ -699,6 +757,8 @@ pub async fn curated() {
 			B::Switch(to) => Some(json!({ "orgUid": fx.orgs.of(to).uid })),
 			B::RefreshWithAccess => Some(json!({ "refreshToken": fx.subject("member_a").bearer })),
 			B::Consent => Some(json!({ "kind": "TOS", "version": "x" })),
+			B::AdminInvite => Some(json!({ "email": "m@matrix.invalid", "role": "ADMIN" })),
+			B::TargetEmail => Some(json!({ "email": t.as_ref().and_then(|t| t.email.clone()) })),
 		};
 		let uri = fill(path, t.as_ref().map(|t| t.key.as_str()));
 		let bearer = s.bearer.as_deref();
@@ -724,8 +784,14 @@ pub async fn curated() {
 		report.check(row.route, row.subject, obj, &exp, &resp, seen);
 	}
 	report.finish();
-	// `.auth("optional")` hands the handler the session when one is present.
-	for (who, actor) in [("anon", "public"), ("owner_a", "user")] {
+	// `.auth("optional")` hands the handler the session when one is present, and a consent-owing
+	// session is no session; a key is exempt from consent.
+	for (who, actor) in [
+		("anon", "public"),
+		("owner_a", "user"),
+		("no_consent", "public"),
+		("key_a_all", "key"),
+	] {
 		let bearer = fx.subject(who).bearer.as_deref();
 		let r = call(&fx.router, req(Method::GET, "/api/app/policy/optional", bearer, None)).await;
 		assert_eq!(r.body.unwrap_or_default()["actor"], actor, "{who} on an optional route");

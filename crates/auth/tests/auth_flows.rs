@@ -31,7 +31,7 @@ use mintworks_auth::store::{
 	OrgKind, OrgStatus, Role,
 };
 use mintworks_auth::store::{LegalKind, NewConsent, NewLegalDoc};
-use mintworks_auth::{pow, register};
+use mintworks_auth::{MemberRole, pow, register};
 use mintworks_core::app::RouterScopeExt;
 use mintworks_core::auth_mw::ClientIp;
 use mintworks_core::ctx::{Actor, Ctx};
@@ -292,6 +292,7 @@ fn ctx_for(account: &mintworks_auth::store::Account) -> Ctx {
 		on_behalf_of: None,
 		escalated: false,
 		impersonated: false,
+		via_key_id: None,
 	}
 }
 
@@ -2291,7 +2292,7 @@ async fn removing_a_member_emits_membership_removed() {
 	store.accept_membership(org.id, admin.id, Timestamp::now()).await.unwrap();
 	for m in [&by_uid, &by_email] {
 		store
-			.join_membership(org.id, m.id, Role::Member, None, Timestamp::now())
+			.join_membership(org.id, m.id, Role::Member, None, None, Timestamp::now())
 			.await
 			.unwrap();
 	}
@@ -7728,7 +7729,12 @@ async fn app_roles_setup(db: &TmpDb) -> (App, SqliteStore) {
 			.user_writable(),
 	];
 	let roles = mintworks_auth::MemberRoles(
-		[("teacher".to_owned(), Role::Admin), ("student".to_owned(), Role::Member)].into(),
+		[
+			("teacher".to_owned(), MemberRole { rank: Role::Admin, inherit: false }),
+			("student".to_owned(), MemberRole { rank: Role::Member, inherit: false }),
+			("dean".to_owned(), MemberRole { rank: Role::Admin, inherit: true }),
+		]
+		.into(),
 	);
 	setup_with(db, AppBuilder::new().settings(KEYS).extension(roles)).await
 }
@@ -8289,12 +8295,18 @@ async fn class_codes_and_app_roles_label_and_filter_members() {
 	let fact = mine.iter().find(|f| f.uid == school).unwrap();
 	assert_eq!((fact.rank, fact.app_role.as_deref()), (Role::Admin, Some("teacher")));
 
-	// A sub-org under a parent the caller administers, labelled; not under one it is outside.
-	let class = auth
+	// A sub-org under a parent the caller administers with reach, labelled; a non-inheriting
+	// admin (the "teacher") is refused, and an outsider reads the parent as absent.
+	let err = auth
 		.create_org_in(&ctx_for(&b), "1A", None, Some(&school), Some("teacher"))
 		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+	let class = auth
+		.create_org_in(&ctx_for(&a), "1A", None, Some(&school), Some("teacher"))
+		.await
 		.unwrap();
-	let mine = auth.my_orgs(&ctx_for(&b)).await.unwrap();
+	let mine = auth.my_orgs(&ctx_for(&a)).await.unwrap();
 	let fact = mine.iter().find(|f| f.uid == class.uid).unwrap();
 	assert_eq!(fact.parent_uid.as_ref(), Some(&school));
 	assert_eq!(fact.app_role.as_deref(), Some("teacher"));
@@ -8303,6 +8315,353 @@ async fn class_codes_and_app_roles_label_and_filter_members() {
 		.await
 		.unwrap_err();
 	assert_eq!(err.parts().1, "E-CORE-NOTFOUND");
+}
+
+/// A same-rank label swap kept the old reach: a non-inheriting label now narrows the row.
+#[tokio::test]
+async fn same_rank_non_inheriting_code_narrows_reach() {
+	use mintworks_auth::InviteCodeOpts;
+	let db = TmpDb::new("same-rank-reach");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let a = account(&store, "a@e.st").await;
+	let b = account(&store, "b@e.st").await;
+	let (school_id, owner) = org(&store, &a, "School").await;
+	let school = org_uid(&store, school_id).await;
+	let class = store
+		.create_org(mintworks_auth::store::OrgKind::Shared, school_id, "1A", a.id, None)
+		.await
+		.unwrap();
+	store.put_membership(school_id, b.id, Role::Admin).await.unwrap();
+	store.accept_membership(school_id, b.id, Timestamp::now()).await.unwrap();
+	assert_eq!(store.org_role(b.id, class.id).await.unwrap(), Some(Role::Admin));
+
+	let teacher = InviteCodeOpts {
+		app_role: Some("teacher".into()),
+		uses_left: Some(1),
+		..Default::default()
+	};
+	let code = auth.create_invite_code(&owner, &school, &teacher).await.unwrap();
+	auth.accept_invite(&ctx_for(&b), &code.code).await.unwrap();
+	assert_eq!(store.org_role(b.id, school_id).await.unwrap(), Some(Role::Admin));
+	assert_eq!(store.org_role(b.id, class.id).await.unwrap(), None);
+}
+
+/// School `p` owned by `a` with child `class`; `t` a non-inheriting `teacher` ADMIN on `p`
+/// and `x` a plain member of it.
+struct TutorTree {
+	a: mintworks_auth::store::Account,
+	t: mintworks_auth::store::Account,
+	x: mintworks_auth::store::Account,
+	p: i64,
+	p_uid: mintworks_core::ids::OrgId,
+	class: i64,
+}
+
+async fn tutor_tree(store: &SqliteStore) -> TutorTree {
+	let a = account(store, "a@e.st").await;
+	let t = account(store, "t@e.st").await;
+	let x = account(store, "x@e.st").await;
+	let (p, _) = org(store, &a, "School").await;
+	let class = store
+		.create_org(mintworks_auth::store::OrgKind::Shared, p, "1A", a.id, None)
+		.await
+		.unwrap()
+		.id;
+	for m in [&t, &x] {
+		store.put_membership(p, m.id, Role::Member).await.unwrap();
+		store.accept_membership(p, m.id, Timestamp::now()).await.unwrap();
+	}
+	assert!(store.set_app_role(p, t.id, Some("teacher"), Role::Admin, false).await.unwrap());
+	assert_eq!(store.org_role(t.id, class).await.unwrap(), None);
+	let p_uid = org_uid(store, p).await;
+	TutorTree { a, t, x, p, p_uid, class }
+}
+
+/// A non-inheriting ADMIN re-roling anyone, itself included, wrote an inheriting ADMIN.
+#[tokio::test]
+async fn non_inheriting_admin_cannot_grant_reach_by_set_member_role() {
+	let db = TmpDb::new("cap-set-role");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let TutorTree { t, x, p, class: c, .. } = tutor_tree(&store).await;
+	let tctx = Ctx { org_id: Some(p), ..ctx_for(&t) };
+	for target in [&t, &x] {
+		auth.set_member_role(&tctx, target.uid.as_str(), Role::Admin).await.unwrap();
+		assert_eq!(store.org_role(target.id, p).await.unwrap(), Some(Role::Admin));
+		assert_eq!(store.org_role(target.id, c).await.unwrap(), None, "{}", target.email);
+	}
+}
+
+#[tokio::test]
+async fn non_inheriting_admin_cannot_grant_reach_by_set_member_app_role() {
+	let db = TmpDb::new("cap-set-app-role");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let TutorTree { t, x, p, p_uid, class: c, .. } = tutor_tree(&store).await;
+	let tctx = Ctx { org_id: Some(p), ..ctx_for(&t) };
+	auth.set_member_app_role(&tctx, &p_uid, &x.uid, "dean").await.unwrap();
+	assert_eq!(store.org_role(x.id, p).await.unwrap(), Some(Role::Admin));
+	assert_eq!(store.org_role(x.id, c).await.unwrap(), None);
+}
+
+/// A non-inheriting ADMIN demoted or removed an inheriting ADMIN, stripping reach over orgs it
+/// cannot see; a plain member stays manageable.
+#[tokio::test]
+async fn non_inheriting_admin_cannot_strip_an_inheriting_admin() {
+	let db = TmpDb::new("cap-strip-reach");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let TutorTree { t, x, p, p_uid, class: c, .. } = tutor_tree(&store).await;
+	let d = account(&store, "d@e.st").await;
+	store.put_membership(p, d.id, Role::Admin).await.unwrap();
+	store.accept_membership(p, d.id, Timestamp::now()).await.unwrap();
+	assert_eq!(store.org_role(d.id, c).await.unwrap(), Some(Role::Admin));
+	let tctx = Ctx { org_id: Some(p), ..ctx_for(&t) };
+	let code = |e: mintworks_core::Error| e.parts().1.to_owned();
+	let du = d.uid.as_str();
+	assert_eq!(
+		code(auth.set_member_role(&tctx, du, Role::Member).await.unwrap_err()),
+		"E-AUTH-FORBIDDEN"
+	);
+	assert_eq!(
+		code(auth.set_member_app_role(&tctx, &p_uid, &d.uid, "student").await.unwrap_err()),
+		"E-AUTH-FORBIDDEN"
+	);
+	assert_eq!(code(auth.remove_member(&tctx, du).await.unwrap_err()), "E-AUTH-FORBIDDEN");
+	assert_eq!(
+		code(auth.remove_member_by_email(&tctx, "d@e.st").await.unwrap_err()),
+		"E-AUTH-FORBIDDEN"
+	);
+	assert_eq!(store.org_role(d.id, c).await.unwrap(), Some(Role::Admin), "untouched");
+
+	auth.set_member_app_role(&tctx, &p_uid, &x.uid, "student").await.unwrap();
+	auth.remove_member(&tctx, x.uid.as_str()).await.unwrap();
+	assert_eq!(store.org_role(x.id, p).await.unwrap(), None);
+}
+
+/// A child inherits its parent's admins, so a non-inheriting admin creating one gained reach.
+#[tokio::test]
+async fn non_inheriting_admin_cannot_create_a_child_org() {
+	let db = TmpDb::new("cap-child-org");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let TutorTree { a, t, p_uid, .. } = tutor_tree(&store).await;
+	let err = auth
+		.create_org_in(&ctx_for(&t), "C", None, Some(&p_uid), None)
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+	auth.create_org_in(&ctx_for(&a), "C", None, Some(&p_uid), None).await.unwrap();
+}
+
+/// Omitting `parent` defaulted it to the active org without the reach check.
+#[tokio::test]
+async fn non_inheriting_admin_cannot_create_a_child_of_the_active_org() {
+	let db = TmpDb::new("cap-child-active");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let TutorTree { t, p, .. } = tutor_tree(&store).await;
+	let tctx = Ctx { org_id: Some(p), ..ctx_for(&t) };
+	let err = auth.create_org_in(&tctx, "C", None, None, None).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+}
+
+/// On root a step-up refusal only for members told an admin which addresses are members.
+#[tokio::test]
+async fn remove_member_by_email_on_root_steps_up_before_the_lookup() {
+	let db = TmpDb::new("root-rm-email");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let root = store.root_org_id().await.unwrap();
+	let (op, y) = (account(&store, "op@e.st").await, account(&store, "y@e.st").await);
+	for (m, role) in [(&op, Role::Owner), (&y, Role::Member)] {
+		store.put_membership(root, m.id, role).await.unwrap();
+		store.accept_membership(root, m.id, Timestamp::now()).await.unwrap();
+	}
+	let ctx = Ctx { org_id: Some(root), ..stale_ctx(&op) };
+	for email in ["nobody@e.st", y.email.as_str()] {
+		let err = auth.remove_member_by_email(&ctx, email).await.unwrap_err();
+		assert_eq!(err.parts(), (StatusCode::UNAUTHORIZED, "E-AUTH-STEPUP"), "{email}");
+	}
+}
+
+/// An invite redeemed with `inherits = true` whoever minted it.
+#[tokio::test]
+async fn non_inheriting_admin_cannot_grant_reach_by_invite() {
+	let db = TmpDb::new("cap-invite");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let TutorTree { t, p, class: c, .. } = tutor_tree(&store).await;
+	let y = account(&store, "y@e.st").await;
+	let tctx = Ctx { org_id: Some(p), ..ctx_for(&t) };
+	auth.add_member(&tctx, &y.email, Role::Admin).await.unwrap();
+	let code = auth.invites(&tctx).await.unwrap()[0].code.clone();
+	auth.accept_invite(&ctx_for(&y), &code).await.unwrap();
+	assert_eq!(store.org_role(y.id, p).await.unwrap(), Some(Role::Admin));
+	assert_eq!(store.org_role(y.id, c).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn non_inheriting_admin_cannot_grant_reach_by_invite_code() {
+	use mintworks_auth::InviteCodeOpts;
+	let db = TmpDb::new("cap-invite-code");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let TutorTree { t, p, p_uid, class: c, .. } = tutor_tree(&store).await;
+	let y = account(&store, "y@e.st").await;
+	let opts = InviteCodeOpts { role: Some(Role::Admin), uses_left: Some(1), ..Default::default() };
+	let code = auth.create_invite_code(&ctx_for(&t), &p_uid, &opts).await.unwrap();
+	auth.accept_invite(&ctx_for(&y), &code.code).await.unwrap();
+	assert_eq!(store.org_role(y.id, p).await.unwrap(), Some(Role::Admin));
+	assert_eq!(store.org_role(y.id, c).await.unwrap(), None);
+}
+
+/// A key is bound to its own org, so its holder's inheriting reach does not pass to a grant.
+#[tokio::test]
+async fn a_key_grant_does_not_inherit() {
+	let db = TmpDb::new("cap-key");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let TutorTree { a, p, class: c, .. } = tutor_tree(&store).await;
+	let y = account(&store, "y@e.st").await;
+	let key =
+		Ctx { actor: Actor::Key { account_id: a.id, key_id: 0 }, org_id: Some(p), ..ctx_for(&a) };
+	auth.add_member(&key, &y.email, Role::Admin).await.unwrap();
+	let code = auth.invites(&key).await.unwrap()[0].code.clone();
+	auth.accept_invite(&ctx_for(&y), &code).await.unwrap();
+	assert_eq!(store.org_role(y.id, p).await.unwrap(), Some(Role::Admin));
+	assert_eq!(store.org_role(y.id, c).await.unwrap(), None);
+}
+
+/// The ancestor walk stops at `MAX_ORG_DEPTH` rows, so an org below it would reach nobody.
+#[tokio::test]
+async fn create_org_in_refuses_a_parent_at_the_depth_limit() {
+	let db = TmpDb::new("org-depth");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let (a, b) = (account(&store, "a@e.st").await, account(&store, "b@e.st").await);
+	let mut chain = vec![store.root_org_id().await.unwrap()];
+	for i in 1..=15 {
+		let parent = chain[i - 1];
+		let o = store.create_org(OrgKind::Shared, parent, "L", b.id, None).await.unwrap();
+		chain.push(o.id);
+	}
+	for &o in &chain[14..] {
+		store.put_membership(o, a.id, Role::Admin).await.unwrap();
+		store.accept_membership(o, a.id, Timestamp::now()).await.unwrap();
+	}
+	let (d14, d15) = (org_uid(&store, chain[14]).await, org_uid(&store, chain[15]).await);
+	auth.create_org_in(&ctx_for(&a), "ok", None, Some(&d14), None).await.unwrap();
+	let err = auth
+		.create_org_in(&ctx_for(&a), "deep", None, Some(&d15), None)
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().0, StatusCode::CONFLICT);
+}
+
+/// A non-inheriting root ADMIN passed `require_operator` yet read `is_root_admin = false`: a
+/// root-org membership always inherits, so every definition of operator reads the same row.
+#[tokio::test]
+async fn a_non_inheriting_app_role_on_root_still_inherits() {
+	let db = TmpDb::new("root-app-role");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let root = store.root_org_id().await.unwrap();
+	let root_uid = org_uid(&store, root).await;
+	let (op, y) = (account(&store, "op@e.st").await, account(&store, "y@e.st").await);
+	for (m, role) in [(&op, Role::Owner), (&y, Role::Member)] {
+		store.put_membership(root, m.id, role).await.unwrap();
+		store.accept_membership(root, m.id, Timestamp::now()).await.unwrap();
+	}
+	auth.set_member_app_role(&ctx_for(&op), &root_uid, &y.uid, "teacher")
+		.await
+		.unwrap();
+	let inherits: bool =
+		sqlx::query_scalar("SELECT inherits FROM memberships WHERE org_id = ? AND account_id = ?")
+			.bind(root)
+			.bind(y.id)
+			.fetch_one(store.read_pool())
+			.await
+			.unwrap();
+	assert!(inherits);
+	assert_eq!(store.org_role(y.id, root).await.unwrap(), Some(Role::Admin));
+	assert!(store.account_by_id(y.id).await.unwrap().unwrap().is_root_admin);
+	assert!(store.account_for_token(y.uid.as_str()).await.unwrap().unwrap().is_root_admin);
+}
+
+/// The control: an inheriting admin's grants still reach the child.
+#[tokio::test]
+async fn an_inheriting_admins_grants_reach_the_child() {
+	use mintworks_auth::InviteCodeOpts;
+	let db = TmpDb::new("cap-control");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let TutorTree { a: owner, x, p, p_uid, class: c, .. } = tutor_tree(&store).await;
+	let y = account(&store, "y@e.st").await;
+	let actx = Ctx { org_id: Some(p), ..ctx_for(&owner) };
+	auth.set_member_role(&actx, x.uid.as_str(), Role::Admin).await.unwrap();
+	assert_eq!(store.org_role(x.id, c).await.unwrap(), Some(Role::Admin));
+	let opts = InviteCodeOpts { role: Some(Role::Admin), uses_left: Some(1), ..Default::default() };
+	let code = auth.create_invite_code(&actx, &p_uid, &opts).await.unwrap();
+	auth.accept_invite(&ctx_for(&y), &code.code).await.unwrap();
+	assert_eq!(store.org_role(y.id, c).await.unwrap(), Some(Role::Admin));
+}
+
+/// Same-rank redemption dropped a non-inheriting label outright instead of applying it.
+#[tokio::test]
+async fn same_rank_member_redeeming_a_student_code_gets_the_label() {
+	use mintworks_auth::InviteCodeOpts;
+	let db = TmpDb::new("same-rank-label");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let a = account(&store, "a@e.st").await;
+	let accepted = account(&store, "m@e.st").await;
+	let pending = account(&store, "p@e.st").await;
+	let (school_id, owner) = org(&store, &a, "School").await;
+	let school = org_uid(&store, school_id).await;
+	store.put_membership(school_id, accepted.id, Role::Member).await.unwrap();
+	store.accept_membership(school_id, accepted.id, Timestamp::now()).await.unwrap();
+	store.put_membership(school_id, pending.id, Role::Member).await.unwrap();
+	let student = InviteCodeOpts {
+		app_role: Some("student".into()),
+		uses_left: Some(2),
+		..Default::default()
+	};
+	let code = auth.create_invite_code(&owner, &school, &student).await.unwrap();
+	for m in [&accepted, &pending] {
+		auth.accept_invite(&ctx_for(m), &code.code).await.unwrap();
+		let (label, inherits): (Option<String>, i64) = sqlx::query_as(
+			"SELECT app_role, inherits FROM memberships WHERE org_id = ? AND account_id = ?",
+		)
+		.bind(school_id)
+		.bind(m.id)
+		.fetch_one(store.write_pool())
+		.await
+		.unwrap();
+		assert_eq!((label.as_deref(), inherits), (Some("student"), 0), "{}", m.email);
+	}
+	let students = auth.member_uids(&ctx_for(&a), Some("student"), None).await.unwrap();
+	assert!(students.contains(&accepted.uid) && students.contains(&pending.uid), "{students:?}");
+}
+
+/// No route relabels an OWNER, so a non-inheriting creator OWNER was locked out of its children.
+#[tokio::test]
+async fn creator_owner_inherits_even_with_non_inheriting_label() {
+	let db = TmpDb::new("creator-inherits");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let a = account(&store, "a@e.st").await;
+	let b = account(&store, "b@e.st").await;
+	let school = auth
+		.create_org_in(&ctx_for(&a), "S", None, None, Some("teacher"))
+		.await
+		.unwrap();
+	let class = store
+		.create_org(mintworks_auth::store::OrgKind::Shared, school.id, "1A", b.id, None)
+		.await
+		.unwrap();
+	assert_eq!(store.org_role(a.id, class.id).await.unwrap(), Some(Role::Owner));
 }
 
 #[tokio::test]
@@ -8327,6 +8686,44 @@ async fn demote_clears_app_role() {
 	assert_eq!((mb.role, mb.app_role.as_deref()), (Role::Member, None));
 	let teachers = auth.member_uids(&owner, Some("teacher"), None).await.unwrap();
 	assert!(!teachers.contains(&b.uid), "{teachers:?}");
+}
+
+/// An escalated script ctx passes `admin_on` in its own org, so on the root org it could mint
+/// an operator; a root grant of `ADMIN` needs a real operator (`require_operator`).
+#[tokio::test]
+async fn an_escalated_root_ctx_cannot_grant_any_root_role() {
+	use mintworks_auth::InviteCodeOpts;
+	let db = TmpDb::new("escalated-root-grant");
+	let (app, store) = app_roles_setup(&db).await;
+	let auth = Auth::from_app(&app).unwrap();
+	let a = account(&store, "a@e.st").await;
+	let b = account(&store, "b@e.st").await;
+	let root_id = store.root_org_id().await.unwrap();
+	let root = org_uid(&store, root_id).await;
+	store.put_membership(root_id, b.id, Role::Member).await.unwrap();
+	store.accept_membership(root_id, b.id, Timestamp::now()).await.unwrap();
+	let escalated = |org: i64| Ctx { escalated: true, ..Ctx::system("t").with_org(org) };
+
+	let err = auth
+		.set_member_app_role(&escalated(root_id), &root, &b.uid, "teacher")
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+	let teacher = InviteCodeOpts {
+		app_role: Some("teacher".into()),
+		uses_left: Some(1),
+		..Default::default()
+	};
+	let err = auth.create_invite_code(&escalated(root_id), &root, &teacher).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+
+	// A root MEMBER reads every org, so that is refused too; ADMIN on a non-root org is not.
+	let student = InviteCodeOpts { app_role: Some("student".into()), ..Default::default() };
+	let err = auth.create_invite_code(&escalated(root_id), &root, &student).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+	let (school_id, _) = org(&store, &a, "School").await;
+	let school = org_uid(&store, school_id).await;
+	auth.create_invite_code(&escalated(school_id), &school, &teacher).await.unwrap();
 }
 
 #[tokio::test]

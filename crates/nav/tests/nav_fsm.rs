@@ -763,8 +763,13 @@ async fn reconcile(app: &App, store: &SqliteStore, uid: &str) -> ClResult<()> {
 }
 
 async fn poll(app: &App, store: &SqliteStore, uid: &str) -> ClResult<Next> {
-	let claimed =
-		Job { id: 1, kind: KIND_NAV_POLL.to_owned(), payload: batch_payload(uid), attempts: 1 };
+	let claimed = Job {
+		id: 1,
+		kind: KIND_NAV_POLL.to_owned(),
+		payload: batch_payload(uid),
+		attempts: 1,
+		origin: None,
+	};
 	job::poll(app, store, store, &claimed, uid).await
 }
 

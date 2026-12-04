@@ -89,6 +89,9 @@ pub struct Ctx {
 	/// for it: self-service writes and token mints in `mintworks-auth` refuse it
 	/// (`refuse_impersonation`); step-up routes already do, as the token has no `auth_at`.
 	pub impersonated: bool,
+	/// The API key behind an escalated or confined ctx: [`crate::job::enqueue_as`] records it, so
+	/// revoking the key stops the job.
+	pub via_key_id: Option<i64>,
 }
 
 impl Ctx {
@@ -103,6 +106,7 @@ impl Ctx {
 			on_behalf_of: None,
 			escalated: false,
 			impersonated: false,
+			via_key_id: None,
 		}
 	}
 
@@ -142,6 +146,9 @@ impl Ctx {
 	#[must_use]
 	pub fn as_system(mut self, source: &'static str) -> Self {
 		self.on_behalf_of = self.actor.account_id().or(self.on_behalf_of);
+		if let Actor::Key { key_id, .. } = self.actor {
+			self.via_key_id = Some(key_id);
+		}
 		// Never widens: a job's unconfined `Ctx::system` stays unconfined.
 		self.escalated = self.escalated || !matches!(self.actor, Actor::System { .. });
 		self.actor = Actor::System { source };

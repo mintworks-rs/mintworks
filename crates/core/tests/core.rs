@@ -19,7 +19,8 @@ use mintworks_core::config::Config;
 use mintworks_core::ctx::{Actor, Ctx};
 use mintworks_core::error::{Error, Retry};
 use mintworks_core::job::{
-	DEFAULT_MAX_ATTEMPTS, Ensured, Job, Next, Runner, backoff_secs, enqueue, ensure, has_live,
+	DEFAULT_MAX_ATTEMPTS, Ensured, Job, Next, Runner, backoff_secs, enqueue, enqueue_as, ensure,
+	has_live,
 };
 use mintworks_core::ratelimit::{RateLimiter, default_mw};
 use mintworks_core::secrets::SecretStore;
@@ -245,6 +246,10 @@ impl CoreStore for PoolDown {
 		self.0.api_key_by_prefix(prefix).await
 	}
 
+	async fn api_key_by_id(&self, id: i64) -> Result<Option<mintworks_core::store::ApiKey>, Error> {
+		self.0.api_key_by_id(id).await
+	}
+
 	async fn touch_api_key(&self, id: i64, at: Timestamp) -> Result<(), Error> {
 		self.0.touch_api_key(id, at).await
 	}
@@ -315,8 +320,9 @@ impl CoreStore for PoolDown {
 		payload: &str,
 		dedup: Option<&str>,
 		run_at: Timestamp,
+		origin: Option<&mintworks_core::job::JobOrigin>,
 	) -> Result<Option<i64>, Error> {
-		self.0.job_enqueue(kind, payload, dedup, run_at).await
+		self.0.job_enqueue(kind, payload, dedup, run_at, origin).await
 	}
 	async fn job_has_live(&self, kind: &str, besides: Option<i64>) -> Result<bool, Error> {
 		self.0.job_has_live(kind, besides).await
@@ -339,10 +345,14 @@ impl CoreStore for PoolDown {
 	async fn job_revive(
 		&self,
 		dedup_key: &str,
+		kind: &str,
 		payload: &str,
 		run_at: Timestamp,
 	) -> Result<u64, Error> {
-		self.0.job_revive(dedup_key, payload, run_at).await
+		self.0.job_revive(dedup_key, kind, payload, run_at).await
+	}
+	async fn job_key_live(&self, dedup_key: &str, kind: &str) -> Result<bool, Error> {
+		self.0.job_key_live(dedup_key, kind).await
 	}
 	async fn job_status(&self, id: i64) -> Result<Option<String>, Error> {
 		if self.4.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -421,6 +431,9 @@ impl CoreStore for PoolDown {
 	}
 	async fn org_role(&self, account_id: i64, org_id: i64) -> Result<Option<Role>, Error> {
 		self.0.org_role(account_id, org_id).await
+	}
+	async fn org_reach_role(&self, account_id: i64, org_id: i64) -> Result<Option<Role>, Error> {
+		self.0.org_reach_role(account_id, org_id).await
 	}
 	async fn root_org_id(&self) -> Result<i64, Error> {
 		self.0.root_org_id().await
@@ -948,7 +961,7 @@ async fn retention_reclaims_a_spent_periodic_key_and_failed_rows() {
 	// The reclaimed namespace is reusable; the NAV one still is not.
 	assert!(
 		store
-			.job_enqueue("ALERT_SWEEP", "{}", Some("periodic:ALERT_SWEEP:60"), Timestamp(0))
+			.job_enqueue("ALERT_SWEEP", "{}", Some("periodic:ALERT_SWEEP:60"), Timestamp(0), None)
 			.await
 			.unwrap()
 			.is_some()
@@ -1083,7 +1096,7 @@ async fn a_periodic_chain_survives_two_ticks() {
 /// Mints a `periodic:`-prefixed dedup key, which `job::enqueue` reserves for the runner's own
 /// reschedule. Tests that simulate a collision on one have to go straight to the store.
 async fn reserved(store: &Arc<dyn CoreStore>, kind: &str, key: &str, run_at: Timestamp) -> i64 {
-	store.job_enqueue(kind, "{}", Some(key), run_at).await.unwrap().unwrap()
+	store.job_enqueue(kind, "{}", Some(key), run_at, None).await.unwrap().unwrap()
 }
 
 /// A periodic chain that spends every attempt must still leave a successor. Nothing but
@@ -1124,7 +1137,7 @@ async fn the_backoff_starts_from_the_end_of_the_handler() {
 	let id = enqueue(&store, "boom", "{}", None, Timestamp(0)).await.unwrap().unwrap();
 	// `job_fail` only matches a `RUNNING` row, so claim it first.
 	store.job_claim(Timestamp(0)).await.unwrap();
-	let job = Job { id, kind: "boom".into(), payload: "{}".into(), attempts: 1 };
+	let job = Job { id, kind: "boom".into(), payload: "{}".into(), attempts: 1, origin: None };
 	Runner::new(Arc::clone(&store))
 		.fail(&job, Timestamp(100), 30, DEFAULT_MAX_ATTEMPTS, 3600, "timeout", None, None)
 		.await
@@ -1142,7 +1155,7 @@ async fn a_rate_limited_job_waits_the_delay_the_upstream_named() {
 	let (_db, store, sql) = fresh("job-rate-limited").await;
 	let id = enqueue(&store, "boom", "{}", None, Timestamp(0)).await.unwrap().unwrap();
 	store.job_claim(Timestamp(0)).await.unwrap();
-	let job = Job { id, kind: "boom".into(), payload: "{}".into(), attempts: 1 };
+	let job = Job { id, kind: "boom".into(), payload: "{}".into(), attempts: 1, origin: None };
 	Runner::new(Arc::clone(&store))
 		.fail(&job, Timestamp(100), 0, DEFAULT_MAX_ATTEMPTS, 3600, "throttled", None, Some(300))
 		.await
@@ -1263,7 +1276,7 @@ async fn a_taken_dedup_key_makes_the_reschedule_a_no_op() {
 		assert_eq!(pending, want, "{label}");
 		assert!(
 			store
-				.job_enqueue("sweep", "{}", Some("periodic:sweep:60"), Timestamp(60))
+				.job_enqueue("sweep", "{}", Some("periodic:sweep:60"), Timestamp(60), None)
 				.await
 				.unwrap()
 				.is_none(),
@@ -1407,6 +1420,121 @@ async fn ensure_answers_for_each_state_of_the_key() {
 	assert_eq!((revived, row(&sql, id).await), (Ensured::Revived, ("PENDING".to_owned(), 0, 90)));
 
 	assert!(ensure(&store, "E", "{}", "periodic:x", Timestamp(0), false).await.is_err());
+}
+
+/// `job_revive` refuses another kind's row, so a finished holder used to read as `Live` forever.
+#[tokio::test]
+async fn ensure_errors_when_key_held_by_other_kind() {
+	let (_db, store, _sql) = fresh("job-ensure-kind").await;
+	let id = enqueue(&store, "A", "{}", Some("k"), Timestamp(0)).await.unwrap().unwrap();
+	store.job_claim(Timestamp(0)).await.unwrap().unwrap();
+	store.job_complete(id, Timestamp(1)).await.unwrap();
+	assert!(ensure(&store, "B", "{}", "k", Timestamp(2), false).await.is_err());
+}
+
+/// The liveness read ignored kind, so another kind's live row read as `Live` and was woken.
+#[tokio::test]
+async fn ensure_errors_when_key_held_by_live_other_kind() {
+	let (_db, store, sql) = fresh("job-ensure-live-kind").await;
+	let id = enqueue(&store, "A", "{}", Some("k"), Timestamp(50)).await.unwrap().unwrap();
+	assert!(ensure(&store, "B", "{}", "k", Timestamp(2), true).await.is_err());
+	assert_eq!(row(&sql, id).await, ("PENDING".to_owned(), 0, 50), "nothing was woken");
+}
+
+/// `enqueue_as` may queue a periodic kind; its confined run must not start a framework chain.
+#[tokio::test]
+async fn a_confined_periodic_run_mints_no_successor() {
+	let (_db, store, sql) = fresh("job-confined-periodic").await;
+	let user = Ctx { actor: Actor::User { account_id: 1 }, ..Ctx::system("t").with_org(10) };
+	enqueue_as(&store, &user, "sweep", "{}", None, Timestamp(0))
+		.await
+		.unwrap()
+		.unwrap();
+
+	let mut r = Runner::new(Arc::clone(&store));
+	r.register_periodic("sweep", 60, |_| async { Ok(()) });
+	r.confinable("sweep");
+	assert!(r.tick(Timestamp(0)).await.unwrap());
+
+	let rows: Vec<String> = sqlx::query_scalar("SELECT status FROM jobs WHERE kind = 'sweep'")
+		.fetch_all(sql.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(rows, ["DONE"]);
+}
+
+/// Only the script runner reads `Job::origin`, so a native handler ran a confined row unconfined.
+#[tokio::test]
+async fn a_confined_row_fails_unless_the_kind_is_confinable() {
+	let (_db, store, sql) = fresh("job-confinable").await;
+	let user = Ctx { actor: Actor::User { account_id: 1 }, ..Ctx::system("t").with_org(10) };
+	let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	for confinable in [false, true] {
+		let id = enqueue_as(&store, &user, "plain", "{}", None, Timestamp(0))
+			.await
+			.unwrap()
+			.unwrap();
+		let mut r = Runner::new(Arc::clone(&store));
+		let n = Arc::clone(&ran);
+		r.register("plain", move |_| {
+			n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			async { Ok(()) }
+		});
+		if confinable {
+			r.confinable("plain");
+		}
+		assert!(r.tick(Timestamp(0)).await.unwrap());
+		let want = if confinable { "DONE" } else { "FAILED" };
+		assert_eq!(row(&sql, id).await.0, want);
+		assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), usize::from(confinable));
+	}
+}
+
+/// A confined job with no account to act for skipped the run-time membership re-check.
+#[tokio::test]
+async fn enqueue_as_refuses_a_ctx_with_no_account() {
+	let (_db, store, _sql) = fresh("job-confined-noacc").await;
+	let ctx = Ctx { escalated: true, ..Ctx::system("t").with_org(10) };
+	let err = enqueue_as(&store, &ctx, "A", "{}", None, Timestamp(0)).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+}
+
+/// `as_system` re-actored a key ctx to `System` and dropped `key_id`, so revoking the key left
+/// the escalated ctx's jobs running.
+#[tokio::test]
+async fn an_escalated_key_ctx_records_its_key_on_the_job() {
+	let (_db, store, _sql) = fresh("job-escalated-key").await;
+	let key = Ctx { actor: Actor::Key { account_id: 1, key_id: 7 }, ..Ctx::system("t") }
+		.with_org(10)
+		.as_system("t");
+	enqueue_as(&store, &key, "A", "{}", None, Timestamp(0)).await.unwrap().unwrap();
+	let job = store.job_claim(Timestamp(0)).await.unwrap().unwrap();
+	assert_eq!(job.origin.and_then(|o| o.key_id), Some(7));
+}
+
+#[tokio::test]
+async fn enqueue_refuses_confined_prefix() {
+	let (_db, store, _sql) = fresh("job-confined-prefix").await;
+	for key in ["confined:1:nav", "CONFINED:1:nav"] {
+		assert!(enqueue(&store, "A", "{}", Some(key), Timestamp(0)).await.is_err(), "{key}");
+	}
+}
+
+/// A confined key shared the framework's namespace, so a script could take `nav:invoice:…` first.
+#[tokio::test]
+async fn enqueue_as_namespaces_key_per_org() {
+	let (_db, store, sql) = fresh("job-confined-ns").await;
+	let user = |org| Ctx { actor: Actor::User { account_id: 1 }, ..Ctx::system("t").with_org(org) };
+	for org in [10, 11] {
+		let id = enqueue_as(&store, &user(org), "A", "{}", Some("nav:x"), Timestamp(0)).await;
+		assert!(id.unwrap().is_some(), "org {org}");
+	}
+	assert!(enqueue(&store, "A", "{}", Some("nav:x"), Timestamp(0)).await.unwrap().is_some());
+	let key: String = sqlx::query_scalar("SELECT dedup_key FROM jobs WHERE confined_org_id = 10")
+		.fetch_one(sql.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(key, "confined:10:nav:x");
 }
 
 /// Nothing could stop the runner — `run` was an unconditional loop and `AppBuilder::run` served
@@ -1573,6 +1701,7 @@ async fn a_row_lands_with_the_actor_and_the_target() {
 		on_behalf_of: None,
 		escalated: false,
 		impersonated: false,
+		via_key_id: None,
 	};
 	audit::log(&store, &ctx, "invoice", Some("inv_x"), "ISSUE", None).await;
 
@@ -1603,6 +1732,7 @@ async fn an_escalated_call_still_names_the_account_that_made_it() {
 		on_behalf_of: None,
 		escalated: false,
 		impersonated: false,
+		via_key_id: None,
 	}
 	.as_system("checkout");
 	audit::log(&store, &ctx, "invoice", Some("inv_x"), "ISSUE", None).await;
@@ -1631,6 +1761,7 @@ async fn a_second_escalation_keeps_the_account_the_first_one_recorded() {
 		on_behalf_of: None,
 		escalated: false,
 		impersonated: false,
+		via_key_id: None,
 	}
 	.as_system("checkout")
 	.as_system("payment");

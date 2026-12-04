@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use mintworks_core::{
+	job::JobOrigin,
 	store::{CoreStore, JobCount},
 	types::Timestamp,
 };
@@ -32,7 +33,7 @@ where
 	let mut enqueued = Vec::new();
 	for i in 0..N {
 		let id = store
-			.job_enqueue("RACE", "{}", Some(&format!("k{i}")), Timestamp(0))
+			.job_enqueue("RACE", "{}", Some(&format!("k{i}")), Timestamp(0), None)
 			.await
 			.unwrap()
 			.unwrap();
@@ -74,7 +75,11 @@ where
 	let h = fresh!(H, "claim-lease");
 	let store = h.store();
 
-	store.job_enqueue("LEASE", "{}", None, Timestamp(0)).await.unwrap().unwrap();
+	store
+		.job_enqueue("LEASE", "{}", None, Timestamp(0), None)
+		.await
+		.unwrap()
+		.unwrap();
 	let job = store.job_claim(Timestamp(1_000)).await.unwrap().unwrap();
 
 	assert_eq!(store.job_reclaim(Timestamp(900), &[]).await.unwrap(), 0, "the lease is still live");
@@ -92,8 +97,16 @@ where
 	let h = fresh!(H, "reclaim-skip");
 	let store = h.store();
 
-	let skipped = store.job_enqueue("SKIP", "{}", None, Timestamp(0)).await.unwrap().unwrap();
-	let taken = store.job_enqueue("TAKE", "{}", None, Timestamp(0)).await.unwrap().unwrap();
+	let skipped = store
+		.job_enqueue("SKIP", "{}", None, Timestamp(0), None)
+		.await
+		.unwrap()
+		.unwrap();
+	let taken = store
+		.job_enqueue("TAKE", "{}", None, Timestamp(0), None)
+		.await
+		.unwrap()
+		.unwrap();
 	store.job_claim(Timestamp(1)).await.unwrap().unwrap();
 	store.job_claim(Timestamp(1)).await.unwrap().unwrap();
 
@@ -114,18 +127,22 @@ where
 	let store = h.store();
 
 	let later = store
-		.job_enqueue("W", "{}", Some("later"), Timestamp(5_000))
+		.job_enqueue("W", "{}", Some("later"), Timestamp(5_000), None)
 		.await
 		.unwrap()
 		.unwrap();
-	let due = store.job_enqueue("W", "{}", Some("due"), Timestamp(10)).await.unwrap().unwrap();
+	let due = store
+		.job_enqueue("W", "{}", Some("due"), Timestamp(10), None)
+		.await
+		.unwrap()
+		.unwrap();
 	let other = store
-		.job_enqueue("W", "{}", Some("other"), Timestamp(5_000))
+		.job_enqueue("W", "{}", Some("other"), Timestamp(5_000), None)
 		.await
 		.unwrap()
 		.unwrap();
 	let running = store
-		.job_enqueue("W", "{}", Some("running"), Timestamp(20))
+		.job_enqueue("W", "{}", Some("running"), Timestamp(20), None)
 		.await
 		.unwrap()
 		.unwrap();
@@ -185,7 +202,11 @@ where
 	let h = fresh!(H, "defer");
 	let store = h.store();
 
-	let id = store.job_enqueue("POLL", "{}", None, Timestamp(0)).await.unwrap().unwrap();
+	let id = store
+		.job_enqueue("POLL", "{}", None, Timestamp(0), None)
+		.await
+		.unwrap()
+		.unwrap();
 	// A `PENDING` row is not deferrable: only the worker holding the claim may reschedule it.
 	assert_eq!(store.job_defer(id, Timestamp(50)).await.unwrap(), 0);
 
@@ -233,7 +254,11 @@ where
 	let store = h.store();
 	let sql = "SELECT status, payload, last_error, err_code FROM jobs WHERE id = ?";
 
-	let id = store.job_enqueue("POLL", "{}", None, Timestamp(0)).await.unwrap().unwrap();
+	let id = store
+		.job_enqueue("POLL", "{}", None, Timestamp(0), None)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_guarded(store, id).await;
 	let row = h.rows(sql, &[json!(id)]).await;
 	assert_eq!(row[0], [json!("PENDING"), json!("{}"), Value::Null, Value::Null]);
@@ -245,6 +270,90 @@ where
 	assert_eq!(row[0], [json!("FAILED"), json!("{}"), json!("stopped"), json!("E-X")]);
 }
 
+/// The origin is what a confined handler acts on; `job_revive` never takes over a confined row.
+pub async fn a_job_origin_round_trips_and_a_confined_row_is_never_revived<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "job-origin");
+	let store = h.store();
+
+	let both = JobOrigin { org_id: 7, on_behalf_of: Some(42), key_id: Some(9) };
+	let org_only = JobOrigin { org_id: 8, on_behalf_of: None, key_id: None };
+	store
+		.job_enqueue("O", "{}", Some("both"), Timestamp(0), Some(&both))
+		.await
+		.unwrap()
+		.unwrap();
+	store
+		.job_enqueue("O", "{}", None, Timestamp(1), Some(&org_only))
+		.await
+		.unwrap()
+		.unwrap();
+	store.job_enqueue("O", "{}", None, Timestamp(2), None).await.unwrap().unwrap();
+
+	let mut claimed = Vec::new();
+	for at in 0..3 {
+		claimed.push(store.job_claim(Timestamp(at)).await.unwrap().unwrap());
+	}
+	let origins: Vec<_> = claimed.iter().map(|j| j.origin.clone()).collect();
+	assert_eq!(origins, [Some(both), Some(org_only), None]);
+
+	store.job_complete(claimed[0].id, Timestamp(10)).await.unwrap();
+	// A request may choose the key; reviving would run its confined row unconfined.
+	assert_eq!(store.job_revive("both", "O", "{}", Timestamp(20)).await.unwrap(), 0);
+	assert!(store.job_claim(Timestamp(20)).await.unwrap().is_none());
+}
+
+/// `job::ensure` read any live row under its key as its own run, and woke another kind's.
+pub async fn job_key_live_ignores_other_kinds_and_confined_rows<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "job-key-live");
+	let store = h.store();
+
+	let origin = JobOrigin { org_id: 7, on_behalf_of: None, key_id: None };
+	store
+		.job_enqueue("K", "{}", Some("mine"), Timestamp(0), None)
+		.await
+		.unwrap()
+		.unwrap();
+	store
+		.job_enqueue("K", "{}", Some("conf"), Timestamp(0), Some(&origin))
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(store.job_key_live("mine", "K").await.unwrap());
+	assert!(!store.job_key_live("mine", "OTHER").await.unwrap());
+	assert!(!store.job_key_live("conf", "K").await.unwrap());
+	assert!(!store.job_key_live("free", "K").await.unwrap());
+
+	let id = store.job_claim(Timestamp(0)).await.unwrap().unwrap().id;
+	assert!(store.job_key_live("mine", "K").await.unwrap(), "RUNNING is live");
+	store.job_complete(id, Timestamp(1)).await.unwrap();
+	assert!(!store.job_key_live("mine", "K").await.unwrap(), "DONE is not");
+}
+
+/// A confined row carries no chain, so it must not stop a periodic kind's seed or count as live.
+pub async fn a_confined_row_does_not_block_a_periodic_seed<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "seed-confined");
+	let store = h.store();
+
+	let origin = JobOrigin { org_id: 7, on_behalf_of: None, key_id: None };
+	store
+		.job_enqueue("TICK", "{}", None, Timestamp(0), Some(&origin))
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(!store.job_has_live("TICK", None).await.unwrap());
+	assert!(store.job_seed_periodic("TICK", Timestamp(0)).await.unwrap().is_some());
+	assert!(store.job_has_live("TICK", None).await.unwrap());
+}
+
 /// A live row is `job_revive`'s one refusal: reviving it would rewrite the payload under a handler.
 pub async fn job_revive_moves_only_a_finished_row<H: Harness>()
 where
@@ -253,31 +362,40 @@ where
 	let h = fresh!(H, "revive");
 	let store = h.store();
 
-	let done = store.job_enqueue("R", "{}", Some("done"), Timestamp(0)).await.unwrap().unwrap();
+	let done = store
+		.job_enqueue("R", "{}", Some("done"), Timestamp(0), None)
+		.await
+		.unwrap()
+		.unwrap();
 	store.job_claim(Timestamp(0)).await.unwrap().unwrap();
 	store.job_complete(done, Timestamp(10)).await.unwrap();
 	let failed = store
-		.job_enqueue("R", "{}", Some("failed"), Timestamp(0))
+		.job_enqueue("R", "{}", Some("failed"), Timestamp(0), None)
 		.await
 		.unwrap()
 		.unwrap();
 	store.job_claim(Timestamp(0)).await.unwrap().unwrap();
 	store.job_terminate(failed, Timestamp(10), "boom", Some("E-X")).await.unwrap();
 	let running = store
-		.job_enqueue("R", "kept", Some("running"), Timestamp(0))
+		.job_enqueue("R", "kept", Some("running"), Timestamp(0), None)
 		.await
 		.unwrap()
 		.unwrap();
 	store.job_claim(Timestamp(0)).await.unwrap().unwrap();
 	let pending = store
-		.job_enqueue("R", "kept", Some("pending"), Timestamp(5_000))
+		.job_enqueue("R", "kept", Some("pending"), Timestamp(5_000), None)
 		.await
 		.unwrap()
 		.unwrap();
 
 	let payload = r#"{"invoiceId":7}"#;
 	for key in ["done", "failed"] {
-		assert_eq!(store.job_revive(key, payload, Timestamp(20)).await.unwrap(), 1, "{key}");
+		assert_eq!(
+			store.job_revive(key, "OTHER", payload, Timestamp(20)).await.unwrap(),
+			0,
+			"{key}"
+		);
+		assert_eq!(store.job_revive(key, "R", payload, Timestamp(20)).await.unwrap(), 1, "{key}");
 	}
 	for id in [done, failed] {
 		let row = h
@@ -303,12 +421,12 @@ where
 
 	// The same rows, so each key stays spent and no second job can be enqueued behind it.
 	for key in ["done", "failed"] {
-		let again = store.job_enqueue("R", "{}", Some(key), Timestamp(20)).await.unwrap();
+		let again = store.job_enqueue("R", "{}", Some(key), Timestamp(20), None).await.unwrap();
 		assert!(again.is_none(), "{key}");
 	}
 
 	for key in ["running", "pending", "missing"] {
-		assert_eq!(store.job_revive(key, payload, Timestamp(20)).await.unwrap(), 0, "{key}");
+		assert_eq!(store.job_revive(key, "R", payload, Timestamp(20)).await.unwrap(), 0, "{key}");
 	}
 	let row = async |id: i64| {
 		h.rows("SELECT status, run_at, payload FROM jobs WHERE id = ?", &[json!(id)])
@@ -334,7 +452,7 @@ where
 	assert!(store.job_statuses_by_keys(&[]).await.unwrap().is_empty());
 
 	for k in ["a", "b", "c"] {
-		store.job_enqueue("K", k, Some(k), Timestamp(0)).await.unwrap().unwrap();
+		store.job_enqueue("K", k, Some(k), Timestamp(0), None).await.unwrap().unwrap();
 	}
 	// Claims are FIFO by (run_at, id): `a` goes DONE, `b` stays RUNNING, `c` PENDING.
 	let first = store.job_claim(Timestamp(0)).await.unwrap().unwrap();
@@ -365,7 +483,7 @@ where
 
 	let keys: Vec<String> = (0..2_500).map(|i| format!("k{i}")).collect();
 	for k in &keys {
-		store.job_enqueue("K", k, Some(k), Timestamp(0)).await.unwrap().unwrap();
+		store.job_enqueue("K", k, Some(k), Timestamp(0), None).await.unwrap().unwrap();
 	}
 	let got = store.job_statuses_by_keys(&keys).await.unwrap();
 	assert_eq!(got.len(), keys.len());
@@ -381,13 +499,25 @@ where
 	let h = fresh!(H, "job-counts");
 	let store = h.store();
 
-	store.job_enqueue("MX_B", "{}", None, Timestamp(5)).await.unwrap().unwrap();
+	store
+		.job_enqueue("MX_B", "{}", None, Timestamp(5), None)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(store.job_claim(Timestamp(6)).await.unwrap().unwrap().kind, "MX_B");
-	store.job_enqueue("MX_C", "{}", None, Timestamp(7)).await.unwrap().unwrap();
+	store
+		.job_enqueue("MX_C", "{}", None, Timestamp(7), None)
+		.await
+		.unwrap()
+		.unwrap();
 	let done = store.job_claim(Timestamp(8)).await.unwrap().unwrap();
 	assert_eq!(store.job_complete(done.id, Timestamp(9)).await.unwrap(), 1);
 	for at in [200, 100] {
-		store.job_enqueue("MX_A", "{}", None, Timestamp(at)).await.unwrap().unwrap();
+		store
+			.job_enqueue("MX_A", "{}", None, Timestamp(at), None)
+			.await
+			.unwrap()
+			.unwrap();
 	}
 
 	let mut counts: Vec<_> = store

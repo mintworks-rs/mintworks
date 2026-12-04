@@ -468,6 +468,16 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	if from < 33 {
+		sqlx::raw_sql(
+			"ALTER TABLE jobs ADD COLUMN confined_org_id BIGINT, ADD COLUMN on_behalf_of BIGINT, \
+			 ADD COLUMN via_key_id BIGINT;
+			 ALTER TABLE memberships ADD COLUMN inherits BOOLEAN NOT NULL DEFAULT TRUE;",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
 	Ok(())
 }
 

@@ -88,6 +88,7 @@ async fn rewind_to_v11(store: &PgStore) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v33(store).await;
 	undo_v32_to_v30(store).await;
 	undo_v29(store).await;
 	undo_v28(store).await;
@@ -136,6 +137,17 @@ async fn undo_v32_to_v30(store: &PgStore) {
 		 DROP INDEX idx_documents_blob;
 		 ALTER TABLE documents DROP COLUMN blob_id, ADD COLUMN sha256 TEXT, ADD COLUMN bytes BIGINT;
 		 CREATE INDEX idx_documents_sha ON documents(sha256);",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+}
+
+/// Undoes block 33: `memberships.inherits` and the job origin columns.
+async fn undo_v33(store: &PgStore) {
+	sqlx::raw_sql(
+		"ALTER TABLE memberships DROP COLUMN inherits;
+		 ALTER TABLE jobs DROP COLUMN confined_org_id, DROP COLUMN on_behalf_of, DROP COLUMN via_key_id;",
 	)
 	.execute(store.write_pool())
 	.await
@@ -278,10 +290,38 @@ async fn an_upgraded_database_reaches_the_same_shape_as_a_fresh_install() {
 }
 
 #[tokio::test]
+async fn a_v32_membership_inherits_after_the_upgrade() {
+	let db = test_db!();
+	let store = db.open().await;
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v33(&store).await;
+	sqlx::raw_sql(
+		"INSERT INTO accounts (id, uid, email, created_at) VALUES (900, 'acc_m', 'm@e.st', 0);
+		 INSERT INTO orgs (id, uid, kind, name, owner_account_id, created_at)
+		   VALUES (900, 'org_m', 'SHARED', 'M', 900, 0);
+		 INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
+		   VALUES (900, 900, 'ADMIN', 0, 0);
+		 UPDATE schema_version SET version = 32 WHERE module = 'mintworks';",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+
+	let inherits: bool = sqlx::query_scalar("SELECT inherits FROM memberships WHERE org_id = 900")
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	assert!(inherits, "an existing membership must keep inheriting");
+}
+
+#[tokio::test]
 async fn a_v25_database_keeps_its_flag_values_as_booleans() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v33(&store).await;
 	undo_v32_to_v30(&store).await;
 	undo_v29(&store).await;
 	undo_v28(&store).await;
@@ -328,6 +368,7 @@ async fn a_v19_database_gains_the_comparison_columns() {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v33(&store).await;
 	undo_v32_to_v30(&store).await;
 	undo_v29(&store).await;
 	undo_v28(&store).await;

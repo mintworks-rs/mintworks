@@ -44,7 +44,7 @@ async fn queued_write_txs_leave_the_holder_its_pool() {
 	tokio::time::sleep(Duration::from_millis(200)).await;
 
 	let started = Instant::now();
-	store.job_enqueue("GATE", "{}", None, Timestamp(0)).await.unwrap();
+	store.job_enqueue("GATE", "{}", None, Timestamp(0), None).await.unwrap();
 	assert!(store.job_claim(Timestamp(1)).await.unwrap().is_some());
 	assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 

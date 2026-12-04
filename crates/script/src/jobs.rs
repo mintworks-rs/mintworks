@@ -9,13 +9,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use mintworks_auth::hooks::{AccountErase, AccountExport, ExportInput, OrgDeleted};
+use mintworks_auth::store::AccountStatus;
 use mintworks_core::{
-	App, AppBuilder, Ctx,
+	App, AppBuilder, Ctx, Error,
 	error::ClResult,
 	hooks::NamedHookFn,
 	ids::{AccountId, OrgId},
-	job::{Job, Next, Runner},
+	job::{Job, JobOrigin, Next, Runner},
 	types::Timestamp,
 };
 use rune::{
@@ -147,6 +149,7 @@ pub fn register(
 				async move { run::<Rescheduled>(&script, entry, &app, kind, job).await.map(|r| r.0) }
 			}),
 		}
+		runner.confinable(kind);
 	}
 	Ok(())
 }
@@ -158,6 +161,38 @@ pub(crate) async fn system_ctx(app: &App, source: &'static str) -> ClResult<Ctx>
 	Ok(Ctx::system(source).with_org(app.store.root_org_id().await?))
 }
 
+/// A confined job runs as `sys::escalate` would have left its enqueuer: System, but only in
+/// the origin org, so `sys::in_org`/`sys::orgs`/operator calls refuse.
+async fn confined_ctx(app: &App, kind: &str, source: &'static str, o: JobOrigin) -> ClResult<Ctx> {
+	let gone = |why: &str| {
+		Err(Error::coded(StatusCode::FORBIDDEN, "E-AUTH-FORBIDDEN", format!("job {kind}: {why}")))
+	};
+	let Some(acc) = o.on_behalf_of else {
+		return gone("it acts for no account");
+	};
+	let active = mintworks_auth::routes::store(app)?
+		.account_by_id(acc)
+		.await?
+		.is_some_and(|a| a.status == AccountStatus::Active);
+	// `org_role` is `None` for a gone or suspended org too: terminal, the job does not wait.
+	if !active || app.store.org_role(acc, o.org_id).await?.is_none() {
+		return gone("the account it acts for is no longer a member of a live org");
+	}
+	// Org and account too: SQLite may reuse a deleted key's rowid.
+	if let Some(k) = o.key_id
+		&& !app.store.api_key_by_id(k).await?.is_some_and(|key| {
+			key.usable(Timestamp::now()) && key.org_id == o.org_id && key.account_id == acc
+		}) {
+		return gone("the API key that queued it is no longer valid");
+	}
+	Ok(Ctx {
+		escalated: true,
+		on_behalf_of: o.on_behalf_of,
+		via_key_id: o.key_id,
+		..Ctx::system(source).with_org(o.org_id)
+	})
+}
+
 async fn run<T: FromValue>(
 	script: &Script,
 	entry: Hash,
@@ -166,7 +201,11 @@ async fn run<T: FromValue>(
 	job: Job,
 ) -> ClResult<T> {
 	let payload = payload(&job)?;
-	let ctx = ScriptCtx::new(app.clone(), system_ctx(app, source).await?);
+	let ctx = match job.origin {
+		Some(o) => confined_ctx(app, &job.kind, source, o).await?,
+		None => system_ctx(app, source).await?,
+	};
+	let ctx = ScriptCtx::new(app.clone(), ctx);
 	script.invoke(entry, (ctx, crate::routes::Arg(payload))).await
 }
 
@@ -347,7 +386,7 @@ mod tests {
 	use super::*;
 
 	fn job(payload: &str) -> Job {
-		Job { id: 1, kind: "k".to_owned(), payload: payload.to_owned(), attempts: 0 }
+		Job { id: 1, kind: "k".to_owned(), payload: payload.to_owned(), attempts: 0, origin: None }
 	}
 
 	#[test]
@@ -369,6 +408,8 @@ mod tests {
 
 /// `jobs::enqueue(ctx, kind, payload, #{run_at?, dedup_key?})` — queues one run of an `app.job`
 /// kind. A row write, so allowed inside `tx::run`, where it lands only on commit. Answers the job id, or `()` when `dedup_key` is already queued.
+/// Through `job::enqueue_as`: from a request ctx the job runs confined to that ctx's org, and
+/// an anonymous ctx is `E-AUTH-FORBIDDEN`.
 #[rune::function]
 async fn enqueue(
 	c: Ref<ScriptCtx>,
@@ -376,7 +417,7 @@ async fn enqueue(
 	payload: Value,
 	opts: Value,
 ) -> Result<Option<i64>, ScriptError> {
-	let app = c.app()?.clone();
+	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
 	let declared = app
 		.extensions
@@ -397,15 +438,13 @@ async fn enqueue(
 		})?),
 	};
 	let dedup = opts["dedup_key"].as_str();
-	let prefix = mintworks_core::job::PERIODIC_KEY_PREFIX;
-	// Core refuses this too, but as a 500; the script's key is the script's bug.
-	if dedup.is_some_and(|k| k.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)))
-	{
+	// Core refuses these too, but as a 500; the script's key is the script's bug.
+	if let Some(p) = dedup.and_then(mintworks_core::job::reserved_key_prefix) {
 		return Err(ScriptError(error::runtime(format!(
-			"jobs::enqueue: dedup_key prefix '{prefix}' is reserved"
+			"jobs::enqueue: dedup_key prefix '{p}' is reserved"
 		))));
 	}
-	mintworks_core::job::enqueue(&app.store, &kind, &payload, dedup, run_at)
+	mintworks_core::job::enqueue_as(&app.store, &ctx, &kind, &payload, dedup, run_at)
 		.await
 		.map_err(ScriptError)
 }

@@ -335,21 +335,28 @@ pub(crate) async fn join(
 		.and_then(Value::as_str)
 		.and_then(|s| s.parse().ok())
 		.unwrap_or(Role::Member);
-	let app_role = r
-		.params
-		.get("appRole")
-		.and_then(Value::as_str)
-		.and_then(|n| MemberRoles::rank(app, n).filter(|&k| k < Role::Owner).map(|k| (n, k)));
-	let role = app_role.map_or(role, |(_, k)| role.max(k));
+	let app_role =
+		r.params.get("appRole").and_then(Value::as_str).and_then(|n| {
+			MemberRoles::get(app, n).filter(|m| m.rank < Role::Owner).map(|m| (n, m))
+		});
+	let role = app_role.map_or(role, |(_, m)| role.max(m.rank));
 	// An invite never demotes: an ADMIN accepting a MEMBER invite stays ADMIN.
 	let prior = store.membership_role(org.id, account.id).await?;
 	let role = prior.map_or(role, |r| r.max(role));
 	// Only a label that names the resulting rank: an ADMIN "teacher" redeeming a "student"
 	// code keeps "teacher". A promotion without one clears the old rank's label.
-	let label = app_role.filter(|&(_, k)| k == role).map(|(n, _)| n);
-	let set_label = (label.is_some() || prior.is_some_and(|r| r != role)).then_some(label);
+	let label = app_role.filter(|(_, m)| m.rank == role);
+	let set_label =
+		(label.is_some() || prior.is_some_and(|r| r != role)).then_some(label.map(|(n, _)| n));
+	// Reach is kept unless the rank or the label changes; then the new label's `inherit` and the
+	// minter's cap (`params.inherits: false`, `Auth::grant_inherits`) decide, as in
+	// `set_member_app_role`.
+	let cap = r.params.get("inherits") == Some(&Value::Bool(false));
+	let root = crate::service_api::root_inherits(app, org.id).await?;
+	let inherits = (prior != Some(role) || set_label.is_some())
+		.then(|| root || (label.is_none_or(|(_, m)| m.inherit) && !cap));
 	if !store
-		.join_membership(org.id, account.id, role, set_label, Timestamp::now())
+		.join_membership(org.id, account.id, role, set_label, inherits, Timestamp::now())
 		.await?
 	{
 		return Err(Error::conflict("the owner's role cannot be changed"));

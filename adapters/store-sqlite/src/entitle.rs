@@ -8,7 +8,7 @@ use mintworks_entitle::ids::GrantId;
 use mintworks_entitle::{Debit, EntitleStore, Grant, NewGrant, SeatOutcome, Source};
 use sqlx::{Row, sqlite::SqliteRow};
 
-use crate::core::MAX_ORG_DEPTH;
+use crate::core::{MAX_ORG_DEPTH, live_orgs};
 use crate::{
 	SqliteStore,
 	util::{DbExt, RowExt, RowsExt},
@@ -452,15 +452,19 @@ impl EntitleStore for SqliteStore {
 	}
 }
 
-/// `d`: the org `?1` and its active descendants, `MAX_ORG_DEPTH` deep.
+/// `d`: the org `?1` and its active descendants, `MAX_ORG_DEPTH` deep; empty unless `?1` is
+/// live, so a seat under a suspended ancestor stops qualifying. The release sweep (`STALE`)
+/// deliberately skips liveness: suspension is reversible, a release is not.
 fn subtree_cte() -> String {
 	format!(
-		"WITH RECURSIVE d(id, depth) AS (
-		         SELECT ?1, 0
+		"{},
+		 d(id, depth) AS (
+		         SELECT id, 0 FROM live
 		   UNION ALL
 		         SELECT c.id, d.depth + 1 FROM orgs c JOIN d ON c.parent_id = d.id
 		          WHERE c.status = 'ACTIVE' AND d.depth < {}
 		 )",
+		live_orgs("SELECT ?1"),
 		MAX_ORG_DEPTH - 1
 	)
 }

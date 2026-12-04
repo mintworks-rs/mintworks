@@ -26,7 +26,7 @@ use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use mintworks_core::{
 	App, Ctx,
 	app::{AppBuilder, RouterScopeExt, Scoped},
-	auth_mw::{AuthMode, ClientIp, Requirement, RouteGate, RoutePolicy},
+	auth_mw::{AuthMode, Claims, ClientIp, Requirement, RouteGate, RoutePolicy},
 	blob::{SpoolError, Upload},
 	error::{ClResult, Error},
 	ratelimit,
@@ -34,7 +34,10 @@ use mintworks_core::{
 };
 use rune::{
 	Any, ContextError, Hash, Module, Value,
-	runtime::{FromValue, Function, Object, RuntimeError, ToValue},
+	runtime::{
+		FromValue, Function, InstAddress, Memory, Object, Output, RuntimeError, ToValue, VmResult,
+	},
+	vm_try,
 };
 
 use crate::{
@@ -190,7 +193,7 @@ pub struct Decls {
 	/// What `app.offer(…)` declared, for `mintworks_plans::install`.
 	pub offers: Vec<mintworks_plans::OfferDef>,
 	/// What `app.member_role(…)` declared, installed as `mintworks_auth::MemberRoles`.
-	pub member_roles: BTreeMap<String, mintworks_core::store::Role>,
+	pub member_roles: BTreeMap<String, mintworks_auth::MemberRole>,
 	/// What `app.account_role(…)` declared, installed as `mintworks_auth::AccountRoles`.
 	pub account_roles: BTreeSet<String>,
 	/// What `app.consent(…)` declared, installed as `mintworks_auth::consent::ConsentKinds`.
@@ -443,7 +446,7 @@ fn public(this: &RouteBuilder) -> RouteBuilder {
 /// `.auth("none" | "optional" | "required")` — `required` is the default. Anything else drops
 /// the consent gate and needs an explicit `.tier(…)`, because the `AUTHENTICATED` default keys on
 /// an account the request may not have. `optional` hands the handler the session when a usable
-/// token is present, `Ctx::public` otherwise.
+/// token is present, `Ctx::public` otherwise — including a token whose account owes consent.
 #[rune::function(instance)]
 fn auth(this: &RouteBuilder, mode: String) -> RouteBuilder {
 	let auth = match mode.as_str() {
@@ -758,18 +761,55 @@ fn ident(name: &str, upper: bool) -> bool {
 		&& chars.all(|c| case(c) || c.is_ascii_digit() || c == '_')
 }
 
-/// `app.member_role("teacher", "ADMIN")` — an app role name (`[a-z][a-z0-9_]{0,31}`) and the
-/// rank (`OWNER`, `ADMIN` or `MEMBER`) setting it grants.
-#[rune::function(instance)]
-fn member_role(this: &Decl, name: String, rank: String) {
+/// `app.member_role("teacher", "ADMIN", #{inherit: true}?)` — an app role name
+/// (`[a-z][a-z0-9_]{0,31}`), the rank (`OWNER`, `ADMIN` or `MEMBER`) setting it grants, and
+/// whether that rank reaches the org's descendants (default `true`). A raw function: the third
+/// argument is optional and Rune functions have fixed arity.
+fn member_role_raw(
+	stack: &mut dyn Memory,
+	addr: InstAddress,
+	args: usize,
+	out: Output,
+) -> VmResult<()> {
+	{
+		let a = vm_try!(stack.slice_at(addr, args));
+		if let Some((this, rest)) = a.split_first() {
+			let this = vm_try!(this.borrow_ref::<Decl>());
+			member_role(&this, rest);
+		}
+	}
+	vm_try!(out.store(stack, ()));
+	VmResult::Ok(())
+}
+
+fn member_role(this: &Decl, args: &[Value]) {
+	#[derive(serde::Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct Arg {
+		inherit: bool,
+	}
 	let mut d = lock(&this.0);
+	let (name, rank, opts) = match args {
+		[n, r] => (n, r, None),
+		[n, r, o] => (n, r, Some(o)),
+		_ => return d.fail("app.member_role takes (name, rank) or (name, rank, #{inherit})"),
+	};
+	let (Ok(name), Ok(rank)) = (String::from_value(name.clone()), String::from_value(rank.clone()))
+	else {
+		return d.fail("app.member_role: the name and the rank must be strings");
+	};
 	if !ident(&name, false) {
 		return d.fail(format!("member_role '{name}': the name must match [a-z][a-z0-9_]{{0,31}}"));
 	}
 	let Ok(rank) = rank.parse::<mintworks_core::store::Role>() else {
 		return d.fail(format!("member_role '{name}': unknown rank '{rank}'"));
 	};
-	if d.member_roles.insert(name.clone(), rank).is_some() {
+	let inherit = match opts.map(decl_arg::<Arg>).transpose() {
+		Ok(a) => a.is_none_or(|a| a.inherit),
+		Err(e) => return d.fail(format!("member_role '{name}': {e}")),
+	};
+	let role = mintworks_auth::MemberRole { rank, inherit };
+	if d.member_roles.insert(name.clone(), role).is_some() {
 		d.fail(format!("member_role '{name}' is declared twice"));
 	}
 }
@@ -1051,8 +1091,10 @@ pub fn build(
 			require: r.require.clone(),
 			app_roles: Some(Arc::new(mintworks_auth::routes::AppRoleCheck)),
 		};
-		let one =
-			policy.apply(Router::new().route(r.path.as_str(), method(r, script, tier, !required)?));
+		let one = policy.apply(
+			Router::new()
+				.route(r.path.as_str(), method(r, script, tier, !required, gate.is_gated())?),
+		);
 		let one = if required { gate.apply(one) } else { one };
 		let entry = by_scope.entry(scope).or_default();
 		*entry = std::mem::take(entry).merge(one);
@@ -1072,11 +1114,14 @@ fn method(
 	script: &Arc<Script>,
 	tier: &'static str,
 	ip_keyed: bool,
+	consent: bool,
 ) -> ClResult<axum::routing::MethodRouter<App>> {
 	let filter = MethodFilter::try_from(r.method.clone())
 		.map_err(|_| error::compile(format!("unsupported HTTP method {}", r.method)))?;
 	let (script, entry, timeout) = (Arc::clone(script), r.entry, r.timeout_ms);
 	let (max_body, raw) = (r.max_body, r.raw);
+	// Ungated publishes no legal documents, yet `outstanding` would still owe Tos/Privacy.
+	let optional = consent && r.auth != AuthMode::Required;
 
 	// `Body`, not `Bytes`: the cap is read from settings per request, so axum's must not apply.
 	let handler = axum::routing::on(
@@ -1089,9 +1134,16 @@ fn method(
 		      method: Method,
 		      headers: HeaderMap,
 		      ip: Option<axum::Extension<ClientIp>>,
+		      claims: Option<axum::Extension<Claims>>,
 		      body: Body| {
 			let script = Arc::clone(&script);
 			async move {
+				// A required route's consent is `consent::gate`'s, applied in `build`.
+				let ctx = if optional {
+					consented(&app, ctx, claims.map(|axum::Extension(c)| c)).await?
+				} else {
+					ctx
+				};
 				let (q, u, m) = (&query, &uri, &method);
 				let target = (entry, timeout, max_body, raw);
 				let ip = ip.map(|axum::Extension(ClientIp(ip))| ip);
@@ -1106,6 +1158,22 @@ fn method(
 	} else {
 		handler.layer(axum::middleware::from_fn_with_state(tier, ratelimit::scoped_account_mw))
 	})
+}
+
+/// A non-required route treats a token whose account owes consent as absent: the route is
+/// optional, so anonymous is the honest degradation, not `E-AUTH-CONSENT-REQUIRED`. An API key
+/// is exempt, as in `consent::gate`. A 4xx lookup (stale epoch, suspended) is anonymous too.
+async fn consented(app: &App, ctx: Option<Ctx>, claims: Option<Claims>) -> ClResult<Option<Ctx>> {
+	match (ctx, claims) {
+		(Some(ctx), Some(claims)) if !matches!(ctx.actor, mintworks_core::Actor::Key { .. }) => {
+			match mintworks_auth::consent::outstanding(app, &claims).await {
+				Ok(owed) => Ok(owed.is_empty().then_some(ctx)),
+				Err(e) if e.parts().0.is_client_error() => Ok(None),
+				Err(e) => Err(e),
+			}
+		}
+		(ctx, _) => Ok(ctx),
+	}
 }
 
 /// Fixed 2 min to receive a body; make it a setting if slow uploads hit it
@@ -1445,7 +1513,7 @@ pub fn modules() -> Result<Vec<Module>, ContextError> {
 	m.function_meta(table)?;
 	m.function_meta(migration)?;
 	m.function_meta(entitlement)?;
-	m.function_meta(member_role)?;
+	m.raw_function("member_role", member_role_raw).build_associated::<Decl>()?;
 	m.function_meta(oauth_provider)?;
 	m.function_meta(account_role)?;
 	m.function_meta(consent)?;

@@ -103,6 +103,9 @@ pub(crate) async fn mail_queue(s: &PgStore, m: &NewMail, caps: &MailCaps) -> ClR
 			.bind(format!("invmail:{}", m.uid.as_str()))
 			.bind(m.at.0)
 			.bind(m.at.0)
+			.bind(None::<i64>)
+			.bind(None::<i64>)
+			.bind(None::<i64>)
 			.fetch_optional(&mut *c)
 			.await
 			.db()?;

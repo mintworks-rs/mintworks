@@ -597,7 +597,18 @@ async fn special_on_rt(fx: &'static Fixture, name: &'static str) -> Subject {
 		"member_role_holder" => {
 			let s = clone_subject(fx, fx.subject("member_a")).await;
 			let acct = account_of(fx, &s).await;
-			let set = fx.store.set_app_role(fx.orgs.a.id, acct.id, Some("reviewer"), Role::Member);
+			let set =
+				fx.store
+					.set_app_role(fx.orgs.a.id, acct.id, Some("reviewer"), Role::Member, false);
+			assert!(set.await.unwrap());
+			return Subject { name, ..s };
+		}
+		// member_a's twin holding a non-inheriting ADMIN app role on A: the rank stops at A.
+		"tutor_a" => {
+			let s = clone_subject(fx, fx.subject("member_a")).await;
+			let acct = account_of(fx, &s).await;
+			let set =
+				fx.store.set_app_role(fx.orgs.a.id, acct.id, Some("tutor"), Role::Admin, false);
 			assert!(set.await.unwrap());
 			return Subject { name, ..s };
 		}
@@ -683,6 +694,32 @@ async fn special_on_rt(fx: &'static Fixture, name: &'static str) -> Subject {
 			let (_, key) = mint_key(fx, &tok, &scopes.clone()).await;
 			s.facts.acting_org = Some(OrgTag::A1);
 			return with_bearer(&s, name, key);
+		}
+		// An operator acting on the root org: fresh, stale, or impersonated (no `auth_at`). A key
+		// is no subject here: every member route is unscoped, so a key dies on E-AUTH-SCOPE first.
+		"root_operator" | "root_operator_stale" | "root_operator_imp" => {
+			let m = [(OrgTag::Root, Role::Admin)];
+			let acct = person(fx, &unique("rootop"), &m, true).await;
+			let tok = session(fx, &acct, Some(OrgTag::Root)).await;
+			let facts = live(Kind::Session, Some(OrgTag::Root), &m);
+			let s = subject(name, Some(tok.clone()), facts, Some(&acct), &m);
+			let c = claims_of(fx, &tok).await;
+			let (c, facts) = match name {
+				"root_operator" => return s,
+				"root_operator_stale" => (
+					Claims { auth_at: Some(now - 3_600), ..c },
+					SubjectFacts { auth_fresh: false, ..s.facts.clone() },
+				),
+				_ => (
+					Claims { imp: fx.subject("operator").account_uid.clone(), auth_at: None, ..c },
+					SubjectFacts {
+						kind: Kind::Impersonation,
+						auth_fresh: false,
+						..s.facts.clone()
+					},
+				),
+			};
+			return Subject { facts, ..with_bearer(&s, name, forge(&fx.app, &c).await) };
 		}
 		"no_org_tok" => forge(&fx.app, &Claims { org: None, ..claims("member_a").await }).await,
 		"foreign_org_tok" => {

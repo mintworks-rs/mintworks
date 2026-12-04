@@ -112,14 +112,27 @@ pub struct OrgPeer {
 	pub name: Option<String>,
 }
 
-/// What `app.member_role(name, rank)` declared, read back from `app.extensions`. Absent means no
-/// name is declared, so every app role is unknown.
+/// One `app.member_role` declaration: the rank the name grants, and whether that rank reaches
+/// the org's descendants (`memberships.inherits`). The name itself is always direct-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberRole {
+	pub rank: Role,
+	pub inherit: bool,
+}
+
+/// What `app.member_role(name, rank, #{inherit}?)` declared, read back from `app.extensions`.
+/// Absent means no name is declared, so every app role is unknown.
 #[derive(Clone, Debug, Default)]
-pub struct MemberRoles(pub BTreeMap<String, Role>);
+pub struct MemberRoles(pub BTreeMap<String, MemberRole>);
 
 impl MemberRoles {
 	/// The rank `name` maps to; `None` for an undeclared name.
 	pub fn rank(app: &App, name: &str) -> Option<Role> {
+		Self::get(app, name).map(|r| r.rank)
+	}
+
+	/// `name`'s declaration; `None` for an undeclared name.
+	pub fn get(app: &App, name: &str) -> Option<MemberRole> {
 		app.extensions.get::<MemberRoles>()?.0.get(name).copied()
 	}
 }

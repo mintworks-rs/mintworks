@@ -73,6 +73,12 @@ impl RouteGate {
 		Self(None)
 	}
 
+	/// Whether a consent gate is installed, i.e. legal documents are published.
+	#[must_use]
+	pub fn is_gated(&self) -> bool {
+		self.0.is_some()
+	}
+
 	/// Apply it to a bundle.
 	pub fn apply(&self, router: axum::Router<App>) -> axum::Router<App> {
 		match &self.0 {
@@ -515,12 +521,7 @@ async fn verify_api_key(
 	}
 
 	let now = Timestamp::now();
-	if row.revoked_at.is_some()
-		|| row.expires_at.is_some_and(|at| at <= now)
-		|| row.account_status != "ACTIVE"
-		|| row.org_status != "ACTIVE"
-		|| !row.member
-	{
+	if !row.usable(now) {
 		return Err(revoked());
 	}
 
@@ -546,6 +547,7 @@ async fn verify_api_key(
 			on_behalf_of: None,
 			escalated: false,
 			impersonated: false,
+			via_key_id: None,
 		},
 		claims: None,
 		// A malformed `scopes` parses to the empty set, so the key authenticates and then every
@@ -691,6 +693,7 @@ async fn verify_token(
 			on_behalf_of: None,
 			escalated: false,
 			impersonated,
+			via_key_id: None,
 		},
 		claims: Some(claims),
 		scopes: None,

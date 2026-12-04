@@ -260,6 +260,12 @@ pub(crate) fn forbidden() -> Error {
 	Error::coded(StatusCode::FORBIDDEN, "E-AUTH-FORBIDDEN", "no access to this org")
 }
 
+/// A root-org membership always inherits, whoever grants it: `guard_root_grant` already demands
+/// an operator, and `org_role`/`is_root_admin` must read the row the same way.
+pub(crate) async fn root_inherits(app: &App, org_id: i64) -> ClResult<bool> {
+	Ok(org_id == app.store.root_org_id().await?)
+}
+
 /// A role name no `app.member_role` (or, for an account role, `app.account_role`) declared.
 fn unknown_app_role() -> Error {
 	Error::coded(StatusCode::BAD_REQUEST, "E-AUTH-APP-ROLE", "unknown app role")
@@ -1544,9 +1550,12 @@ impl Auth {
 		// A membership nobody has accepted discloses nothing about the invitee: otherwise
 		// re-roling an invitation is an oracle.
 		let accepted = store.accepted_membership_role(org.id, target.id).await?.is_some();
+		self.guard_root_grant(ctx, org.id).await?;
+		self.guard_reach(ctx, org.id, target.id).await?;
 
 		// Clears `app_role` too: a label mapped to the old rank would outlive the demotion.
-		if !store.set_app_role(org.id, target.id, None, role).await? {
+		let inherits = self.grant_inherits(ctx, org.id, role, true).await?;
+		if !store.set_app_role(org.id, target.id, None, role, inherits).await? {
 			return Err(Error::conflict("the owner's role cannot be changed"));
 		}
 		// Read back, not `Timestamp::now()`: the route used to report now for a membership
@@ -1578,7 +1587,8 @@ impl Auth {
 	/// declared app role `app_role` and the rank it maps to; effective `ADMIN` on `org` required.
 	/// Setting an app role always sets its rank, so it can demote. Neither the `OWNER`'s membership nor a name
 	/// mapping to `OWNER` is settable here (`E-AUTH-FORBIDDEN`); an undeclared name is
-	/// `E-AUTH-APP-ROLE`. The membership must be direct: `app_role` is never inherited.
+	/// `E-AUTH-APP-ROLE`. The membership must be direct. The rank reaches `org`'s descendants only
+	/// when the name was declared `#{inherit: true}`; the name itself is never inherited.
 	pub async fn set_member_app_role(
 		&self,
 		ctx: &Ctx,
@@ -1587,7 +1597,8 @@ impl Auth {
 		app_role: &str,
 	) -> ClResult<()> {
 		let org = self.admin_on(ctx, org).await?;
-		let rank = MemberRoles::rank(&self.app, app_role).ok_or_else(unknown_app_role)?;
+		let declared = MemberRoles::get(&self.app, app_role).ok_or_else(unknown_app_role)?;
+		let rank = declared.rank;
 		if rank == Role::Owner {
 			return Err(owner_app_role());
 		}
@@ -1598,7 +1609,10 @@ impl Auth {
 			Some(Role::Owner) => return Err(owner_app_role()),
 			Some(_) => {}
 		}
-		if !store.set_app_role(org.id, target.id, Some(app_role), rank).await? {
+		self.guard_root_grant(ctx, org.id).await?;
+		self.guard_reach(ctx, org.id, target.id).await?;
+		let inherits = self.grant_inherits(ctx, org.id, rank, declared.inherit).await?;
+		if !store.set_app_role(org.id, target.id, Some(app_role), rank, inherits).await? {
 			return Err(owner_app_role());
 		}
 		mintworks_core::audit::log(
@@ -1631,6 +1645,8 @@ impl Auth {
 		if current == Role::Owner {
 			return Err(Error::conflict("the owner's membership cannot be removed"));
 		}
+		self.guard_root_grant(ctx, org.id).await?;
+		self.guard_reach(ctx, org.id, target.id).await?;
 
 		if !store.remove_membership(org.id, target.id).await? {
 			return Err(Error::conflict("the owner's membership cannot be removed"));
@@ -1648,6 +1664,8 @@ impl Auth {
 	/// Removing the `OWNER` is still `E-CORE-CONFLICT`.
 	pub async fn remove_member_by_email(&self, ctx: &Ctx, email: &str) -> ClResult<()> {
 		let (_caller, org, _role) = self.admin_of(ctx).await?;
+		// Before the lookup: on root, a step-up refusal only for members was an existence oracle.
+		self.guard_root_grant(ctx, org.id).await?;
 		let email = email.trim().to_lowercase();
 		register::validate(&email)?;
 		let store = self.store();
@@ -1661,6 +1679,7 @@ impl Auth {
 			None => return Ok(()),
 			Some(_) => {}
 		}
+		self.guard_reach(ctx, org.id, target.id).await?;
 		// `false` is not an error here: it means the row vanished concurrently, which is the
 		// outcome the caller asked for.
 		if !store.remove_membership(org.id, target.id).await? {
@@ -1716,7 +1735,8 @@ impl Auth {
 	/// Create an organisation with the caller as its `OWNER`. `parent: Some` needs effective
 	/// `ADMIN` on a non-`PERSONAL` parent; `None` hangs it under a `SHARED`/`ROOT` active org the
 	/// caller administers, else under the root. `app_role` labels the creator's membership (any
-	/// declared name, `E-AUTH-APP-ROLE` otherwise); the rank stays `OWNER`. `E-AUTH-ORG-LIMIT` at
+	/// declared name, `E-AUTH-APP-ROLE` otherwise); the rank stays `OWNER`, inherited by the new
+	/// org's descendants whatever the name's `inherit`. `E-AUTH-ORG-LIMIT` at
 	/// `auth.max_orgs_per_account` organisations owned.
 	pub async fn create_org_in(
 		&self,
@@ -1762,6 +1782,10 @@ impl Auth {
 		let parent_id = match (parent, ctx.org_id) {
 			(Some(uid), _) => {
 				let p = self.admin_on(ctx, uid).await?;
+				// A child inherits the parent's admins, so a non-inheriting admin would gain reach.
+				if !self.grant_inherits(ctx, p.id, Role::Admin, true).await? {
+					return Err(forbidden());
+				}
 				if p.kind == OrgKind::Personal {
 					return Err(Error::conflict("a personal org cannot be a parent"));
 				}
@@ -1774,14 +1798,21 @@ impl Auth {
 					OrgKind::Root | OrgKind::Shared => {
 						mintworks_core::auth_mw::require_role_on(&self.app, ctx, id, Role::Admin)
 							.await?;
+						if !self.grant_inherits(ctx, id, Role::Admin, true).await? {
+							return Err(forbidden());
+						}
 						id
 					}
 				}
 			}
 			(None, None) => self.app.store.root_org_id().await?,
 		};
+		if store.org_depth(parent_id).await? + 1 >= crate::store::MAX_ORG_DEPTH {
+			return Err(Error::conflict("the org tree is at its depth limit"));
+		}
+		// The creator's OWNER always inherits, whatever the label: no route can relabel an OWNER.
 		if let Some(n) = app_role {
-			MemberRoles::rank(&self.app, n).ok_or_else(unknown_app_role)?;
+			MemberRoles::get(&self.app, n).ok_or_else(unknown_app_role)?;
 		}
 		let org = store
 			.create_org_as(OrgKind::Shared, parent_id, name, account.id, billing_currency, app_role)
@@ -1842,17 +1873,20 @@ impl Auth {
 		if role == Role::Owner {
 			return Err(Error::conflict("OWNER cannot be assigned through this route"));
 		}
+		self.guard_root_grant(ctx, org.id).await?;
 		let email = email.trim().to_lowercase();
 		// The same validation `register` runs, not a `contains('@')` of its own: `accounts.email`
 		// has no CHECK, so a header-injecting address stored fine and only failed at
 		// `Mailbox::parse` inside the `SEND_EMAIL` job, long after the admin saw its `204`.
 		register::validate(&email)?;
 		let ttl = self.app.settings.int("auth.invite_ttl_days").await?;
+		let params =
+			self.invite_params(ctx, org.id, role, json!({ "role": role.as_str() })).await?;
 		let req = CreateRef {
 			ref_type: "org_invite".to_owned(),
 			target: Some(org.uid.to_string()),
 			email: Some(email.clone()),
-			params: Some(json!({ "role": role.as_str() })),
+			params: Some(params),
 			uses_left: Some(1),
 			expires_at: Some(Timestamp(Timestamp::now().0 + ttl * 86_400)),
 			..CreateRef::default()
@@ -1981,6 +2015,7 @@ impl Auth {
 		if role == Role::Owner {
 			return Err(Error::conflict("OWNER cannot be assigned through an invite"));
 		}
+		self.guard_root_grant(ctx, org.id).await?;
 		let now = Timestamp::now().0;
 		let ttl = self.app.settings.int("auth.invite_ttl_days").await? * 86_400;
 		let expires_at = match opts.expires_at {
@@ -1996,10 +2031,13 @@ impl Auth {
 				"an ADMIN invite code needs usesLeft and an expiry within auth.invite_ttl_days",
 			));
 		}
+		// The minter's standing at mint authorised the code, so the cap is fixed here.
+		let params = json!({ "role": role.as_str(), "appRole": opts.app_role });
+		let params = self.invite_params(ctx, org.id, role, params).await?;
 		let req = CreateRef {
 			ref_type: "org_invite".to_owned(),
 			target: Some(org.uid.to_string()),
-			params: Some(json!({ "role": role.as_str(), "appRole": opts.app_role })),
+			params: Some(params),
 			uses_left: opts.uses_left,
 			expires_at,
 			..CreateRef::default()
@@ -2949,6 +2987,76 @@ impl Auth {
 		)
 		.await;
 		Ok(())
+	}
+
+	/// Whether a grant by `ctx` on `org_id` at `rank` may reach descendants: only when the granter
+	/// reaches them at `rank` or above, so a non-inheriting admin cannot hand out reach it lacks.
+	/// An unescalated `Operator`/`System` is uncapped; an escalated one answers for `on_behalf_of`.
+	async fn grant_inherits(
+		&self,
+		ctx: &Ctx,
+		org_id: i64,
+		rank: Role,
+		inherit: bool,
+	) -> ClResult<bool> {
+		if root_inherits(&self.app, org_id).await? {
+			return Ok(true);
+		}
+		if !inherit {
+			return Ok(false);
+		}
+		let granter = match ctx.actor {
+			Actor::Operator { .. } | Actor::System { .. } if !ctx.is_escalated() => {
+				return Ok(true);
+			}
+			Actor::System { .. } => match ctx.on_behalf_of {
+				Some(id) => id,
+				None => return Ok(false),
+			},
+			// A key is bound to its own org (`auth_mw::member_role_on`), never its descendants.
+			Actor::Key { .. } => return Ok(false),
+			_ => match ctx.actor.account_id() {
+				Some(id) => id,
+				None => return Ok(false),
+			},
+		};
+		Ok(self.app.store.org_reach_role(granter, org_id).await? >= Some(rank))
+	}
+
+	/// An `org_invite`'s `params`, with `inherits: false` when the minter may not pass reach.
+	async fn invite_params(
+		&self,
+		ctx: &Ctx,
+		org_id: i64,
+		role: Role,
+		mut params: Value,
+	) -> ClResult<Value> {
+		if !self.grant_inherits(ctx, org_id, role, true).await? {
+			params["inherits"] = json!(false);
+		}
+		Ok(params)
+	}
+
+	/// Changing or removing a holder who reaches descendants as ADMIN+ needs that reach yourself:
+	/// otherwise a non-inheriting admin strips rights over orgs it cannot see.
+	async fn guard_reach(&self, ctx: &Ctx, org_id: i64, target_id: i64) -> ClResult<()> {
+		match self.app.store.org_reach_role(target_id, org_id).await? {
+			Some(r) if r >= Role::Admin && !self.grant_inherits(ctx, org_id, r, true).await? => {
+				Err(forbidden())
+			}
+			_ => Ok(()),
+		}
+	}
+
+	/// Every root-org membership change — a grant, since even `MEMBER` reads every org, and any
+	/// removal — needs a real operator with step-up: an escalated ctx fails `require_operator`,
+	/// a key or impersonation token `require_stepup`.
+	async fn guard_root_grant(&self, ctx: &Ctx, org_id: i64) -> ClResult<()> {
+		if org_id != self.app.store.root_org_id().await? {
+			return Ok(());
+		}
+		require_operator(&self.app, ctx).await?;
+		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await
 	}
 
 	/// The shared gate of the two methods above: operator, step-up, then the subject. An

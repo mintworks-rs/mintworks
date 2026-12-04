@@ -215,6 +215,9 @@ async fn enqueue_nav_report(
 		.bind(invoice_job_key(invoice_id))
 		.bind(at.0)
 		.bind(Timestamp::now().0)
+		.bind(None::<i64>)
+		.bind(None::<i64>)
+		.bind(None::<i64>)
 		.fetch_optional(c)
 		.await
 		.db()?;

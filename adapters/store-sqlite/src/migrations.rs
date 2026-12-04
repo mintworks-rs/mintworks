@@ -1064,6 +1064,17 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	if from < 61 {
+		sqlx::raw_sql(
+			"ALTER TABLE jobs ADD COLUMN confined_org_id INTEGER;
+			ALTER TABLE jobs ADD COLUMN on_behalf_of INTEGER;
+			ALTER TABLE jobs ADD COLUMN via_key_id INTEGER;
+			ALTER TABLE memberships ADD COLUMN inherits INTEGER NOT NULL DEFAULT 1;",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
 	Ok(())
 }
 

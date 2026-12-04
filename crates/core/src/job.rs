@@ -25,6 +25,7 @@
 use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
 
 use crate::{
+	ctx::Ctx,
 	error::{ClResult, Error, Retry},
 	settings::Settings,
 	store::CoreStore,
@@ -61,6 +62,19 @@ pub const KIND_SEND_EMAIL: &str = "SEND_EMAIL";
 /// Without the split, `KIND_ALERT_SWEEP`'s 60s period minted one permanently unreclaimable
 /// `DONE` row per minute.
 pub const PERIODIC_KEY_PREFIX: &str = "periodic:";
+
+/// Prefix [`enqueue_as`] stores a confined job's `dedup_key` under, as `confined:<org_id>:<key>`:
+/// a script's key sharing the framework's namespace could take `nav:invoice:…` first and
+/// silence the filing. An unconfined insert may not use it.
+pub const CONFINED_KEY_PREFIX: &str = "confined:";
+
+/// Which reserved prefix `key` starts with, if any. Case-insensitive because `job_sweep`'s `LIKE`
+/// is (`case_sensitive_like` is off), so `PERIODIC:x` would pass a case-sensitive guard.
+pub fn reserved_key_prefix(key: &str) -> Option<&'static str> {
+	[PERIODIC_KEY_PREFIX, CONFINED_KEY_PREFIX]
+		.into_iter()
+		.find(|p| key.get(..p.len()).is_some_and(|k| k.eq_ignore_ascii_case(p)))
+}
 
 /// How long [`Runner::run`] sleeps when it finds nothing to do.
 const IDLE: Duration = Duration::from_secs(5);
@@ -134,6 +148,20 @@ pub struct Job {
 	/// JSON, exactly as passed to [`enqueue`].
 	pub payload: String,
 	pub attempts: i64,
+	/// `None` for an unconfined (framework) job; see [`JobOrigin`].
+	pub origin: Option<JobOrigin>,
+}
+
+/// The confinement a job was enqueued under: its handler acts on `org_id` only, never as the
+/// unconfined system. Stored as `jobs.confined_org_id`/`on_behalf_of`/`via_key_id`; a non-NULL
+/// `confined_org_id` is the confined flag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobOrigin {
+	pub org_id: i64,
+	/// The account the job acts for, carried into the handler's ctx for audit.
+	pub on_behalf_of: Option<i64>,
+	/// The API key that queued it, re-checked at run time so revoking the key stops the job.
+	pub key_id: Option<i64>,
 }
 
 /// Queue a job. Returns the new row's id, or `None` when `dedup_key` is already taken — a
@@ -146,6 +174,9 @@ pub struct Job {
 /// a consumer key spelled `periodic:billing:cust_x` lost the permanent once-only record this
 /// module promises and a replayed enqueue re-ran the work. `Error::internal`, because the key
 /// is the programmer's, not the client's.
+///
+/// Framework-only: the job runs unconfined. A job enqueued on behalf of a request goes
+/// through [`enqueue_as`], which confines it to the caller's org.
 #[must_use = "a `None` means the dedup key was taken and nothing was enqueued"]
 pub async fn enqueue(
 	store: &Arc<dyn CoreStore>,
@@ -154,17 +185,77 @@ pub async fn enqueue(
 	dedup_key: Option<&str>,
 	run_at: Timestamp,
 ) -> ClResult<Option<i64>> {
-	// Case-insensitive, because `case_sensitive_like` is off by default: `PERIODIC:x` passed this
-	// guard as a permanent idempotency record and `job_sweep`'s `LIKE` then deleted it anyway.
-	if dedup_key.is_some_and(|k| {
-		k.get(..PERIODIC_KEY_PREFIX.len())
-			.is_some_and(|p| p.eq_ignore_ascii_case(PERIODIC_KEY_PREFIX))
-	}) {
-		return Err(Error::internal(format!(
-			"'{PERIODIC_KEY_PREFIX}' is reserved for periodic scheduling tokens"
-		)));
+	insert(store, kind, payload, dedup_key, run_at, None).await
+}
+
+/// [`enqueue`] under `ctx`'s confinement. A framework ctx ([`crate::auth_mw::require_framework`])
+/// enqueues unconfined; any other ctx, an unescalated `Operator` included, records a
+/// [`JobOrigin`] on its org, so the handler runs escalated and confined to it. A ctx with no org
+/// has nothing to confine to, one with no account to act for has nobody to re-check, and an
+/// impersonated one may not write: all are `E-AUTH-FORBIDDEN`. Operator-wide work belongs in a
+/// framework job. Only a kind marked [`Runner::confinable`] runs a confined row; any other fails it.
+#[must_use = "a `None` means the dedup key was taken and nothing was enqueued"]
+pub async fn enqueue_as(
+	store: &Arc<dyn CoreStore>,
+	ctx: &Ctx,
+	kind: &str,
+	payload: &str,
+	dedup_key: Option<&str>,
+	run_at: Timestamp,
+) -> ClResult<Option<i64>> {
+	if ctx.impersonated {
+		return Err(Error::coded(
+			axum::http::StatusCode::FORBIDDEN,
+			"E-AUTH-FORBIDDEN",
+			"an impersonation session cannot enqueue jobs",
+		));
 	}
-	store.job_enqueue(kind, payload, dedup_key, run_at).await
+	let origin = match crate::auth_mw::require_framework(ctx) {
+		Ok(()) => None,
+		Err(forbidden) => {
+			let Some(org_id) = ctx.org_id else { return Err(forbidden) };
+			// The rule `Ctx::as_system` uses: a plain user ctx carries no `on_behalf_of`.
+			let Some(acc) = ctx.actor.account_id().or(ctx.on_behalf_of) else {
+				return Err(Error::coded(
+					axum::http::StatusCode::FORBIDDEN,
+					"E-AUTH-FORBIDDEN",
+					"no account to act for",
+				));
+			};
+			let key_id = match ctx.actor {
+				crate::ctx::Actor::Key { key_id, .. } => Some(key_id),
+				_ => ctx.via_key_id,
+			};
+			Some(JobOrigin { org_id, on_behalf_of: Some(acc), key_id })
+		}
+	};
+	let key = match (&origin, dedup_key) {
+		(Some(o), Some(k)) => Some(format!("{CONFINED_KEY_PREFIX}{}:{k}", o.org_id)),
+		_ => dedup_key.map(str::to_owned),
+	};
+	insert(store, kind, payload, key.as_deref(), run_at, origin.as_ref()).await
+}
+
+async fn insert(
+	store: &Arc<dyn CoreStore>,
+	kind: &str,
+	payload: &str,
+	dedup_key: Option<&str>,
+	run_at: Timestamp,
+	origin: Option<&JobOrigin>,
+) -> ClResult<Option<i64>> {
+	match dedup_key.and_then(reserved_key_prefix) {
+		Some(PERIODIC_KEY_PREFIX) => {
+			return Err(Error::internal(format!(
+				"'{PERIODIC_KEY_PREFIX}' is reserved for periodic scheduling tokens"
+			)));
+		}
+		Some(p) if origin.is_none() => {
+			return Err(Error::internal(format!("'{p}' is reserved for confined jobs' keys")));
+		}
+		_ => {}
+	}
+	store.job_enqueue(kind, payload, dedup_key, run_at, origin).await
 }
 
 /// What [`ensure`] found under the key.
@@ -187,7 +278,9 @@ pub enum Ensured {
 /// `wake` also pulls a `PENDING` row forward to `at`. A supervisor passes `false`, so that its
 /// pass never defeats a backoff or a handler's own deferral.
 ///
-/// Through [`enqueue`], so a [`PERIODIC_KEY_PREFIX`] key is refused here too.
+/// Through [`enqueue`], so a [`PERIODIC_KEY_PREFIX`] key is refused here too. Fails with
+/// `Error::internal` when `key` is held by a row of another kind or by a confined row, neither
+/// of which it can revive.
 pub async fn ensure(
 	store: &Arc<dyn CoreStore>,
 	kind: &str,
@@ -196,16 +289,26 @@ pub async fn ensure(
 	at: Timestamp,
 	wake: bool,
 ) -> ClResult<Ensured> {
-	if enqueue(store, kind, payload, Some(key), at).await?.is_some() {
-		return Ok(Ensured::Queued);
+	let keys = [key.to_owned()];
+	// A second round covers the holder finishing, or being swept, between the steps.
+	for _ in 0..2 {
+		if enqueue(store, kind, payload, Some(key), at).await?.is_some() {
+			return Ok(Ensured::Queued);
+		}
+		if store.job_revive(key, kind, payload, at).await? > 0 {
+			return Ok(Ensured::Revived);
+		}
+		if store.job_key_live(key, kind).await? {
+			if wake {
+				store.job_wake(&keys, at).await?;
+			}
+			return Ok(Ensured::Live);
+		}
 	}
-	if store.job_revive(key, payload, at).await? > 0 {
-		return Ok(Ensured::Revived);
-	}
-	if wake {
-		store.job_wake(&[key.to_owned()], at).await?;
-	}
-	Ok(Ensured::Live)
+	Err(Error::internal(format!(
+		"dedup key {key} is held by a row of another kind, or a confined one, that ensure cannot \
+		 revive"
+	)))
 }
 
 /// Whether a job of this kind is still able to run. A periodic chain is seeded only when it
@@ -287,6 +390,7 @@ struct Entry {
 	handler: Handler,
 	/// `Some(seconds)` re-enqueues the kind that far ahead each time it completes.
 	period: Option<i64>,
+	confinable: bool,
 }
 
 /// The worker: a kind -> handler registry plus the drain loop.
@@ -358,7 +462,15 @@ impl Runner {
 		Fut: Future<Output = ClResult<Next>> + Send + 'static,
 	{
 		let handler: Handler = Box::new(move |job| Box::pin(f(job)));
-		self.handlers.insert(kind, Entry { handler, period: None });
+		self.handlers.insert(kind, Entry { handler, period: None, confinable: false });
+	}
+
+	/// Mark registered `kind` as one whose handler reads [`Job::origin`] and runs confined; any
+	/// other kind fails a confined row rather than run it unconfined.
+	pub fn confinable(&mut self, kind: &'static str) {
+		if let Some(e) = self.handlers.get_mut(kind) {
+			e.confinable = true;
+		}
 	}
 
 	/// Whether a handler for `kind` is registered.
@@ -378,7 +490,7 @@ impl Runner {
 			let fut = f(job);
 			Box::pin(async move { fut.await.map(|()| Next::Done) })
 		});
-		self.handlers.insert(kind, Entry { handler, period });
+		self.handlers.insert(kind, Entry { handler, period, confinable: false });
 	}
 
 	/// Drain forever — `tokio::spawn(Arc::clone(&runner).run(i))` at startup, once per worker `i`.
@@ -538,6 +650,10 @@ impl Runner {
 				.await;
 			return Ok(true);
 		};
+		if job.origin.is_some() && !entry.confinable {
+			self.terminate_hard(job.id, now, "kind does not run confined jobs", None).await;
+			return Ok(true);
+		}
 		// Handed to a task, or one panicking handler ends `run()` for good and every later job
 		// with it. `panicked` carries past the retry class so the panic takes the normal
 		// backoff: the `Error::internal` standing in for it classes `Retry::Never`.
@@ -743,6 +859,10 @@ impl Runner {
 		period: i64,
 		elapsed: i64,
 	) -> ClResult<()> {
+		// A confined run of a periodic kind neither carries nor starts the framework chain.
+		if job.origin.is_some() {
+			return Ok(());
+		}
 		// Fixed-rate from the tick's *start* so runs do not drift — but never behind the handler
 		// that just ran. One that outran its period landed `next` in the past and spun: an
 		// hourly `NAV_SWEEP` during an outage became a continuous loop against a government API.
@@ -751,7 +871,7 @@ impl Runner {
 		// Straight to the store: the runner mints the reserved prefix `enqueue` refuses.
 		if self
 			.store
-			.job_enqueue(&job.kind, &job.payload, Some(&key), next)
+			.job_enqueue(&job.kind, &job.payload, Some(&key), next, None)
 			.await?
 			.is_some()
 		{
@@ -772,7 +892,7 @@ impl Runner {
 			let key = format!("{PERIODIC_KEY_PREFIX}{}:{}", job.kind, next.0);
 			if self
 				.store
-				.job_enqueue(&job.kind, &job.payload, Some(&key), next)
+				.job_enqueue(&job.kind, &job.payload, Some(&key), next, None)
 				.await?
 				.is_none()
 			{

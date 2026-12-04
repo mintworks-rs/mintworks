@@ -18,7 +18,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`]. Independent of the SQLite adapter's numbering: no PostgreSQL
 /// database was ever upgraded from those versions.
-pub const VERSION: i64 = 32;
+pub const VERSION: i64 = 33;
 
 /// The oldest version this build upgrades from.
 pub const OLDEST_UPGRADABLE: i64 = 1;
@@ -117,7 +117,12 @@ CREATE TABLE jobs (
 	done_at		BIGINT,
 	err_code	TEXT,				-- `Error::parts()`; NULL when no `Error` stood behind it
 	claimed_at	BIGINT,				-- `job_reclaim`'s age predicate
-	result		TEXT				-- a handler's output, read back by dedup_key
+	result		TEXT,				-- a handler's output, read back by dedup_key
+	-- The enqueuer's confinement (`JobOrigin`); non-NULL `confined_org_id` is the confined flag.
+	-- Nullable, no FK.
+	confined_org_id	BIGINT,
+	on_behalf_of	BIGINT,				-- the account a confined job acts for
+	via_key_id	BIGINT				-- the API key that queued it, re-checked at run time
 );
 
 -- `(run_at, id)` so the claim's `ORDER BY run_at, id` reads off the index.
@@ -239,6 +244,7 @@ CREATE TABLE memberships (
 	role		TEXT NOT NULL CHECK (role IN ('OWNER','ADMIN','MEMBER')),
 	accepted_at	BIGINT,				-- NULL only on legacy rows; `token::pick_org` skips them
 	app_role	TEXT,				-- an `app.member_role` name; direct only, never inherited
+	inherits	BOOLEAN NOT NULL DEFAULT TRUE,	-- `role` reaches descendants; FALSE only for a non-inheriting app role
 	created_at	BIGINT NOT NULL,
 	PRIMARY KEY (org_id, account_id)
 );

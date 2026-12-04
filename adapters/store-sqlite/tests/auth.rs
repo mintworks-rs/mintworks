@@ -20,7 +20,7 @@ mintworks_store_conformance::auth_ext_tests!(SqliteHarness);
 /// failing.
 ///
 /// The two statements are copies of `core.rs`'s `account_for_token` and `org_membership_role`
-/// (`ancestors`/`BEST_ROLE` are `pub(crate)`), so they move together.
+/// (`best` is private), so they move together.
 #[tokio::test]
 async fn the_per_request_auth_queries_do_not_scan() {
 	let h = SqliteHarness::fresh("auth-plans").await.unwrap();
@@ -42,7 +42,8 @@ async fn the_per_request_auth_queries_do_not_scan() {
 	   LIMIT 16 \
 	 ) SELECT o.id, (SELECT MAX(CASE m.role WHEN 'OWNER' THEN 3 WHEN 'ADMIN' THEN 2 ELSE 1 END) \
 	   FROM memberships m JOIN anc ON m.org_id = anc.id \
-	  WHERE m.account_id = ? AND m.accepted_at IS NOT NULL) \
+	  WHERE m.account_id = ? AND m.accepted_at IS NOT NULL AND (anc.depth = 0 OR m.inherits) \
+	    AND EXISTS (SELECT 1 FROM anc ra JOIN orgs ro ON ro.id = ra.id WHERE ro.kind = 'ROOT')) \
 	   FROM orgs o WHERE o.uid = ? AND o.status = 'ACTIVE'";
 
 	let cases = [
