@@ -13,7 +13,7 @@ mod sse;
 mod structured;
 mod wire;
 
-pub use config::Target;
+pub use config::{Target, parse_profile};
 pub use fake::{Canned, FakeQueue};
 pub use prompts::Prompts;
 pub use prompts::lang_code;
