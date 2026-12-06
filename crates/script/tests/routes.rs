@@ -48,6 +48,7 @@ pub async fn main(app) {
 	app.post("/api/echo-small", echo).max_body(16);
 	app.post("/api/upload", upload).raw().max_body(4 * 1024 * 1024);
 	app.get("/api/upload/{uid}", download);
+	app.post("/api/upload-pdf", upload_pdf).raw();
 	app.post("/api/blob-from", blob_from);
 	app.post("/api/budgets", budgets);
 	app.post("/api/boom", boom);
@@ -152,7 +153,24 @@ pub async fn blob_from(ctx, req) {
 pub async fn budgets(ctx, req) {
 	spend::set_budgets(sys::escalate(ctx)?, "s", [#{ window: "day", cap: 10 }, #{ window: 60, cap: 5 }]).await?;
 	let refused = spend::set_budgets(sys::escalate(ctx)?, "s", [#{ window: "fortnight", cap: 1 }]).await.is_err();
-	#{ windows: spend::windows(ctx, "s").await?, refused: refused }
+	let ensured = spend::ensure_budgets(sys::escalate(ctx)?, "s", [#{ window: 60, cap: 5 }, #{ window: "day", cap: 10 }]).await?;
+	let same = spend::ensure_budgets(ctx, "s", [#{ window: "day", cap: 10 }, #{ window: 60, cap: 5 }]).await.is_ok();
+	let changed = spend::ensure_budgets(ctx, "s", [#{ window: 60, cap: 6 }]).await.is_err();
+	spend::record(ctx, #{ provider: "p", step: "t", subject: "s", costMicroEur: 5 }).await?;
+	let summary = spend::summarize(spend::windows(ctx, "s").await?)?;
+	#{
+		windows: spend::windows(ctx, "s").await?,
+		refused: refused,
+		ensured: ensured.len(),
+		same: same,
+		changed: changed,
+		summary: summary,
+	}
+}
+
+pub async fn upload_pdf(ctx, req) {
+	blob::put(ctx, req.body, #{ org: req.query.org, mime: "application/pdf", sniff: true }).await?;
+	#{}
 }
 
 pub async fn download(ctx, req) {
@@ -2192,6 +2210,34 @@ async fn spend_windows_take_seconds_or_a_calendar_unit() {
 	assert_eq!(ws[1]["window"], "day");
 	assert!(ws[1]["resetsAt"].is_i64(), "{body}");
 	assert!(ws[0].get("resetsAt").is_some(), "{body}");
+	assert_eq!((body["ensured"].clone(), body["same"].clone()), (json!(2), json!(true)));
+	assert_eq!(body["changed"], true, "an unescalated rewrite is refused");
+	// 5 of the 60 s window's 5 spent: paused until the booking ages out; the day is half full.
+	let summary = &body["summary"];
+	assert_eq!(summary["paused"], true, "{body}");
+	assert_eq!(summary["reopenAt"], ws[0]["reopenAt"], "{body}");
+	assert!(summary["reopenAt"].is_i64(), "{body}");
+	let pct: Vec<_> = summary["list"].as_array().unwrap().iter().map(|w| &w["percent"]).collect();
+	assert_eq!(pct, [&json!(100), &json!(50)]);
+}
+
+/// `blob::put(…, #{sniff: true})` refuses a body whose magic bytes are not of `mime`.
+#[tokio::test]
+async fn a_sniffed_put_refuses_a_body_of_another_type() {
+	let (_db, app, router, _store) =
+		serve("upload-pdf", mintworks_auth::routes::consent_gate(), true).await;
+	let tok = token(&app, ORG_A).await;
+	for (bytes, ok) in [(&b"<html>not a pdf"[..], false), (&b"%PDF-1.7\n%%EOF"[..], true)] {
+		let req = Request::builder()
+			.method("POST")
+			.uri(format!("/api/upload-pdf?org={ORG_A}"))
+			.header("authorization", format!("Bearer {tok}"))
+			.header("content-type", "application/octet-stream")
+			.body(Body::from(bytes.to_vec()))
+			.unwrap();
+		let (status, body) = send(&router, req).await;
+		assert_eq!(status.is_success(), ok, "{status} {body}");
+	}
 }
 
 #[tokio::test]

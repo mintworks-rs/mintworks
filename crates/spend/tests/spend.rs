@@ -153,17 +153,43 @@ async fn check_refuses_once_a_window_is_spent() {
 				cap: 100,
 				spent: 10,
 				oldest: Some(Timestamp(now - 30)),
-				resets_at: Some(Timestamp(now + 30)),
+				resets_at: Some(Timestamp(now + 31)),
+				reopen_at: None,
 			},
 			BudgetWindow {
 				window: Window::Secs(3_600),
 				cap: 10,
 				spent: 10,
 				oldest: Some(Timestamp(now - 30)),
-				resets_at: Some(Timestamp(now + 3_570)),
+				resets_at: Some(Timestamp(now + 3_571)),
+				reopen_at: Some(Timestamp(now + 3_571)),
 			},
 		]
 	);
+}
+
+/// `ensure_budgets` rewrites only a differing set: equal (in any order) passes even for a ctx
+/// that may not set budgets; a changed cap needs a manager and is stored.
+#[tokio::test]
+async fn ensure_budgets_rewrites_only_when_the_set_differs() {
+	let db = TmpDb::new("ensure");
+	let app = app(&db).await;
+	let user = Ctx::system("t").as_user(1);
+	let want = [(DAY, 10), (Window::Secs(60), 5)];
+	assert!(spend::ensure_budgets(&app, &user, "s", &want).await.is_err(), "a first write");
+	let rows = spend::ensure_budgets(&app, &sys(), "s", &want).await.unwrap();
+	assert_eq!(rows.len(), 2);
+	let swapped = [(Window::Secs(60), 5), (DAY, 10)];
+	let same = spend::ensure_budgets(&app, &user, "s", &swapped).await.unwrap();
+	assert_eq!(same, rows, "no rewrite: the user ctx is not refused");
+	let more = [(DAY, 20), (Window::Secs(60), 5)];
+	assert!(spend::ensure_budgets(&app, &user, "s", &more).await.is_err(), "a changed cap");
+	let rows = spend::ensure_budgets(&app, &sys(), "s", &more).await.unwrap();
+	assert!(rows.iter().any(|w| w.window == DAY && w.cap == 20), "{rows:?}");
+	let fewer = [(DAY, 20)];
+	assert_eq!(spend::ensure_budgets(&app, &sys(), "s", &fewer).await.unwrap().len(), 1);
+	let twice = spend::ensure_budgets(&app, &user, "s", &[(DAY, 10), (DAY, 10)]).await;
+	assert_eq!(twice.unwrap_err().parts().1, "E-CORE-VALIDATION", "validated before the gate");
 }
 
 /// The day window's period start and end, for a zone without DST that day.

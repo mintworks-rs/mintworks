@@ -241,6 +241,23 @@ impl SpendStore for SqliteStore {
 			})
 			.collect()
 	}
+
+	async fn usage_since(
+		&self,
+		subject: &str,
+		since: Timestamp,
+	) -> ClResult<Vec<(Timestamp, i64)>> {
+		let rows: Vec<(i64, i64)> = sqlx::query_as(
+			"SELECT at, cost_micro_eur FROM spend_ledger WHERE subject = ? AND at >= ?
+			  ORDER BY at, id",
+		)
+		.bind(subject)
+		.bind(since.0)
+		.fetch_all(&mut *self.reader().await?)
+		.await
+		.db()?;
+		Ok(rows.into_iter().map(|(at, cost)| (Timestamp(at), cost)).collect())
+	}
 }
 
 // vim: ts=4

@@ -681,6 +681,7 @@ macro_rules! spend_tests {
 			budget_windows_replace_as_a_set_and_clear,
 			budget_windows_sum_one_subject_since_and_report_the_oldest,
 			budget_windows_sum_calendar_windows_from_their_period_start,
+			usage_since_orders_one_subjects_rows,
 			subject_forget_drops_budgets_and_keeps_the_spend,
 		], multi_thread: []);
 	};

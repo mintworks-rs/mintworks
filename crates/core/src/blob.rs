@@ -137,6 +137,23 @@ pub fn sniff_image(head: &[u8]) -> Option<&'static str> {
 	}
 }
 
+/// The MIME type `head` (a body's first bytes) starts with, by magic bytes: [`sniff_image`]'s
+/// two, `application/pdf`, `image/webp` and `application/zip` (a DOCX, XLSX, … too); `None` for
+/// anything else, text included. Twelve bytes are enough.
+pub fn sniff(head: &[u8]) -> Option<&'static str> {
+	if let Some(m) = sniff_image(head) {
+		Some(m)
+	} else if head.starts_with(b"%PDF-") {
+		Some("application/pdf")
+	} else if head.starts_with(b"RIFF") && head.get(8..12) == Some(&b"WEBP"[..]) {
+		Some("image/webp")
+	} else if head.starts_with(b"PK\x03\x04") {
+		Some("application/zip")
+	} else {
+		None
+	}
+}
+
 impl Drop for Upload {
 	fn drop(&mut self) {
 		if let Some(p) = self.path.take() {
@@ -712,6 +729,20 @@ mod tests {
 		assert_eq!(sniff_image(b"GIF89a"), None);
 		assert_eq!(sniff_image(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"), None);
 		assert_eq!(sniff_image(b""), None);
+	}
+
+	#[test]
+	fn sniff_knows_pdf_webp_and_zip_too() {
+		assert_eq!(sniff(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
+		assert_eq!(sniff(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+		assert_eq!(sniff(b"%PDF-1.7\n"), Some("application/pdf"));
+		assert_eq!(sniff(b"RIFF\x24\0\0\0WEBPVP8 "), Some("image/webp"));
+		assert_eq!(sniff(b"RIFF\x24\0\0\0WAVEfmt "), None);
+		assert_eq!(sniff(b"RIFF\x24\0\0\0WE"), None);
+		assert_eq!(sniff(b"PK\x03\x04\x14\0"), Some("application/zip"));
+		assert_eq!(sniff(b"\"%PDF-1.7\""), None);
+		assert_eq!(sniff(b"hello"), None);
+		assert_eq!(sniff(b""), None);
 	}
 }
 

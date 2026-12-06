@@ -152,7 +152,10 @@ pub async fn check(app: &App, subject: Option<&str>) -> ClResult<()> {
 		));
 	}
 	if let Some(subject) = subject
-		&& let Some(w) = windows(app, subject).await?.into_iter().find(|w| w.spent >= w.cap)
+		&& let Some(w) = base_windows(app, &*store, subject, Timestamp::now())
+			.await?
+			.into_iter()
+			.find(|w| w.spent >= w.cap)
 	{
 		return Err(Error::coded(
 			StatusCode::PAYMENT_REQUIRED,
@@ -171,9 +174,12 @@ pub struct BudgetWindow {
 	pub spent: i64,
 	/// `at` of the oldest usage row inside the window.
 	pub oldest: Option<Timestamp>,
-	/// When the window's spend next drops: `oldest + secs` for a rolling window (`None` while
+	/// When the window's spend next drops: `oldest + secs + 1` for a rolling window (`None` while
 	/// nothing is spent), the end of the current period for a calendar one.
 	pub resets_at: Option<Timestamp>,
+	/// When spend falls back below the cap; `Some` only while `spent >= cap > 0`. A rolling
+	/// window may need more than its oldest row to age out, so this can be after `resets_at`.
+	pub reopen_at: Option<Timestamp>,
 }
 
 /// Budgets are deployment policy: the framework (a job, a hook, an escalated script) or an
@@ -203,6 +209,11 @@ pub async fn set_budgets(
 	windows: &[(Window, i64)],
 ) -> ClResult<()> {
 	require_manager(app, ctx).await?;
+	validate_windows(windows)?;
+	store(app)?.budget_windows_set(subject, windows).await
+}
+
+fn validate_windows(windows: &[(Window, i64)]) -> ClResult<()> {
 	let mut seen = std::collections::HashSet::new();
 	for &(window, cap) in windows {
 		if matches!(window, Window::Secs(s) if s <= 0 || s > MAX_WINDOW_SECS) {
@@ -215,7 +226,7 @@ pub async fn set_budgets(
 			return Err(Error::validation("a budget window is given twice"));
 		}
 	}
-	store(app)?.budget_windows_set(subject, windows).await
+	Ok(())
 }
 
 /// Forgets `subject` (GDPR erase): drops its budget and windows and unlinks its usage rows,
@@ -235,24 +246,148 @@ pub async fn forget_subject(app: &App, ctx: &Ctx, subject: &str) -> ClResult<()>
 /// A store or settings failure.
 pub async fn windows(app: &App, subject: &str) -> ClResult<Vec<BudgetWindow>> {
 	let now = Timestamp::now();
+	let store = store(app)?;
+	let mut ws = base_windows(app, &*store, subject, now).await?;
+	fill_reopen(&*store, subject, now, &mut ws).await?;
+	Ok(ws)
+}
+
+/// [`windows`] without the rolling `reopen_at`, which needs a ledger scan per spent window.
+async fn base_windows(
+	app: &App,
+	store: &dyn SpendStore,
+	subject: &str,
+	now: Timestamp,
+) -> ClResult<Vec<BudgetWindow>> {
 	let tz = TimeZone::get(&app.settings.text("spend.calendar_tz").await?).map_err(bad)?;
 	let day = period(CalendarUnit::Day, now, &tz)?;
 	let week = period(CalendarUnit::Week, now, &tz)?;
 	let month = period(CalendarUnit::Month, now, &tz)?;
 	let starts = CalendarStarts { day: day.0, week: week.0, month: month.0 };
-	let rows = store(app)?.budget_windows(subject, now, &starts).await?;
-	Ok(rows
-		.into_iter()
-		.map(|(window, cap, spent, oldest)| {
-			let resets_at = match window {
-				Window::Secs(s) => oldest.map(|o| Timestamp(o.0.saturating_add(s))),
-				Window::Calendar(CalendarUnit::Day) => Some(day.1),
-				Window::Calendar(CalendarUnit::Week) => Some(week.1),
-				Window::Calendar(CalendarUnit::Month) => Some(month.1),
-			};
-			BudgetWindow { window, cap, spent, oldest, resets_at }
-		})
-		.collect())
+	let rows = store.budget_windows(subject, now, &starts).await?;
+	let mut out = Vec::with_capacity(rows.len());
+	for (window, cap, spent, oldest) in rows {
+		// A row counts while `at >= now - secs`, so it leaves the window one second after that.
+		let resets_at = match window {
+			Window::Secs(s) => oldest.map(|o| Timestamp(o.0.saturating_add(s).saturating_add(1))),
+			Window::Calendar(CalendarUnit::Day) => Some(day.1),
+			Window::Calendar(CalendarUnit::Week) => Some(week.1),
+			Window::Calendar(CalendarUnit::Month) => Some(month.1),
+		};
+		let reopen_at = match window {
+			Window::Calendar(_) if spent >= cap && cap > 0 => resets_at,
+			_ => None,
+		};
+		out.push(BudgetWindow { window, cap, spent, oldest, resets_at, reopen_at });
+	}
+	Ok(out)
+}
+
+/// Sets `reopen_at` on each spent rolling window of `ws`.
+async fn fill_reopen(
+	store: &dyn SpendStore,
+	subject: &str,
+	now: Timestamp,
+	ws: &mut [BudgetWindow],
+) -> ClResult<()> {
+	for w in ws {
+		if let Window::Secs(s) = w.window
+			&& w.spent >= w.cap
+			&& w.cap > 0
+		{
+			let usage = store.usage_since(subject, Timestamp(now.0 - s)).await?;
+			w.reopen_at = Some(rolling_reopen(&usage, w.spent, w.cap, s, now));
+		}
+	}
+	Ok(())
+}
+
+/// When a spent rolling window of `secs` falls below `cap`: the `at + secs + 1` of the row whose
+/// ageing out brings `spent` under it. `rows` are the window's `(at, cost)`, oldest first.
+fn rolling_reopen(
+	rows: &[(Timestamp, i64)],
+	spent: i64,
+	cap: i64,
+	secs: i64,
+	now: Timestamp,
+) -> Timestamp {
+	let mut left = spent;
+	let reopen = rows.iter().find(|(_, cost)| {
+		left -= cost;
+		left < cap
+	});
+	// Rows unlinked or backdated between the two reads leave `left >= cap`: the last row bounds it.
+	match reopen.or(rows.last()) {
+		Some((at, _)) => Timestamp(at.0.saturating_add(secs).saturating_add(1)),
+		None => now,
+	}
+}
+
+/// `subject`'s windows (as [`windows`]) after making them exactly `want`, `(window, cap)` each in
+/// any order: [`set_budgets`] runs only when the stored set differs, so a caller that is not a
+/// manager passes while nothing changes (a lazy sync of plan-derived caps).
+///
+/// # Errors
+/// [`set_budgets`]'s when a rewrite is needed, or a store or settings failure.
+pub async fn ensure_budgets(
+	app: &App,
+	ctx: &Ctx,
+	subject: &str,
+	want: &[(Window, i64)],
+) -> ClResult<Vec<BudgetWindow>> {
+	validate_windows(want)?;
+	let store = store(app)?;
+	let now = Timestamp::now();
+	let mut rows = base_windows(app, &*store, subject, now).await?;
+	let have: std::collections::HashSet<_> = rows.iter().map(|w| (w.window, w.cap)).collect();
+	let wanted: std::collections::HashSet<_> = want.iter().copied().collect();
+	if rows.len() == want.len() && have == wanted {
+		fill_reopen(&*store, subject, now, &mut rows).await?;
+		return Ok(rows);
+	}
+	set_budgets(app, ctx, subject, want).await?;
+	windows(app, subject).await
+}
+
+/// One window as its user may see it: no money, only how full it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowShare {
+	pub window: Window,
+	/// `min(100, spent * 100 / cap)`, floored; 100 for a cap of 0.
+	pub percent: i64,
+	pub resets_at: Option<Timestamp>,
+}
+
+/// [`summarize`]'s answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summary {
+	pub list: Vec<WindowShare>,
+	/// Some window's spend reached its cap.
+	pub paused: bool,
+	/// When every spent window is below its cap again: the latest of their `reopen_at`. `None`
+	/// when not paused, or never (a spent window with cap 0 or no `reopen_at`).
+	pub reopen_at: Option<Timestamp>,
+}
+
+/// What `rows` (as [`windows`] returns them) tell their subject: each window's share and whether
+/// calls are paused, until when.
+#[must_use]
+pub fn summarize(rows: &[BudgetWindow]) -> Summary {
+	let (mut paused, mut never, mut reopen) = (false, false, i64::MIN);
+	let mut list = Vec::with_capacity(rows.len());
+	for w in rows {
+		let percent = if w.cap > 0 { (w.spent.saturating_mul(100) / w.cap).min(100) } else { 100 };
+		if w.spent >= w.cap {
+			paused = true;
+			match w.reopen_at {
+				Some(r) if w.cap > 0 => reopen = reopen.max(r.0),
+				_ => never = true,
+			}
+		}
+		list.push(WindowShare { window: w.window, percent, resets_at: w.resets_at });
+	}
+	let reopen_at = (paused && !never).then_some(Timestamp(reopen));
+	Summary { list, paused, reopen_at }
 }
 
 /// The `[start, end)` of the `unit` period holding `now` in `tz`, each at local midnight (a
@@ -353,6 +488,56 @@ fn day_start() -> Timestamp {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// `resets_at` doubles as `reopen_at` where the window is spent, as for a calendar window.
+	fn bw(window: Window, cap: i64, spent: i64, resets_at: Option<i64>) -> BudgetWindow {
+		let resets_at = resets_at.map(Timestamp);
+		let reopen_at = resets_at.filter(|_| spent >= cap && cap > 0);
+		BudgetWindow { window, cap, spent, oldest: None, resets_at, reopen_at }
+	}
+
+	#[test]
+	fn a_rolling_window_reopens_when_enough_rows_age_out() {
+		let rows = [(Timestamp(100), 5), (Timestamp(200), 7), (Timestamp(300), 11)];
+		// 23 spent, cap 10: dropping the 5 leaves 18, the 7 leaves 11, the 11 leaves 0.
+		let now = Timestamp(400);
+		assert_eq!(rolling_reopen(&rows, 23, 10, 60, now), Timestamp(361));
+		assert_eq!(rolling_reopen(&rows, 23, 20, 60, now), Timestamp(161));
+		assert_eq!(rolling_reopen(&rows, 30, 1, 60, now), Timestamp(361), "a raced row");
+		assert_eq!(rolling_reopen(&[], 5, 1, 60, now), now, "rows unlinked meanwhile");
+	}
+
+	#[test]
+	fn summarize_shares_and_pauses() {
+		let month = Window::Calendar(CalendarUnit::Month);
+		let s = summarize(&[bw(Window::Secs(60), 200, 50, Some(9)), bw(month, 100, 250, Some(7))]);
+		let pct: Vec<_> = s.list.iter().map(|w| w.percent).collect();
+		assert_eq!(pct, [25, 100]);
+		assert_eq!(s.list[0].resets_at, Some(Timestamp(9)));
+		assert!(s.paused);
+		assert_eq!(s.reopen_at, Some(Timestamp(7)), "the spent window's reset only");
+
+		let s = summarize(&[bw(Window::Secs(60), 10, 10, Some(5)), bw(month, 10, 12, Some(8))]);
+		assert_eq!(s.reopen_at, Some(Timestamp(8)), "the latest spent reset");
+
+		let s = summarize(&[bw(Window::Secs(60), 200, 199, None)]);
+		assert_eq!((s.list[0].percent, s.paused, s.reopen_at), (99, false, None));
+
+		// A cap of 0 is 100 % and never reopens; so does a spent window with no reset.
+		let s = summarize(&[bw(month, 0, 0, Some(5))]);
+		assert_eq!((s.list[0].percent, s.paused, s.reopen_at), (100, true, None));
+		let s = summarize(&[bw(Window::Secs(60), 10, 10, None), bw(month, 10, 10, Some(5))]);
+		assert_eq!((s.paused, s.reopen_at), (true, None));
+		assert_eq!(summarize(&[]), Summary { list: vec![], paused: false, reopen_at: None });
+
+		// The oldest row ages out at 9, but the window stays spent until 40.
+		let w = BudgetWindow {
+			reopen_at: Some(Timestamp(40)),
+			..bw(Window::Secs(60), 10, 23, Some(9))
+		};
+		let s = summarize(&[w]);
+		assert_eq!((s.list[0].resets_at, s.reopen_at), (Some(Timestamp(9)), Some(Timestamp(40))));
+	}
 
 	fn at(local: &str, tz: &str) -> Timestamp {
 		let dt: jiff::civil::DateTime = local.parse().unwrap();

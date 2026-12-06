@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use mintworks_core::{
 	auth_mw::member_role_on,
-	blob::{Blobs, SpoolError, Upload, quota_error, sniff_image, spool},
+	blob::{Blobs, SpoolError, Upload, quota_error, sniff, sniff_image, spool},
 };
 use rune::{Any, ContextError, Module, Value, runtime::Ref};
 
@@ -43,12 +43,53 @@ struct PutOpts {
 	/// Refuse a body that is not a PNG or JPEG whose magic bytes agree with `mime`.
 	#[serde(default)]
 	image_only: bool,
+	/// Refuse a body whose magic bytes disagree with `mime` (`text/*`: one holding a NUL), and
+	/// a scriptable type outright. A ZIP passes as DOCX: a container's first bytes cannot tell.
+	#[serde(default)]
+	sniff: bool,
 }
 
-/// `blob::put(ctx, body, #{org, mime, name?, image_only?})` — a new unclaimed blob of `org`, as
-/// `blb_…`. `body` is a `.raw()` route's `req.body`, or an `http::stream` reply whose 2xx body is
-/// spooled under `script.max_body_bytes`. `image_only: true` refuses a body that is not a PNG or
-/// JPEG matching `mime`.
+/// The DOCX type: a ZIP container, so its magic bytes sniff as `application/zip`.
+const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+/// HTML, any XML (SVG, XHTML, RSS, XSL…) and script types: a stored same-origin script passes
+/// `script-src 'self'` even under `nosniff`. `mime` is lowercased and parameter-free.
+fn scriptable(mime: &str) -> bool {
+	mime == "text/html"
+		|| mime.ends_with("/xml")
+		|| mime.ends_with("+xml")
+		|| matches!(
+			mime,
+			"text/xsl"
+				| "text/javascript"
+				| "application/javascript"
+				| "text/ecmascript"
+				| "application/ecmascript"
+		)
+}
+
+/// Whether `head` (a body's first bytes) fits `mime`, compared without parameters or case: no NUL
+/// for `text/*`, else [`sniff`] agrees (a DOCX is a ZIP); never a [`scriptable`] type.
+fn sniff_agrees(head: &[u8], mime: &str) -> bool {
+	let mime = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+	if scriptable(&mime) {
+		return false;
+	}
+	if mime.starts_with("text/") {
+		return !head.contains(&0);
+	}
+	match sniff(head) {
+		Some("application/zip") => mime == "application/zip" || mime == DOCX,
+		Some(m) => m == mime,
+		None => false,
+	}
+}
+
+/// `blob::put(ctx, body, #{org, mime, name?, image_only?, sniff?})` — a new unclaimed blob of
+/// `org`, as `blb_…`. `body` is a `.raw()` route's `req.body`, or an `http::stream` reply whose
+/// 2xx body is spooled under `script.max_body_bytes`. `image_only: true` refuses a body that is
+/// not a PNG or JPEG matching `mime`; `sniff: true` one whose first 512 bytes do not fit `mime`
+/// ([`sniff_agrees`]), and an HTML, XML or script type outright.
 #[rune::function]
 async fn put(c: Ref<ScriptCtx>, body: Value, opts: Value) -> R<String> {
 	tx::outside_tx("blob::put")?;
@@ -72,12 +113,15 @@ async fn put(c: Ref<ScriptCtx>, body: Value, opts: Value) -> R<String> {
 			spool_stream(&app.config.data_dir, stream, max, "blob::put").await?
 		}
 	};
-	if o.image_only {
-		let head = upload.head(8).map_err(|e| {
+	if o.image_only || o.sniff {
+		let head = upload.head(512).map_err(|e| {
 			ScriptError(mintworks_core::Error::Unavailable(format!("blob::put: {e}")))
 		})?;
-		if sniff_image(&head) != Some(o.mime.as_str()) {
+		if o.image_only && sniff_image(&head) != Some(o.mime.as_str()) {
 			return Err(bad("blob::put: the body is not a PNG or JPEG image of type `mime`"));
+		}
+		if o.sniff && !sniff_agrees(&head, &o.mime) {
+			return Err(bad("blob::put: the body's content is not of type `mime`"));
 		}
 	}
 	let uid = blobs
@@ -203,7 +247,28 @@ pub fn module() -> Result<Module, ContextError> {
 
 #[cfg(test)]
 mod tests {
-	use super::spool_stream;
+	use super::{DOCX, sniff_agrees, spool_stream};
+
+	#[test]
+	fn sniff_agrees_with_the_named_type() {
+		assert!(sniff_agrees(b"%PDF-1.7", "application/pdf"));
+		assert!(!sniff_agrees(b"hello", "application/pdf"));
+		assert!(!sniff_agrees(b"%PDF-1.7", "image/png"));
+		assert!(sniff_agrees(b"PK\x03\x04", DOCX));
+		assert!(sniff_agrees(b"PK\x03\x04", "application/zip"));
+		assert!(!sniff_agrees(b"PK\x03\x04", "application/pdf"));
+		assert!(sniff_agrees("h\u{e9}llo".as_bytes(), "text/plain"));
+		assert!(!sniff_agrees(b"a\0b", "text/markdown"));
+		assert!(!sniff_agrees(b"hello", "application/octet-stream"));
+		assert!(sniff_agrees(b"%PDF-1.7", "Application/PDF"));
+		assert!(sniff_agrees(b"%PDF-1.7", "application/pdf; x=y"));
+		assert!(sniff_agrees(b"hello", "Text/Plain"));
+		assert!(!sniff_agrees(b"<p>hi</p>", "text/html"));
+		assert!(!sniff_agrees(b"<svg/>", "image/svg+xml"));
+		for mime in ["text/javascript", "application/rss+xml", "text/xsl"] {
+			assert!(!sniff_agrees(b"x", mime), "{mime}");
+		}
+	}
 
 	async fn upstream(body: &[u8]) -> (wiremock::MockServer, mintworks_core::http::BodyStream) {
 		use wiremock::{Mock, ResponseTemplate, matchers::any};

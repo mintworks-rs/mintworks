@@ -5,13 +5,14 @@
 //! `E-SPEND-CONFIG`.
 //!
 //! `usage`/`windows` read any subject by design; `set_budget`, `set_budgets` and
-//! `forget_subject` need a `System` (`sys::escalate`d) or operator ctx, else `E-AUTH-FORBIDDEN`.
+//! `forget_subject` (and `ensure_budgets` when it rewrites) need a `System` (`sys::escalate`d) or
+//! operator ctx, else `E-AUTH-FORBIDDEN`.
 //! Subjects are deployment-global, so an escalated script reaches every subject's budgets, not
 //! only its org's: the app's privilege, as the script is the operator's own code.
 
 use mintworks_core::ids::AccountId;
 use mintworks_core::prelude::Timestamp;
-use mintworks_spend::{UsageDim, UsageQuery, UsageRow, Window};
+use mintworks_spend::{BudgetWindow, UsageDim, UsageQuery, UsageRow, Window};
 use rune::{ContextError, Module, Value, runtime::Ref};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -80,22 +81,77 @@ async fn set_budgets(c: Ref<ScriptCtx>, subject: String, windows: Value) -> R<()
 	tx::outside_tx("spend::")?;
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	let ws: Vec<WindowArg> = de(&windows, "spend::set_budgets")?;
-	let ws: Vec<_> = ws.into_iter().map(|w| (w.window, w.cap)).collect();
+	let ws = window_args(&windows, "spend::set_budgets")?;
 	mintworks_spend::set_budgets(&app, &ctx, &subject, &ws)
 		.await
 		.map_err(ScriptError)
 }
 
-/// `spend::windows(ctx, subject)` → `[#{window, cap, spent, oldest, resetsAt}]`, rolling windows
-/// first by length, then day, week, month; `oldest` is the unix seconds of the oldest booking
-/// inside the window, or `()`; `resetsAt` when its spend next drops (`()` for a rolling window
-/// with nothing spent).
+fn window_args(windows: &Value, what: &str) -> R<Vec<(Window, i64)>> {
+	let ws: Vec<WindowArg> = de(windows, what)?;
+	Ok(ws.into_iter().map(|w| (w.window, w.cap)).collect())
+}
+
+/// `spend::ensure_budgets(ctx, subject, [#{window, cap}])` → the rows of `spend::windows` once the
+/// subject's windows are exactly these (any order). They are written, as `set_budgets` (same
+/// gate), only when the stored set differs.
+#[rune::function]
+async fn ensure_budgets(c: Ref<ScriptCtx>, subject: String, windows: Value) -> R<Value> {
+	tx::outside_tx("spend::")?;
+	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
+	drop(c);
+	let ws = window_args(&windows, "spend::ensure_budgets")?;
+	let rows = mintworks_spend::ensure_budgets(&app, &ctx, &subject, &ws)
+		.await
+		.map_err(ScriptError)?;
+	window_rows(rows)
+}
+
+/// `spend::summarize(rows)` with rows `[#{window, cap, spent, resetsAt?, reopenAt?}]` (as
+/// `spend::windows`) → `#{list: [#{window, percent, resetsAt}], paused, reopenAt}`, money-free:
+/// `percent` is min(100, floor(spent * 100 / cap)), 100 for cap 0; `paused` while a window is
+/// spent; `reopenAt` the latest `reopenAt` of the spent windows, `()` when not paused or never (a
+/// spent window with cap 0 or no `reopenAt`). `mintworks_spend::summarize`.
+#[rune::function]
+fn summarize(rows: Value) -> R<Value> {
+	let rows: Vec<WindowRow> = de(&rows, "spend::summarize")?;
+	let rows: Vec<BudgetWindow> = rows
+		.into_iter()
+		.map(|r| BudgetWindow {
+			window: r.window,
+			cap: r.cap,
+			spent: r.spent,
+			oldest: r.oldest.map(Timestamp),
+			resets_at: r.resets_at.map(Timestamp),
+			reopen_at: r.reopen_at.map(Timestamp),
+		})
+		.collect();
+	let s = mintworks_spend::summarize(&rows);
+	let list: Vec<Json> = s
+		.list
+		.into_iter()
+		.map(
+			|w| json!({ "window": w.window, "percent": w.percent, "resetsAt": w.resets_at.map(|t| t.0) }),
+		)
+		.collect();
+	from_json(&json!({ "list": list, "paused": s.paused, "reopenAt": s.reopen_at.map(|t| t.0) }))
+		.map_err(ScriptError)
+}
+
+/// `spend::windows(ctx, subject)` → `[#{window, cap, spent, oldest, resetsAt, reopenAt}]`, rolling
+/// windows first by length, then day, week, month; `oldest` is the unix seconds of the oldest
+/// booking inside the window, or `()`; `resetsAt` when its spend next drops (`()` for a rolling
+/// window with nothing spent); `reopenAt` when a spent window (`spent >= cap > 0`) falls below its
+/// cap again, else `()`.
 #[rune::function]
 async fn windows(c: Ref<ScriptCtx>, subject: String) -> R<Value> {
 	let app = c.app()?.clone();
 	drop(c);
 	let ws = mintworks_spend::windows(&app, &subject).await.map_err(ScriptError)?;
+	window_rows(ws)
+}
+
+fn window_rows(ws: Vec<BudgetWindow>) -> R<Value> {
 	let items: Vec<WindowRow> = ws
 		.into_iter()
 		.map(|w| WindowRow {
@@ -104,20 +160,25 @@ async fn windows(c: Ref<ScriptCtx>, subject: String) -> R<Value> {
 			spent: w.spent,
 			oldest: w.oldest.map(|t| t.0),
 			resets_at: w.resets_at.map(|t| t.0),
+			reopen_at: w.reopen_at.map(|t| t.0),
 		})
 		.collect();
 	out(&items)
 }
 
-/// A `spend::windows` row.
-#[derive(Serialize)]
+/// A `spend::windows` row, and what `spend::summarize` reads back.
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WindowRow {
 	window: Window,
 	cap: i64,
 	spent: i64,
+	#[serde(default)]
 	oldest: Option<i64>,
+	#[serde(default)]
 	resets_at: Option<i64>,
+	#[serde(default)]
+	reopen_at: Option<i64>,
 }
 
 /// The `#{…}` argument of `spend::record`.
@@ -303,6 +364,8 @@ pub fn module() -> Result<Module, ContextError> {
 	m.function_meta(usage)?;
 	m.function_meta(set_budgets)?;
 	m.function_meta(windows)?;
+	m.function_meta(ensure_budgets)?;
+	m.function_meta(summarize)?;
 	m.function_meta(record)?;
 	m.function_meta(spent)?;
 	Ok(m)

@@ -176,6 +176,9 @@ pub trait SpendStore: Send + Sync + 'static {
 		now: Timestamp,
 		starts: &CalendarStarts,
 	) -> ClResult<Vec<(Window, i64, i64, Option<Timestamp>)>>;
+	/// `(at, cost_micro_eur)` of the subject's rows with `at >= since`, ordered by `at`, then `id`.
+	async fn usage_since(&self, subject: &str, since: Timestamp)
+	-> ClResult<Vec<(Timestamp, i64)>>;
 }
 
 // vim: ts=4

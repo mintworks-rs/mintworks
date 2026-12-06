@@ -301,6 +301,26 @@ where
 	assert_eq!(late, empty);
 }
 
+pub async fn usage_since_orders_one_subjects_rows<H: Harness>()
+where
+	H::Store: SpendStore,
+{
+	let h = fresh!(H, "spend-usage-since");
+	let store = h.store();
+	assert!(store.usage_since("s1", Timestamp(0)).await.unwrap().is_empty());
+	store.usage_insert(&row(300, Some("s1"), 11)).await.unwrap();
+	store.usage_insert(&row(100, Some("s1"), 5)).await.unwrap();
+	store.usage_insert(&row(200, Some("s1"), 7)).await.unwrap();
+	store.usage_insert(&row(200, Some("s1"), 3)).await.unwrap();
+	store.usage_insert(&row(250, Some("s2"), 13)).await.unwrap();
+	store.usage_insert(&row(260, None, 17)).await.unwrap();
+	assert_eq!(
+		store.usage_since("s1", Timestamp(200)).await.unwrap(),
+		[(Timestamp(200), 7), (Timestamp(200), 3), (Timestamp(300), 11)],
+		"`since` is inclusive; a tie keeps insertion order"
+	);
+}
+
 pub async fn budget_windows_sum_calendar_windows_from_their_period_start<H: Harness>()
 where
 	H::Store: SpendStore,
