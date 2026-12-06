@@ -15,6 +15,7 @@
 // by module path (`routes::store`, `store::*` rows, `gdpr::camel`, `consent::*`, `hooks`/`events`).
 mod account;
 pub(crate) mod activate;
+mod admin_settings;
 pub(crate) mod apikey;
 mod bootstrap;
 pub mod consent;

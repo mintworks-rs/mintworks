@@ -216,6 +216,8 @@ pub const ROWS: &[Row] = &[
 	row("CU-37", "impersonation", "GET /api/org/members", None, FORBIDDEN, "same rule as CU-36"),
 	row("CU-38", "impersonation", "GET /api/admin/subscriptions", None, FORBIDDEN, "operator routes re-read the target's root membership (§1.8)"),
 	row("CU-39", "impersonation", "POST /api/admin/accounts/{uid}/status", new(Account, A), FORBIDDEN, "level precedes step-up (D-2)"),
+	row("CU-271", "impersonation", "GET /api/admin/settings", None, FORBIDDEN, "same rule as CU-38"),
+	row("CU-272", "root_operator_stale", "PUT /api/admin/settings/{key}", None, STEPUP, "a global setting write is a step-up action"),
 	row("CU-40", "impersonation", "GET /api/account/export", None, IMPOSSIBLE, "\"no step-up route is reachable while impersonating\" (§9.4)"),
 	// 5. Tokens
 	row("CU-41", "totp_pending", "GET /api/auth/me", None, TOKEN, "`totpToken` \"is not an access token\" (§4.2)"),
@@ -706,6 +708,9 @@ fn fill(path: &str, key: Option<&str>) -> String {
 	path.split('/')
 		.map(|seg| match key {
 			_ if seg == "{lineNo}" => "1",
+			_ if seg == "{key}" && path.starts_with(super::levels::SETTINGS) => {
+				super::levels::SETTING_KEY
+			}
 			Some(k) if seg.starts_with('{') => k,
 			_ => seg,
 		})

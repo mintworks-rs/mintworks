@@ -326,6 +326,12 @@ pub fn routes() -> Vec<RouteSpec> {
 		r(M::POST, "/api/admin/accounts/{uid}/revoke", Operator)
 			.stepup()
 			.obj(K::Account),
+		r(M::GET, "/api/admin/settings", Operator),
+		// `{key}` is a setting name, filled by `levels::path` and `curated::fill`.
+		r(M::GET, "/api/admin/settings/{key}", Operator),
+		r(M::PUT, "/api/admin/settings/{key}", Operator)
+			.body(|_| Some(json!({ "value": 7 })))
+			.stepup(),
 		// invoice::org_read
 		r(M::GET, "/api/currencies", Authenticated).scope("invoice").gated(),
 		r(M::GET, "/api/seller", OrgMember).scope("invoice").gated(),

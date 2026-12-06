@@ -9319,4 +9319,93 @@ async fn account_lookup_is_operator_only_and_exact() {
 	assert_eq!(err.parts().1, "E-CORE-VALIDATION");
 }
 
+/// `/api/admin/settings`: the operator lists, reads and writes global keys (a family member
+/// included, `null` clearing the row, a write audited and step-up); anyone else is 403; a secret
+/// name or a bad value is `E-CORE-SETTING`.
+#[tokio::test]
+async fn admin_settings_are_the_operators() {
+	use serde_json::json;
+	let db = TmpDb::new("admin-settings");
+	let (app, store) = setup_with(&db, AppBuilder::new().secrets(mintworks_auth::SECRETS)).await;
+	let op = account(&store, "op@e.st").await;
+	let root = store.root_org_id().await.unwrap();
+	store.put_membership(root, op.id, Role::Admin).await.unwrap();
+	store.accept_membership(root, op.id, Timestamp::now()).await.unwrap();
+	account(&store, "user@e.st").await;
+	let router = mintworks_auth::routes::operator()
+		.layer(axum::Extension(app.clone()))
+		.with_state(app.clone());
+	let (op_t, user_t) =
+		(access_token(&app, "op@e.st").await, access_token(&app, "user@e.st").await);
+
+	let (status, body) = call(&router, "GET", "/api/admin/settings", &op_t, None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	let items = body["items"].as_array().unwrap();
+	let ttl = items.iter().find(|i| i["key"] == "auth.invite_ttl_days").unwrap();
+	assert_eq!((ttl["value"].clone(), ttl["type"].clone()), (json!(14), json!("int")));
+	assert_eq!(ttl["source"], "default");
+	assert!(!items.iter().any(|i| i["key"] == "pow.difficulty."), "no family stem");
+
+	let key = "/api/admin/settings/pow.difficulty.login";
+	let (status, body) = call(&router, "PUT", key, &op_t, Some(json!({ "value": 7 }))).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!((body["value"].clone(), body["source"].clone()), (json!(7), json!("db")));
+	assert_eq!(app.settings.int("pow.difficulty.login").await.unwrap(), 7);
+	assert_eq!(call(&router, "GET", key, &op_t, None).await.1["value"], 7);
+	let (status, body) = call(&router, "PUT", key, &op_t, Some(json!({ "value": 99 }))).await;
+	assert_eq!(
+		(status, body["error"]["errCode"].clone()),
+		(StatusCode::BAD_REQUEST, json!("E-CORE-SETTING"))
+	);
+	let (_, body) = call(&router, "PUT", key, &op_t, Some(json!({ "value": null }))).await;
+	assert_eq!((body["value"].clone(), body["source"].clone()), (json!(18), json!("default")));
+	let audited: Vec<(String, String, Option<String>)> = sqlx::query_as(
+		"SELECT entity_id, action, detail FROM audit_logs WHERE entity = 'setting' ORDER BY id",
+	)
+	.fetch_all(store.read_pool())
+	.await
+	.unwrap();
+	let k = "pow.difficulty.login".to_owned();
+	assert_eq!(audited, [(k.clone(), "SET".into(), None), (k, "CLEAR".into(), None)], "no value");
+	let (status, body) = call(&router, "PUT", key, &op_t, Some(json!({}))).await;
+	assert_eq!(
+		(status, body["error"]["errCode"].clone()),
+		(StatusCode::BAD_REQUEST, json!("E-CORE-VALIDATION")),
+		"an absent value does not clear"
+	);
+
+	for (method, uri) in [
+		("PUT", "/api/admin/settings/auth.token_key"),
+		("GET", "/api/admin/settings/nope"),
+	] {
+		let (status, body) = call(&router, method, uri, &op_t, Some(json!({ "value": "x" }))).await;
+		assert_eq!(
+			(status, body["error"]["errCode"].clone()),
+			(StatusCode::BAD_REQUEST, json!("E-CORE-SETTING")),
+			"{uri}"
+		);
+	}
+	for (method, uri) in [("GET", "/api/admin/settings"), ("GET", key), ("PUT", key)] {
+		let (status, _) = call(&router, method, uri, &user_t, Some(json!({ "value": 3 }))).await;
+		assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+	}
+
+	// The write is step-up: a login older than the window reads but does not write.
+	let jwt_key = app.secrets.get(mintworks_core::auth_mw::JWT_SECRET_KEY).await.unwrap().unwrap();
+	let mut claims = jwt_payload(&op_t);
+	claims["auth_at"] = json!(Timestamp::now().0 - 1_000);
+	let stale = jsonwebtoken::encode(
+		&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+		&claims,
+		&jsonwebtoken::EncodingKey::from_secret(&jwt_key).unwrap(),
+	)
+	.unwrap();
+	assert_eq!(call(&router, "GET", key, &stale, None).await.0, StatusCode::OK);
+	let (status, body) = call(&router, "PUT", key, &stale, Some(json!({ "value": 7 }))).await;
+	assert_eq!(
+		(status, body["error"]["errCode"].clone()),
+		(StatusCode::UNAUTHORIZED, json!("E-AUTH-STEPUP"))
+	);
+}
+
 // vim: ts=4

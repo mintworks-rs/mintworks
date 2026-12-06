@@ -1852,11 +1852,64 @@ async fn both_authorization_gates_refuse_an_anonymous_caller() {
 	assert!(require_stepup(&app, &system).await.is_ok());
 }
 
+/// The admin view names the environment as a value's source but never returns the value; a row
+/// written over it is returned again.
+#[tokio::test]
+async fn the_settings_admin_hides_an_environment_value() {
+	use mintworks_core::settings_admin;
+	const NAME: &str = "the_settings_admin_hides_an_environment_value";
+	if reexec(NAME, "ADMIN_ALERT_INTERVAL_MINUTES", "30") {
+		return;
+	}
+	let (_db, app, _sql) = authz_app("settings-admin-env").await;
+	let sys = Ctx::system("test");
+	let key = "admin.alert_interval_minutes";
+	let item = settings_admin::get(&app, &sys, key).await.unwrap();
+	assert_eq!((item.value, item.source), (None, "env"));
+	assert_eq!(app.settings.int(key).await.unwrap(), 30);
+	let listed = settings_admin::list(&app, &sys).await.unwrap();
+	assert!(listed.iter().any(|i| i.key == key && i.value.is_none()));
+
+	let item = settings_admin::put(&app, &sys, key, Some(Some(&serde_json::json!(45))))
+		.await
+		.unwrap();
+	assert_eq!(
+		(item.value, item.source),
+		(Some(mintworks_core::settings::SettingValue::Int(45)), "db")
+	);
+	let secret = settings_admin::get(&app, &sys, mintworks_core::auth_mw::JWT_SECRET_KEY).await;
+	assert_eq!(secret.unwrap_err().parts().1, "E-CORE-SETTING");
+}
+
+#[tokio::test]
+async fn the_settings_admin_names_an_application_default_and_refuses_a_blank_required_key() {
+	use mintworks_core::settings::SettingValue;
+	use mintworks_core::settings_admin;
+	static REQ: &[SettingDef] = &[SettingDef::text("app.req", "x", "Required.").required()];
+	let builder = AppBuilder::new()
+		.settings(REQ)
+		.setting_default("admin.alert_interval_minutes", "45");
+	let (_db, app, _sql) = authz_app_with("settings-admin-app", builder).await;
+	let sys = Ctx::system("test");
+	let item = settings_admin::get(&app, &sys, "admin.alert_interval_minutes").await.unwrap();
+	assert_eq!((item.value, item.source), (Some(SettingValue::Int(45)), "app"));
+	let blank = app.settings.set("app.req", "  ", None).await.unwrap_err();
+	assert_eq!(blank.parts().1, "E-CORE-SETTING");
+	assert_eq!(app.settings.text("app.req").await.unwrap(), "x");
+}
+
 async fn authz_app(name: &str) -> (TmpDb, mintworks_core::App, SqliteStore) {
+	authz_app_with(name, AppBuilder::new()).await
+}
+
+async fn authz_app_with(
+	name: &str,
+	builder: AppBuilder,
+) -> (TmpDb, mintworks_core::App, SqliteStore) {
 	let db = TmpDb::new(name);
 	let sql = SqliteStore::open(&db.config()).await.unwrap();
 	sql.migrate(&[mintworks_store_sqlite::FRAMEWORK]).await.unwrap();
-	let app = AppBuilder::new()
+	let app = builder
 		.config(db.config())
 		.store(Arc::new(sql.clone()) as Arc<dyn CoreStore>)
 		.build()

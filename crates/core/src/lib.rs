@@ -30,6 +30,7 @@ pub mod ratelimit;
 pub mod refs;
 pub mod secrets;
 pub mod settings;
+pub mod settings_admin;
 pub mod store;
 pub mod str_enum;
 pub mod types;

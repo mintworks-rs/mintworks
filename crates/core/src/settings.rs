@@ -524,6 +524,14 @@ impl Registry {
 		&self.secrets
 	}
 
+	/// Whether `key` names a declared secret, exactly or as a member of a secret family.
+	#[must_use]
+	pub fn is_secret(&self, key: &str) -> bool {
+		self.secrets
+			.iter()
+			.any(|s| key == *s || (s.ends_with('.') && key.starts_with(s)))
+	}
+
 	/// The environment's value for a key, or `None` when the variable is unset or blank.
 	#[must_use]
 	pub fn env(&self, key: &str) -> Option<&str> {
@@ -789,15 +797,37 @@ impl Settings {
 	/// # Errors
 	/// Whatever the store raises; `E-CORE-SETTING` when `deployment.env` cannot be resolved.
 	pub async fn configured(&self, key: &str) -> ClResult<Option<String>> {
-		if let Some(v) = self.row(key).await? {
-			return Ok(Some(v));
+		match self.row(key).await? {
+			Some(v) => Ok(Some(v)),
+			None => self.fallback_value(key).await,
 		}
+	}
+
+	/// [`Settings::configured`] below the row: environment, then the application's defaults.
+	async fn fallback_value(&self, key: &str) -> ClResult<Option<String>> {
 		let env = if self.registry.env_scoped(key) {
 			Some(Box::pin(self.text("deployment.env")).await?)
 		} else {
 			None
 		};
 		Ok(self.registry.fallback(key, env.as_deref()).map(ToOwned::to_owned))
+	}
+
+	/// The layer [`Settings::configured`] resolves `key` from at the global level: `db`, `env`,
+	/// `app` (an application default) or `default` (the registry's).
+	///
+	/// # Errors
+	/// As [`Settings::configured`].
+	pub async fn source(&self, key: &str) -> ClResult<&'static str> {
+		Ok(if self.row(key).await?.is_some() {
+			"db"
+		} else if self.registry.env(key).is_some() {
+			"env"
+		} else if self.fallback_value(key).await?.is_some() {
+			"app"
+		} else {
+			"default"
+		})
 	}
 
 	/// The `settings` row exactly as an operator wrote it, or `None` when the key has no row.
@@ -866,6 +896,12 @@ impl Settings {
 		}
 		match raw {
 			Some(raw) => {
+				// A blank row would pass here and fail the next boot's `check_required`.
+				if def.required && raw.trim().is_empty() {
+					return Err(Error::Setting(format!(
+						"setting '{key}' is required and cannot be blank"
+					)));
+				}
 				parse(def, raw)?;
 				self.store.setting_set(org_id, account_id, key, raw.trim(), updated_by).await?;
 			}
@@ -1215,6 +1251,15 @@ mod tests {
 			assert_eq!(errors.len(), 1, "{want}: {errors:?}");
 			assert!(errors[0].contains(want), "{want}: {errors:?}");
 		}
+	}
+
+	#[test]
+	fn an_exact_secret_under_a_setting_family_resolves_as_both() {
+		static FAM: &[SettingDef] = &[SettingDef::text("fam.", "", "A family.").family()];
+		let (r, errors) = Registry::build(&[FAM], &[], &["fam.secret", "sec."]);
+		assert!(errors.is_empty(), "{errors:?}");
+		assert!(r.definition("fam.secret").is_ok() && r.is_secret("fam.secret"));
+		assert!(r.is_secret("sec.x") && !r.is_secret("fam.other"));
 	}
 
 	#[test]

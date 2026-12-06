@@ -288,8 +288,8 @@ fn consent_gated() -> Router<App> {
 		.route("/api/account/oauth/{uid}", delete(account::oauth_unlink))
 }
 
-/// The revocation levers, operator-only and step-up — both gates are
-/// [`crate::service_api::Auth`]'s, derived from `ctx.actor`, never from this mounting.
+/// Operator-only routes — the revocation levers and the global settings; the gates (operator,
+/// step-up on mutations) are the handles', derived from `ctx.actor`.
 ///
 /// Not merged into [`authenticated`]: like `mintworks_invoice::routes::org_services` it is a
 /// separate bundle a deployment chooses to expose, and it is deliberately *not* consent-gated — an
@@ -300,6 +300,11 @@ pub fn operator() -> Router<App> {
 	let router = Router::new()
 		.route("/api/admin/accounts/{uid}/status", post(admin_set_status))
 		.route("/api/admin/accounts/{uid}/revoke", post(admin_revoke))
+		.route("/api/admin/settings", get(crate::admin_settings::list))
+		.route(
+			"/api/admin/settings/{key}",
+			get(crate::admin_settings::get_one).put(crate::admin_settings::put),
+		)
 		.layer(from_fn_with_state(AUTHENTICATED, scoped_account_mw));
 	RoutePolicy::new(AuthMode::Required)
 		.require(Requirement::Operator)

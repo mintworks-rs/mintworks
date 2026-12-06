@@ -723,19 +723,12 @@ async fn a_manage_invoice_envelope_validates_with_the_pdf_hash() {
 async fn a_blank_software_setting_is_an_error_not_an_invalid_document() {
 	let db = EnvelopeDb::new("blank");
 	let app = envelope_app(&db).await;
-	app.settings.set("nav.software_dev_name", "", None).await.unwrap();
-
 	assert!(
-		mintworks_nav::auth::NavAuth::load(&app, &seller(), &seller_version())
-			.await
-			.is_err(),
-		"a blank softwareDevName must stop the request being built at all"
+		app.settings.set("nav.software_dev_name", "", None).await.is_err(),
+		"a blank softwareDevName must be refused at write time"
 	);
-	// And the boot gate says the same thing, so this never reaches filing time.
-	assert!(app.settings.check_required("nav.").await.is_err());
 
 	// The optional pair is legal absent, so blanking one changes nothing.
-	app.settings.set("nav.software_dev_name", "Teszt Kft.", None).await.unwrap();
 	app.settings.set("nav.software_dev_tax_number", "", None).await.unwrap();
 	let client = mintworks_nav::auth::NavAuth::load(&app, &seller(), &seller_version())
 		.await

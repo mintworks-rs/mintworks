@@ -15,10 +15,17 @@ use crate::subjects::{Cred, Kind, Subject, clone_subject};
 
 const MAX_PAGES: usize = 100;
 
+/// `/api/admin/settings/{key}` takes a setting name, not an object: a harmless one is filled in.
+pub const SETTINGS: &str = "/api/admin/settings/";
+pub const SETTING_KEY: &str = "auth.invite_ttl_days";
+
 /// A path parameter with no store seam (QR session, WebAuthn credential) could only ever answer
 /// NOTFOUND, so those routes are curated rows instead.
 fn skipped(r: &RouteSpec) -> bool {
-	r.object.is_none() && r.path.contains('{') && !r.path.starts_with("/api/seller/currencies/")
+	r.object.is_none()
+		&& r.path.contains('{')
+		&& !r.path.starts_with("/api/seller/currencies/")
+		&& !r.path.starts_with(SETTINGS)
 }
 
 fn mutating(r: &RouteSpec) -> bool {
@@ -38,6 +45,7 @@ fn path(r: &RouteSpec, o: Option<&Obj>) -> String {
 		.map(|seg| match o {
 			_ if seg == "{lineNo}" => "1",
 			_ if seg == "{code}" && r.path.starts_with("/api/seller/currencies/") => "EUR",
+			_ if seg == "{key}" && r.path.starts_with(SETTINGS) => SETTING_KEY,
 			Some(o) if seg.starts_with('{') => o.key.as_str(),
 			_ => seg,
 		})
