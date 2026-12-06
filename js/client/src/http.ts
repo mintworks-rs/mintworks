@@ -239,8 +239,44 @@ async function blob(url: string, signal?: AbortSignal, body?: unknown): Promise<
 	return res.blob()
 }
 
+/** A raw-body POST (a `.raw()` route: an upload as its own bytes, `contentType` its type) -> the
+ *  JSON reply. Refreshes and retries once on a 401, as `blob` does; a `ServerError` otherwise. */
+async function postRaw<R>(
+	url: string,
+	body: Blob,
+	contentType: string,
+	signal?: AbortSignal
+): Promise<R> {
+	const post = () =>
+		fetch(url, {
+			method: 'POST',
+			credentials: 'same-origin',
+			headers: { 'Content-Type': contentType },
+			body,
+			signal
+		})
+	let res = await post()
+	if (res.status === 401) {
+		const outcome = await refreshOnce()
+		if (outcome === 'ok') res = await post()
+		else if (gone(outcome)) onAuthLost?.()
+	}
+	const parsed = await read(res)
+	if (!res.ok) {
+		const e = parsed as ErrorBody | undefined
+		throw new ServerError(
+			e?.error?.errCode ?? `E-HTTP-${res.status}`,
+			e?.error?.errStr ?? res.statusText,
+			res.status,
+			e?.error?.fields
+		)
+	}
+	return parsed as R
+}
+
 export const api = {
 	blob,
+	postRaw,
 	get: <R>(url: string, signal?: AbortSignal) => request<R>('GET', url, undefined, signal),
 	post: <R>(url: string, body?: unknown, signal?: AbortSignal) =>
 		request<R>('POST', url, body ?? {}, signal),
