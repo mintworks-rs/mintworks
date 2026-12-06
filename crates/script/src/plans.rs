@@ -102,7 +102,8 @@ async fn reward_ref_use(
 	p.reward_ref_use(&ctx, &ref_uid, &account_uid, side).await.map_err(ScriptError)
 }
 
-/// `plans::reward(ctx, orgUid, offerCode, idem)` — operator or system; grants the offer free.
+/// `plans::reward(ctx, orgUid, offerCode, idem)` — operator, framework, or an escalated ctx
+/// granting to its own org; each new `idem` is a new grant.
 #[rune::function]
 async fn reward(c: Ref<ScriptCtx>, org_uid: String, offer: String, idem: String) -> R<()> {
 	tx::outside_tx("plans::")?;

@@ -208,7 +208,8 @@ impl Plans {
 		rewards::reward_ref_use(self, ctx, ref_uid, account_uid, side).await
 	}
 
-	/// Operator or system: `offer_code` granted free to `org_uid`, idempotent on `idem`.
+	/// Operator or system: `offer_code` granted free to `org_uid`, idempotent on `idem`. An
+	/// escalated ctx only to its own org.
 	pub async fn reward(
 		&self,
 		ctx: &Ctx,

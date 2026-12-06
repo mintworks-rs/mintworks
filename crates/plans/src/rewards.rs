@@ -104,7 +104,8 @@ async fn reward_use(plans: &Plans, used: &RefUse, side: Side) -> ClResult<bool> 
 }
 
 /// Operator or system: `offer_code`'s entitlements free to the org `org_uid`, idempotent on
-/// `idem` (the grants' `source_ref`).
+/// `idem` (the grants' `source_ref`). An escalated ctx may reward only the org it acts in (full
+/// vouch inside its own org); any other org is `E-AUTH-FORBIDDEN`.
 pub(crate) async fn reward(
 	plans: &Plans,
 	ctx: &Ctx,
@@ -112,11 +113,18 @@ pub(crate) async fn reward(
 	offer_code: &str,
 	idem: &str,
 ) -> ClResult<()> {
-	require_operator(&plans.app, ctx).await?;
-	let org_id = mintworks_billing::store::store(&plans.app)?
+	// Authorized before a miss is told, so neither a non-operator nor an escalated ctx outside
+	// its org learns which org uids exist.
+	if !ctx.is_escalated() {
+		require_operator(&plans.app, ctx).await?;
+	}
+	let found = mintworks_billing::store::store(&plans.app)?
 		.org_id_by_uid(&OrgId::parse(org_uid)?)
-		.await?
-		.ok_or(Error::NotFound)?;
+		.await?;
+	if ctx.is_escalated() && found != ctx.org_id {
+		require_operator(&plans.app, ctx).await?;
+	}
+	let org_id = found.ok_or(Error::NotFound)?;
 	let offer = declared_offer(plans, org_id, offer_code).await?;
 	grant(plans, org_id, &offer, idem).await
 }

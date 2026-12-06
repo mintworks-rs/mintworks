@@ -502,6 +502,38 @@ async fn a_ref_use_rewards_both_sides_once() {
 	assert!(r.is_err(), "not operator");
 }
 
+/// `plans::reward`: an operator anywhere, an escalated ctx only inside its own org.
+#[tokio::test]
+async fn reward_takes_an_operator_or_an_escalated_ctx_in_its_own_org() {
+	let db = TmpDb::new("reward-direct");
+	let (app, store) = setup(&db).await;
+	let plans = Plans::from_app(&app).unwrap();
+	// `reward` parses its uid, which the fixture's short ones are not.
+	let (org, other) = ("org_01JCZ5X8K9N7QW3M6R2T4V8Y0B", "org_01JCZ5X8K9N7QW3M6R2T4V8Y0C");
+	for (id, uid) in [(ORG, org), (OTHER, other)] {
+		sqlx::query("UPDATE orgs SET uid = ? WHERE id = ?")
+			.bind(uid)
+			.bind(id)
+			.execute(store.write_pool())
+			.await
+			.unwrap();
+	}
+	let escalated = Ctx::system("test").with_org(OTHER).as_user(2).as_system("test");
+	plans.reward(&escalated, other, "reward_credits", "own").await.unwrap();
+	// A real foreign org and an unknown one read alike, so no uid's existence leaks.
+	for foreign in [org, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D"] {
+		let r = plans.reward(&escalated, foreign, "reward_credits", "other").await;
+		assert_eq!(code_of(r), "E-AUTH-FORBIDDEN", "{foreign}");
+	}
+	plans.reward(&user(), other, "reward_credits", "op").await.unwrap();
+	assert_eq!(other_credits(&app).await, 200, "both rewards land on org_u");
+	let not_operator = Ctx::system("test").with_org(OTHER).as_user(2);
+	for probe in ["org_bad", "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D"] {
+		let r = plans.reward(&not_operator, probe, "reward_credits", "probe").await;
+		assert_eq!(code_of(r), "E-AUTH-FORBIDDEN", "{probe}");
+	}
+}
+
 /// Any org admin mints refs: only a root-owned one may name its reward offer.
 #[tokio::test]
 async fn a_user_minted_reward_override_is_ignored() {
