@@ -31,7 +31,7 @@ use mintworks_core::app::App;
 use mintworks_core::auth_mw::ClientIp;
 use mintworks_core::prelude::*;
 use mintworks_core::refs::Refs;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use tokio::sync::Semaphore;
 
@@ -46,7 +46,7 @@ use crate::{activate, pow};
 /// reset — the two routes that actually take a password.
 const MIN_PASSWORD_CHARS: usize = 10;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ConsentInput {
 	pub kind: LegalKind,
 	pub version: String,

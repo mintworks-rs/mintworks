@@ -34,6 +34,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::ids::OauthIdentityId;
+use crate::register::{self, ConsentInput};
 use crate::service_api::{Auth, LoginOutcome};
 use crate::store::{NewOauthIdentity, oauth_linked};
 use crate::token::{self, Tokens};
@@ -278,6 +279,22 @@ pub struct Carried {
 	/// Already [`safe_next`]-checked.
 	pub next: String,
 	pub mode: Mode,
+	/// The consents the sign-up page collected: an identity with no account registers only
+	/// with every required one (`register::check_consents`).
+	#[serde(default)]
+	pub consents: Vec<ConsentInput>,
+	/// The sign-up page's locale for a new account, already [`register::is_locale`]-checked.
+	#[serde(default)]
+	pub locale: Option<String>,
+}
+
+/// What a login flow carries for an account it may create: the ref, the consents and the
+/// locale of the sign-up page that started it. A link flow carries none.
+#[derive(Clone, Debug, Default)]
+pub struct Signup {
+	pub ref_code: Option<String>,
+	pub consents: Vec<ConsentInput>,
+	pub locale: Option<String>,
 }
 
 /// The identity the provider vouched for, as its userinfo endpoint answered.
@@ -380,12 +397,13 @@ fn form(pairs: &[(&str, &str)]) -> String {
 // ---------------------------------------------------------------- the flow
 
 /// Begins a flow: the provider's authorize URL, and the `Set-Cookie` value carrying the signed
-/// state. `next` is reduced to a same-origin path here, and a `ref` over 128 bytes is dropped.
+/// state. `next` is reduced to a same-origin path here, a `ref` over 128 bytes is dropped, and so
+/// is a locale [`register::is_locale`] refuses.
 pub(crate) async fn oauth_start(
 	app: &App,
 	_ctx: &Ctx,
 	provider: &str,
-	ref_code: Option<String>,
+	signup: Signup,
 	next: Option<String>,
 	mode: Mode,
 ) -> ClResult<(String, String)> {
@@ -394,9 +412,11 @@ pub(crate) async fn oauth_start(
 	let flow = Flow {
 		carried: Carried {
 			provider: p.name.clone(),
-			ref_code: ref_code.filter(|r| r.len() <= 128),
+			ref_code: signup.ref_code.filter(|r| r.len() <= 128),
 			next: safe_next(next.as_deref()),
 			mode,
+			consents: signup.consents,
+			locale: signup.locale.filter(|l| register::is_locale(l)),
 		},
 		state: random_b64(16),
 		nonce: random_b64(16),
@@ -695,7 +715,8 @@ pub(crate) async fn oauth_connect(
 ) -> ClResult<(String, String)> {
 	mintworks_core::auth_mw::require_stepup(app, ctx).await?;
 	let account = actor_account(app, ctx).await?;
-	oauth_start(app, ctx, provider, None, next, Mode::Link(account.uid.into_string())).await
+	let mode = Mode::Link(account.uid.into_string());
+	oauth_start(app, ctx, provider, Signup::default(), next, mode).await
 }
 
 /// Unlinks one of the caller's identities, unless it is the account's last way to sign in
@@ -739,6 +760,24 @@ pub struct StartQuery {
 	#[serde(rename = "ref")]
 	ref_code: Option<String>,
 	next: Option<String>,
+	/// `KIND:version,…`: the sign-up page's consents ([`parse_consents`]).
+	consents: Option<String>,
+	locale: Option<String>,
+}
+
+/// A start query's `consents`; the whole list is dropped when over 512 bytes or when any entry
+/// is not `KIND:version`, so a new account is then refused rather than half-consented.
+fn parse_consents(s: Option<&str>) -> Vec<ConsentInput> {
+	let Some(s) = s.filter(|s| !s.is_empty() && s.len() <= 512) else {
+		return Vec::new();
+	};
+	s.split(',')
+		.map(|e| {
+			let (kind, version) = e.split_once(':')?;
+			Some(ConsentInput { kind: kind.parse().ok()?, version: version.to_owned() })
+		})
+		.collect::<Option<Vec<_>>>()
+		.unwrap_or_default()
 }
 
 /// `GET /api/auth/oauth/{provider}/start` — a browser navigation, so every outcome is a `302`.
@@ -750,9 +789,14 @@ pub(crate) async fn start(
 ) -> ClResult<Response> {
 	let ctx = ctx.unwrap_or_else(|| Ctx::public("oauth.start"));
 	let next = safe_next(q.next.as_deref());
+	let signup = Signup {
+		ref_code: q.ref_code,
+		consents: parse_consents(q.consents.as_deref()),
+		locale: q.locale,
+	};
 	let started = async {
 		Auth::from_app(&app)?
-			.oauth_start(&ctx, &provider, q.ref_code, Some(next.clone()), Mode::Login)
+			.oauth_start(&ctx, &provider, signup, Some(next.clone()), Mode::Login)
 			.await
 	};
 	match started.await {
@@ -801,6 +845,8 @@ mod tests {
 				ref_code: Some("r1".to_owned()),
 				next: "/app".to_owned(),
 				mode: Mode::Link("acc_1".to_owned()),
+				consents: vec![],
+				locale: None,
 			},
 			state: "s".to_owned(),
 			nonce: "n".to_owned(),
@@ -821,6 +867,21 @@ mod tests {
 		let forged =
 			format!("{}.{}", B64.encode(br#"{"exp":1}"#), &raw[raw.find('.').unwrap() + 1..]);
 		assert!(open(b"k", &forged, "idp", 0).is_none(), "body swapped under the signature");
+	}
+
+	#[test]
+	fn consents_parse_whole_or_not_at_all() {
+		let got = parse_consents(Some("TOS:1,PRIVACY:2"));
+		assert_eq!(got.len(), 2);
+		assert_eq!(
+			(got[1].kind.clone(), got[1].version.as_str()),
+			(crate::store::LegalKind::Privacy, "2")
+		);
+		for bad in
+			[None, Some(""), Some("TOS:1,PRIVACY"), Some("TOS"), Some(&*"TOS:1,".repeat(100))]
+		{
+			assert!(parse_consents(bad).is_empty(), "{bad:?}");
+		}
 	}
 
 	#[test]

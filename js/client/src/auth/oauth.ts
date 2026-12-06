@@ -29,9 +29,24 @@ function withQuery(path: string, params: Record<string, string | undefined>): st
 }
 
 /** Where to send the browser to sign in or register with `provider`. `ref` is a registration
- *  or invite code; `next` a same-origin path to land on (anything else lands on `/`). */
-export function oauthStartUrl(provider: string, opts: { ref?: string; next?: string } = {}): string {
-	return withQuery(`/api/auth/oauth/${encodeURIComponent(provider)}/start`, opts)
+ *  or invite code; `next` a same-origin path to land on (anything else lands on `/`).
+ *  `consents` (the current version of every required document, as `register` takes them) and
+ *  `locale` are what a new account is created with: without them an identity with no account
+ *  is refused with `E-AUTH-CONSENT-REQUIRED`. */
+export function oauthStartUrl(
+	provider: string,
+	opts: {
+		ref?: string
+		next?: string
+		consents?: { kind: string; version: string }[]
+		locale?: string
+	} = {}
+): string {
+	const { consents, ...rest } = opts
+	return withQuery(`/api/auth/oauth/${encodeURIComponent(provider)}/start`, {
+		...rest,
+		consents: consents?.map((c) => `${c.kind}:${c.version}`).join(',')
+	})
 }
 
 /** The signed-in account's linked identities, oldest first. */

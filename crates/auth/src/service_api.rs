@@ -73,9 +73,9 @@ use crate::org::{
 };
 use crate::stepup::StepUpResponse;
 use crate::store::{
-	Account, AccountStatus, ApiKey, AuthStore, LegalKind, NewAccount, NewApiKey, NewConsent,
-	NewLegalDoc, NewOauthIdentity, NewWebauthnCredential, Org, OrgFact, OrgKind, OrgStatus, Role,
-	WebauthnCredential,
+	Account, AccountStatus, ApiKey, AuthStore, LegalDoc, LegalKind, NewAccount, NewApiKey,
+	NewConsent, NewLegalDoc, NewOauthIdentity, NewWebauthnCredential, Org, OrgFact, OrgKind,
+	OrgStatus, Role, WebauthnCredential,
 };
 use crate::token::Tokens;
 use crate::token_check::{TokenCheck, TokenPurpose};
@@ -580,21 +580,7 @@ impl Auth {
 
 		// Built before the insert and written *inside* its transaction, so the account and
 		// its consents commit or fail together. `account_id` is filled in by the store.
-		let consents: Vec<NewConsent> = docs
-			.iter()
-			.map(|doc| NewConsent {
-				account_id: 0,
-				// Registration consent is given by the person, not by an org.
-				org_id: None,
-				kind: doc.kind.clone(),
-				legal_doc_id: Some(doc.id),
-				doc_version: doc.version.clone(),
-				doc_sha256: doc.sha256.clone(),
-				granted: true,
-				ip: ctx.ip.map(|ip| ip.to_string()),
-				user_agent: req.user_agent.clone(),
-			})
-			.collect();
+		let consents = new_consents(ctx, &docs, req.user_agent.as_deref());
 
 		// Open mode drops an unknown code silently; the others refuse it here, before any
 		// account exists, so a bogus code never leaves a PENDING account behind.
@@ -825,16 +811,17 @@ impl Auth {
 	}
 
 	/// Begins an OAuth flow: the provider's authorize URL and the state `Set-Cookie` value.
-	/// `next` is reduced to a same-origin path, and a `ref` over 128 bytes is dropped.
+	/// `next` is reduced to a same-origin path, a `ref` over 128 bytes is dropped, and so is an
+	/// unsupported locale. `signup` is what a new account is created with (consents, locale, ref).
 	pub async fn oauth_start(
 		&self,
 		ctx: &Ctx,
 		provider: &str,
-		ref_code: Option<String>,
+		signup: oauth::Signup,
 		next: Option<String>,
 		mode: oauth::Mode,
 	) -> ClResult<(String, String)> {
-		oauth::oauth_start(&self.app, ctx, provider, ref_code, next, mode).await
+		oauth::oauth_start(&self.app, ctx, provider, signup, next, mode).await
 	}
 
 	/// Completes a flow from its callback's `code`/`state` and the state cookie: the identity
@@ -879,11 +866,11 @@ impl Auth {
 	///
 	/// A known identity signs its account in. Otherwise a verified email links the identity to
 	/// the account holding that address (refused for a provider without `auto_link`), or
-	/// registers a new one under `auth.registration` with the carried ref — no password and no
-	/// activation mail, because the provider verified the address; consents are owed at the
-	/// router gate. A `PENDING` account is activated on the way through, exactly as a token
-	/// activation would — but an unknown identity adopts one only when it has no password or
-	/// passkey. TOTP still applies.
+	/// registers a new one under `auth.registration` with the carried ref, consents and locale —
+	/// no password and no activation mail, because the provider verified the address; without
+	/// every required consent no account is made. A `PENDING` account is activated on the way
+	/// through, exactly as a token activation would — but an unknown identity adopts one only
+	/// when it has no password or passkey. TOTP still applies.
 	///
 	/// `pub(crate)`: a caller holding an `ExternalIdentity` it built itself would mint a session
 	/// for any email.
@@ -891,7 +878,8 @@ impl Auth {
 	/// # Errors
 	/// `403 E-AUTH-OAUTH-UNVERIFIED` for an unknown identity without a verified email,
 	/// `409 E-AUTH-OAUTH-LINK-REQUIRED` for one whose provider may not auto-link an existing
-	/// account, `409 E-AUTH-OAUTH-LINKED`, the `auth.registration` refusals, and `ensure_usable`'s.
+	/// account, `409 E-AUTH-OAUTH-LINKED`, `403 E-AUTH-CONSENT-REQUIRED` for a new account without
+	/// the required consents, the `auth.registration` refusals, and `ensure_usable`'s.
 	pub(crate) async fn oauth_login(
 		&self,
 		ctx: &Ctx,
@@ -930,9 +918,7 @@ impl Auth {
 					}
 					a
 				}
-				None => {
-					self.oauth_register(ctx, &email, carried.ref_code.as_deref(), &ident).await?
-				}
+				None => self.oauth_register(ctx, &email, &carried, &ident).await?,
 			};
 			let linked = store
 				.oauth_identity_insert(&NewOauthIdentity {
@@ -960,26 +946,33 @@ impl Auth {
 		self.finish_login(ctx, &account, &ident.provider).await
 	}
 
-	/// A new `PENDING` account for a verified OAuth email, holding the admitted ref.
+	/// A new `PENDING` account for a verified OAuth email, holding the admitted ref and the
+	/// carried consents, in the carried locale.
 	async fn oauth_register(
 		&self,
 		ctx: &Ctx,
 		email: &str,
-		ref_code: Option<&str>,
+		carried: &oauth::Carried,
 		ident: &oauth::ExternalIdentity,
 	) -> ClResult<Account> {
 		register::validate(email)?;
 		let mode = Self::registration_mode(&self.app).await?;
-		let pending_ref = register::registration_ref(&self.app, &mode, ref_code, email).await?;
+		let locale = carried.locale.clone().unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
 		let store = self.store();
+		// Before anything is written, as in `register`: no account, ref or audit row without them.
+		let docs =
+			register::check_consents(&self.app, store.as_ref(), &carried.consents, &locale).await?;
+		let ref_code = carried.ref_code.as_deref();
+		let pending_ref = register::registration_ref(&self.app, &mode, ref_code, email).await?;
 		let new = NewAccount {
 			email: email.to_owned(),
 			pwd_hash: None,
 			name: None,
-			locale: DEFAULT_LOCALE.to_owned(),
+			locale,
 			org_name: register::local_part(email),
 		};
-		let (account, _personal_org) = store.create_account(&new, &[]).await?;
+		let consents = new_consents(ctx, &docs, None);
+		let (account, _personal_org) = store.create_account(&new, &consents).await?;
 		if let Some(ref_id) = pending_ref {
 			store.set_pending_ref(account.id, ref_id).await?;
 		}
@@ -3949,6 +3942,24 @@ impl Auth {
 
 /// The management-list shape. `credential` is absent on purpose: it is the whole serialized
 /// public key, and the caller already knows which credential it asked about.
+/// The registration consent rows for `docs`, given by the person (no org). `account_id` is
+/// filled in by the store, inside the account's own transaction.
+fn new_consents(ctx: &Ctx, docs: &[LegalDoc], user_agent: Option<&str>) -> Vec<NewConsent> {
+	docs.iter()
+		.map(|doc| NewConsent {
+			account_id: 0,
+			org_id: None,
+			kind: doc.kind.clone(),
+			legal_doc_id: Some(doc.id),
+			doc_version: doc.version.clone(),
+			doc_sha256: doc.sha256.clone(),
+			granted: true,
+			ip: ctx.ip.map(|ip| ip.to_string()),
+			user_agent: user_agent.map(str::to_owned),
+		})
+		.collect()
+}
+
 fn passkey_view(row: &WebauthnCredential) -> PasskeyView {
 	PasskeyView {
 		credential_id: row.credential_id.clone(),

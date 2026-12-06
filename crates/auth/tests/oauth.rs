@@ -207,10 +207,20 @@ fn state_param(url: &str) -> String {
 	query.split('&').find_map(|kv| kv.strip_prefix("state=")).unwrap().to_owned()
 }
 
-/// A started flow: the state cookie and the `state` the provider would echo back.
+/// The start query a sign-up page sends: both gating documents at version 1 ([`publish_docs`]).
+const SIGNUP: &str = "consents=TOS:1,PRIVACY:1";
+
+/// A started flow from the sign-up page ([`SIGNUP`]): the state cookie and the `state` the
+/// provider would echo back.
 async fn start(h: &H, provider: &str) -> (String, String) {
-	let resp =
-		send(&h.router, "GET", &format!("/api/auth/oauth/{provider}/start?next=/home"), &[]).await;
+	start_with(h, provider, SIGNUP).await
+}
+
+/// [`start`] with `query` added to `next=/home`.
+async fn start_with(h: &H, provider: &str, query: &str) -> (String, String) {
+	publish_docs(&h.store, "en").await;
+	let uri = format!("/api/auth/oauth/{provider}/start?next=/home&{query}");
+	let resp = send(&h.router, "GET", &uri, &[]).await;
 	assert_eq!(resp.status(), StatusCode::FOUND);
 	let url = location(&resp);
 	assert!(url.contains("code_challenge="), "{url}");
@@ -333,14 +343,11 @@ async fn access_token(app: &App, email: &str) -> String {
 	}
 }
 
-/// Publish the gating legal documents if absent and record `email`'s consent to them, since
-/// connect is consent-gated and nothing in force gates fail-closed.
-async fn consent_all(store: &SqliteStore, email: &str) {
-	let account = store.account_by_email(email).await.unwrap().unwrap();
+/// Publish the gating legal documents in `locale` at version 1, if absent.
+async fn publish_docs(store: &SqliteStore, locale: &str) {
 	for kind in [LegalKind::Tos, LegalKind::Privacy] {
-		let now = Timestamp::now();
 		if store
-			.current_legal_doc(kind.clone(), &account.locale, now)
+			.current_legal_doc(kind.clone(), locale, Timestamp::now())
 			.await
 			.unwrap()
 			.is_none()
@@ -348,7 +355,7 @@ async fn consent_all(store: &SqliteStore, email: &str) {
 			store
 				.insert_legal_doc(&NewLegalDoc {
 					kind: kind.clone(),
-					locale: account.locale.clone(),
+					locale: locale.to_owned(),
 					version: "1".to_owned(),
 					title: format!("{kind:?}"),
 					body: "…".to_owned(),
@@ -359,6 +366,16 @@ async fn consent_all(store: &SqliteStore, email: &str) {
 				.unwrap();
 			mintworks_auth::consent::invalidate_document_cache();
 		}
+	}
+}
+
+/// Publish the gating legal documents if absent and record `email`'s consent to them, since
+/// connect is consent-gated and nothing in force gates fail-closed.
+async fn consent_all(store: &SqliteStore, email: &str) {
+	let account = store.account_by_email(email).await.unwrap().unwrap();
+	publish_docs(store, &account.locale).await;
+	for kind in [LegalKind::Tos, LegalKind::Privacy] {
+		let now = Timestamp::now();
 		let doc = store
 			.current_legal_doc(kind.clone(), &account.locale, now)
 			.await
@@ -438,6 +455,42 @@ async fn an_unknown_verified_identity_registers_an_active_account() {
 	assert!(account.pwd_hash.is_none());
 	let ident = h.store.oauth_identity_by_subject("oidp", "s-1").await.unwrap().unwrap();
 	assert_eq!(ident.account_id, account.id);
+}
+
+/// A new identity registers only with the sign-up page's consents: none (a login page) is
+/// `E-AUTH-CONSENT-REQUIRED` with no account and no identity; every required one makes the
+/// account with its consent rows, in the carried locale.
+#[tokio::test]
+async fn a_new_identity_registers_only_with_the_required_consents() {
+	let h =
+		harness("consents", json!({ "sub": "s-c", "email": "new@e.st", "email_verified": true }))
+			.await;
+	for query in ["", "consents=TOS:1", "consents=TOS:1,PRIVACY:9", "consents=garbage"] {
+		let (cookie, state) = start_with(&h, "oidp", query).await;
+		let resp = callback(&h, "oidp", &format!("code=c&state={state}"), Some(&cookie)).await;
+		assert_eq!(
+			location(&resp),
+			format!("{BASE}/home#oauthError=E-AUTH-CONSENT-REQUIRED"),
+			"{query}"
+		);
+		assert!(!signed_in(&resp), "{query}");
+		assert!(h.store.account_by_email("new@e.st").await.unwrap().is_none(), "{query}");
+		assert!(h.store.oauth_identity_by_subject("oidp", "s-c").await.unwrap().is_none());
+	}
+	publish_docs(&h.store, "hu").await;
+	let (cookie, state) = start_with(&h, "oidp", &format!("{SIGNUP}&locale=hu")).await;
+	let resp = callback(&h, "oidp", &format!("code=c&state={state}"), Some(&cookie)).await;
+	assert!(signed_in(&resp), "{}", location(&resp));
+	let account = h.store.account_by_email("new@e.st").await.unwrap().unwrap();
+	assert_eq!(account.locale, "hu");
+	let kinds: Vec<String> = sqlx::query_scalar(
+		"SELECT kind FROM consents WHERE account_id = ? AND granted = 1 ORDER BY kind",
+	)
+	.bind(account.id)
+	.fetch_all(h.store.read_pool())
+	.await
+	.unwrap();
+	assert_eq!(kinds, ["PRIVACY", "TOS"]);
 }
 
 #[tokio::test]
