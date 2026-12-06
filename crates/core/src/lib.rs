@@ -11,6 +11,7 @@ pub mod app;
 pub mod audit;
 pub mod auth_mw;
 pub mod blob;
+pub mod cache;
 pub mod config;
 pub mod crypto;
 pub mod ctx;
@@ -37,16 +38,22 @@ pub use app::{App, AppBuilder, AppState};
 pub use ctx::{Actor, Ctx};
 pub use error::{ClResult, Error, Retry};
 
-/// Registers the framework-wide blob uploads: [`blob::SETTINGS`], the sweep handler and its first
-/// job. The `AccountExport`/`AccountErase` hooks for [`blob::BlobHook`] are the composition's:
-/// this crate cannot name `mintworks-auth`'s hook points.
+/// Registers the framework-wide blob uploads and the cache: [`blob::SETTINGS`] and
+/// [`cache::SETTINGS`], both sweep handlers and their first jobs. The
+/// `AccountExport`/`AccountErase` hooks for [`blob::BlobHook`] are the composition's: this crate
+/// cannot name `mintworks-auth`'s hook points.
 pub fn install(builder: AppBuilder, _cfg: ()) -> AppBuilder {
 	// `register` installs the handler only; without the seed the sweep never runs.
 	builder
 		.bundle("refs", refs::routes)
 		.settings(blob::SETTINGS)
 		.jobs(blob::register)
-		.on_init(|app: App| async move { blob::seed(&app.store).await })
+		.settings(cache::SETTINGS)
+		.jobs(cache::register)
+		.on_init(|app: App| async move {
+			blob::seed(&app.store).await?;
+			cache::seed(&app.store).await
+		})
 }
 
 // There is deliberately no `mintworks_core::routes` bundle to merge: `AppBuilder::run` already

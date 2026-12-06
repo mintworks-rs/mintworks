@@ -2,9 +2,10 @@
 //! `settings::get(ctx, key, #{org?, account?})` and `settings::set(ctx, key, value|(), #{org?,
 //! account?})` — a key at one level of its scope's chain. `get` reads any declared setting, the
 //! framework's included, plus the read-only `base_url` (the bootstrap `BASE_URL`); `set` writes
-//! `app.*` keys only. A secret is no setting, so neither reaches one. Who may read or write which
-//! level is `mintworks_core::settings::{read_scoped, write_scoped}`'s rule, not this module's; the
-//! global level is readable by any caller.
+//! `app.*` keys and those declared `script_writable`. A secret is no setting, so neither reaches
+//! one. Who may read or write which level is
+//! `mintworks_core::settings::{read_scoped, write_scoped}`'s rule, not this module's; the global
+//! level is readable by any caller.
 
 use mintworks_core::{
 	App,
@@ -78,11 +79,13 @@ async fn get(c: Ref<ScriptCtx>, key: Ref<str>, at: Value) -> R<Value> {
 #[rune::function]
 async fn set(c: Ref<ScriptCtx>, key: Ref<str>, value: Value, at: Value) -> R<()> {
 	tx::outside_tx("settings::set")?;
-	if !key.starts_with("app.") {
-		return Err(bad(format!("{}: settings::set writes app.* keys only", &*key)));
-	}
 	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
+	if !key.starts_with("app.")
+		&& !app.settings.registry().definition(&key).is_ok_and(|d| d.script_writable)
+	{
+		return Err(bad(format!("{}: settings::set writes app.* keys only", &*key)));
+	}
 	let (org, account) = level(&app, &at).await?;
 	let json = to_json(&value).map_err(ScriptError)?;
 	let raw = if json.is_null() {

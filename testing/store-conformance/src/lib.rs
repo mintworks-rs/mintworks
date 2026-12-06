@@ -28,6 +28,7 @@ pub mod appdb;
 pub mod auth;
 pub mod billing;
 pub mod blob;
+pub mod cache;
 pub mod entitle;
 pub mod invoice;
 pub mod job_claim;
@@ -581,6 +582,23 @@ macro_rules! blob_tests {
 	};
 }
 
+/// The [`cache`] module's tests; the store needs `CoreStore`.
+#[macro_export]
+macro_rules! cache_tests {
+	($h:ty) => {
+		$crate::__tests!($h, cache, [
+			the_first_writer_wins,
+			a_dropped_entry_frees_its_key,
+			a_key_is_scoped_by_its_org,
+			an_expired_entry_is_a_miss_and_swept,
+			eviction_takes_the_least_recently_used_first,
+			eviction_takes_expired_entries_first,
+			the_total_budget_spans_every_scope,
+			an_orgs_entries_go_with_the_org,
+		], multi_thread: []);
+	};
+}
+
 /// The [`settings`] module's tests; the store needs `CoreStore`.
 #[macro_export]
 macro_rules! settings_tests {
@@ -662,6 +680,7 @@ macro_rules! spend_tests {
 			budget_is_absent_until_set_and_upserts,
 			budget_windows_replace_as_a_set_and_clear,
 			budget_windows_sum_one_subject_since_and_report_the_oldest,
+			budget_windows_sum_calendar_windows_from_their_period_start,
 			subject_forget_drops_budgets_and_keeps_the_spend,
 		], multi_thread: []);
 	};

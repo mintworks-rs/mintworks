@@ -2,7 +2,8 @@
 //! `SpendStore`: the `spend_ledger` and the per-subject budgets, in the core DB.
 
 use async_trait::async_trait;
-use mintworks_core::{ClResult, prelude::Timestamp};
+use mintworks_core::{ClResult, Error, prelude::Timestamp};
+use serde::{Deserialize, Serialize};
 
 /// One paid call. `account_id`/`org_id` carry no FK: the ledger outlives the account, and an
 /// erased account's row is anonymised in place, so the ids are pseudonymous.
@@ -69,6 +70,82 @@ pub struct UsageGroup {
 	pub micro_eur: i64,
 }
 
+/// The span of a budget window: rolling seconds, or a calendar period starting at local
+/// midnight, Monday or the 1st in `spend.calendar_tz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Window {
+	Secs(i64),
+	Calendar(CalendarUnit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CalendarUnit {
+	Day,
+	Week,
+	Month,
+}
+
+impl CalendarUnit {
+	/// The stored and scripted name: `day`, `week` or `month`.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Day => "day",
+			Self::Week => "week",
+			Self::Month => "month",
+		}
+	}
+
+	pub fn parse(s: &str) -> Option<Self> {
+		match s {
+			"day" => Some(Self::Day),
+			"week" => Some(Self::Week),
+			"month" => Some(Self::Month),
+			_ => None,
+		}
+	}
+}
+
+impl Window {
+	/// The `(window_secs, calendar)` columns of a stored window.
+	pub fn columns(self) -> (Option<i64>, Option<&'static str>) {
+		match self {
+			Self::Secs(s) => (Some(s), None),
+			Self::Calendar(u) => (None, Some(u.as_str())),
+		}
+	}
+
+	/// A stored window back from its columns. The table's CHECK keeps exactly one of them set; a
+	/// row it would refuse is `Error::Internal`, never read as some window.
+	pub fn from_columns(secs: Option<i64>, calendar: Option<&str>) -> ClResult<Self> {
+		match (secs, calendar.map(CalendarUnit::parse)) {
+			(None, Some(Some(u))) => Ok(Self::Calendar(u)),
+			(Some(s), None) => Ok(Self::Secs(s)),
+			_ => Err(Error::Internal(format!(
+				"spend_budget_windows: bad window row ({secs:?}, {calendar:?})"
+			))),
+		}
+	}
+}
+
+impl std::fmt::Display for Window {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Secs(s) => write!(f, "{s} s"),
+			Self::Calendar(u) => f.write_str(u.as_str()),
+		}
+	}
+}
+
+/// Where the current calendar periods began, as the ledger computed them in `spend.calendar_tz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarStarts {
+	pub day: Timestamp,
+	pub week: Timestamp,
+	pub month: Timestamp,
+}
+
 #[async_trait]
 pub trait SpendStore: Send + Sync + 'static {
 	/// Append one row; the ledger is never deleted from, and only `subject_forget` updates it.
@@ -83,19 +160,22 @@ pub trait SpendStore: Send + Sync + 'static {
 	async fn budget_get(&self, subject: &str) -> ClResult<Option<i64>>;
 	/// Insert or replace the subject's budget.
 	async fn budget_set(&self, subject: &str, micro_eur: i64) -> ClResult<()>;
-	/// Replace the subject's whole window set in one transaction; an empty slice removes it.
-	async fn budget_windows_set(&self, subject: &str, windows: &[(i64, i64)]) -> ClResult<()>;
+	/// Replace the subject's whole window set, `(window, cap_micro_eur)` each, in one transaction;
+	/// an empty slice removes it.
+	async fn budget_windows_set(&self, subject: &str, windows: &[(Window, i64)]) -> ClResult<()>;
 	/// GDPR erase, in one transaction: deletes the subject's `spend_budgets`/`spend_budget_windows`
 	/// rows and sets `spend_ledger.subject = NULL` on its rows, keeping the spend.
 	async fn subject_forget(&self, subject: &str) -> ClResult<()>;
-	/// The subject's rolling windows as `(window_secs, cap_micro_eur, spent, oldest)`, ordered by
-	/// `window_secs`: `spent` sums `cost_micro_eur` over its rows with `at >= now - window_secs`,
+	/// The subject's windows as `(window, cap_micro_eur, spent, oldest)`, rolling ones first by
+	/// length, then day, week, month: `spent` sums `cost_micro_eur` over its rows with
+	/// `at >= now - secs` for a rolling window and `at >= starts.<unit>` for a calendar one,
 	/// `oldest` is the least such `at`. Empty when it has no window.
 	async fn budget_windows(
 		&self,
 		subject: &str,
 		now: Timestamp,
-	) -> ClResult<Vec<(i64, i64, i64, Option<Timestamp>)>>;
+		starts: &CalendarStarts,
+	) -> ClResult<Vec<(Window, i64, i64, Option<Timestamp>)>>;
 }
 
 // vim: ts=4

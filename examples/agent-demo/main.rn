@@ -111,7 +111,7 @@ pub async fn note_count(ctx, req) {
 /// One `writer` completion over the posted text, budgeted per account.
 pub async fn llm_echo(ctx, req) {
 	let subject = `account:${req.body.accountUid}`;
-	spend::set_budget(ctx, `${subject}`, 50000).await?;
+	spend::set_budget(sys::escalate(ctx)?, `${subject}`, 50000).await?;
 	let r = llm::complete(ctx, #{
 		role: "writer",
 		messages: [#{ role: "user", content: `${req.body.text}` }],
@@ -171,12 +171,12 @@ pub async fn llm_cost(ctx, req) {
 pub async fn llm_windows(ctx, req) {
 	let subject = `${req.body.subject}`;
 	if `${req.body.op}` == "cap" {
-		spend::set_budgets(ctx, `${subject}`, [#{ window: 3600, cap: 100 }]).await?;
+		spend::set_budgets(sys::escalate(ctx)?, `${subject}`, [#{ window: 3600, cap: 100 }]).await?;
 		spend::record(ctx, #{
 			provider: "deepl", model: "v2", step: "translate", subject, costMicroEur: 300,
 		}).await?;
 	} else {
-		spend::set_budgets(ctx, `${subject}`, []).await?;
+		spend::set_budgets(sys::escalate(ctx)?, `${subject}`, []).await?;
 	}
 	let windows = spend::windows(ctx, `${req.body.subject}`).await?;
 	Ok(#{ windows })
@@ -254,7 +254,7 @@ pub async fn skills_read(ctx, req) {
 /// A run over a thread whose subject has a zero budget: its first model call is refused.
 pub async fn broke_run(ctx, req) {
 	let thread = agent::create_thread(ctx, #{ subject: "broke" }).await?;
-	spend::set_budget(ctx, "broke", 0).await?;
+	spend::set_budget(sys::escalate(ctx)?, "broke", 0).await?;
 	let run = agent::start(ctx, `${thread}`, #{ role: "writer", input: `${req.body.input}` }).await?;
 	Ok(#{ thread, run })
 }

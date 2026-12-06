@@ -50,7 +50,7 @@ pub static SETTINGS: &[SettingDef] = &[
 ];
 
 /// A scratch file older than this is an interrupted write or bury, removed by `gc`.
-const TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_hours(1);
+pub(crate) const TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_hours(1);
 
 /// `{data_dir}/{dir}/{sha[0..2]}/{sha[2..4]}/{sha}{ext}`, the content-addressed layout of
 /// `blobs/`.
@@ -66,14 +66,37 @@ pub fn blob_path(data_dir: &str, sha256: &str) -> ClResult<PathBuf> {
 	sha_path(data_dir, "blobs", sha256, "")
 }
 
-/// `{data_dir}/blobs/tmp`: three characters, so no sha fan-out dir; same filesystem, so a
+/// A content-addressed file tree: `blobs/` or the cache's `cache/`, sharing one GC path.
+#[derive(Clone, Copy)]
+pub(crate) enum ShaTree {
+	Blobs,
+	Cache,
+}
+
+impl ShaTree {
+	pub(crate) fn dir(self) -> &'static str {
+		match self {
+			Self::Blobs => "blobs",
+			Self::Cache => "cache",
+		}
+	}
+
+	async fn in_use(self, app: &App, sha: &str) -> ClResult<bool> {
+		match self {
+			Self::Blobs => app.store.blob_sha_in_use(sha).await,
+			Self::Cache => app.store.cache_sha_in_use(sha).await,
+		}
+	}
+}
+
+/// `{data_dir}/{tree}/tmp`: three characters, so no sha fan-out dir; same filesystem, so a
 /// rename out of it is atomic.
-fn tmp_dir(data_dir: &str) -> PathBuf {
-	PathBuf::from(data_dir).join("blobs").join("tmp")
+pub(crate) fn tmp_dir(data_dir: &str, tree: ShaTree) -> PathBuf {
+	PathBuf::from(data_dir).join(tree.dir()).join("tmp")
 }
 
 fn tmp_path(data_dir: &str) -> std::io::Result<PathBuf> {
-	let dir = tmp_dir(data_dir);
+	let dir = tmp_dir(data_dir, ShaTree::Blobs);
 	std::fs::create_dir_all(&dir)?;
 	Ok(dir.join(ulid::Ulid::generate().to_string()))
 }
@@ -87,6 +110,10 @@ pub struct Upload {
 }
 
 impl Upload {
+	pub(crate) fn path(&self) -> Option<&std::path::Path> {
+		self.path.as_deref()
+	}
+
 	/// The body's first `n` bytes (fewer if it is shorter), for [`sniff_image`].
 	pub fn head(&self, n: u64) -> std::io::Result<Vec<u8>> {
 		use std::io::Read as _;
@@ -153,13 +180,17 @@ where
 	Ok(up)
 }
 
-/// Moves `sha256`'s file to `blobs/tmp/<sha>.tomb`, the name [`recover_tombs`] reads the sha
+/// Moves `sha256`'s file to `{tree}/tmp/<sha>.tomb`, the name [`recover_tombs`] reads the sha
 /// back from; `None` if it was already absent.
-fn bury(data_dir: &str, sha256: &str) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
-	let dir = tmp_dir(data_dir);
+fn bury(
+	data_dir: &str,
+	tree: ShaTree,
+	sha256: &str,
+) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
+	let dir = tmp_dir(data_dir, tree);
 	std::fs::create_dir_all(&dir)?;
 	let (path, tomb) = (
-		blob_path(data_dir, sha256).map_err(std::io::Error::other)?,
+		sha_path(data_dir, tree.dir(), sha256, "").map_err(std::io::Error::other)?,
 		dir.join(format!("{sha256}.tomb")),
 	);
 	match std::fs::rename(&path, &tomb) {
@@ -180,8 +211,8 @@ fn discard(tomb: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// The tmp dir's entries; a missing dir is none.
-fn tmp_entries(data_dir: &str) -> std::io::Result<Vec<std::fs::DirEntry>> {
-	match std::fs::read_dir(tmp_dir(data_dir)) {
+fn tmp_entries(data_dir: &str, tree: ShaTree) -> std::io::Result<Vec<std::fs::DirEntry>> {
+	match std::fs::read_dir(tmp_dir(data_dir, tree)) {
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
 		r => r?.collect(),
 	}
@@ -193,17 +224,17 @@ fn is_tomb(entry: &std::fs::DirEntry) -> bool {
 
 /// Settles tombs a crashed or concurrent `gc` left: restored if the sha is (or may be) in use,
 /// deleted otherwise. A tomb another instance settles first is a `NotFound`, ignored.
-async fn recover_tombs(app: &App) -> ClResult<()> {
+pub(crate) async fn recover_tombs(app: &App, tree: ShaTree) -> ClResult<()> {
 	let data_dir = &app.config.data_dir;
-	let entries =
-		tmp_entries(data_dir).map_err(|e| Error::Unavailable(format!("blob: tmp: {e}")))?;
+	let entries = tmp_entries(data_dir, tree)
+		.map_err(|e| Error::Unavailable(format!("{}: tmp: {e}", tree.dir())))?;
 	for tomb in entries.iter().filter(|e| is_tomb(e)).map(std::fs::DirEntry::path) {
 		let Some(sha) = tomb.file_stem().and_then(|s| s.to_str()) else { continue };
-		let Ok(path) = blob_path(data_dir, sha) else { continue };
-		let in_use = !matches!(app.store.blob_sha_in_use(sha).await, Ok(false));
+		let Ok(path) = sha_path(data_dir, tree.dir(), sha, "") else { continue };
+		let in_use = !matches!(tree.in_use(app, sha).await, Ok(false));
 		match if in_use { restore(&path, &tomb) } else { discard(&tomb) } {
 			Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-				tracing::warn!(sha, in_use, error = %e, "blob tomb recovery failed");
+				tracing::warn!(sha, in_use, tree = tree.dir(), error = %e, "tomb recovery failed");
 			}
 			_ => {}
 		}
@@ -211,10 +242,14 @@ async fn recover_tombs(app: &App) -> ClResult<()> {
 	Ok(())
 }
 
-/// Removes scratch files older than [`TMP_MAX_AGE`]; a tomb is [`recover_tombs`]'s, never aged
+/// Removes scratch files older than `max_age`; a tomb is [`recover_tombs`]'s, never aged
 /// out, since `rename` keeps the buried file's old mtime.
-fn clean_tmp(data_dir: &str, max_age: std::time::Duration) -> std::io::Result<()> {
-	for entry in tmp_entries(data_dir)? {
+pub(crate) fn clean_tmp(
+	data_dir: &str,
+	tree: ShaTree,
+	max_age: std::time::Duration,
+) -> std::io::Result<()> {
+	for entry in tmp_entries(data_dir, tree)? {
 		if is_tomb(&entry) {
 			continue;
 		}
@@ -480,38 +515,42 @@ pub async fn seed(store: &Arc<dyn CoreStore>) -> ClResult<()> {
 }
 
 /// Deletes `sha`'s file unless a row still names it.
-async fn reap(app: &App, sha: &str) -> ClResult<()> {
-	if app.store.blob_sha_in_use(sha).await? {
+pub(crate) async fn reap(app: &App, tree: ShaTree, sha: &str) -> ClResult<()> {
+	if tree.in_use(app, sha).await? {
 		return Ok(());
 	}
-	// `put` inserts its row before checking the file: a row landing before the re-check
+	// Both `put`s check the file after their row lands: a row landing before the re-check
 	// restores the file, one landing after finds it missing and writes it again.
-	let buried = match bury(&app.config.data_dir, sha) {
+	let buried = match bury(&app.config.data_dir, tree, sha) {
 		Ok(Some(b)) => b,
 		Ok(None) => return Ok(()),
 		Err(e) => {
-			tracing::warn!(sha, error = %e, "blob file left behind");
+			tracing::warn!(sha, tree = tree.dir(), error = %e, "file left behind");
 			return Ok(());
 		}
 	};
 	// A failed re-check restores the file: unknown means in use, never delete.
-	let in_use = app.store.blob_sha_in_use(sha).await;
+	let in_use = tree.in_use(app, sha).await;
 	let keep = !matches!(in_use, Ok(false));
 	let (path, tomb) = &buried;
 	if let Err(e) = if keep { restore(path, tomb) } else { discard(tomb) } {
-		tracing::warn!(sha, keep, error = %e, "blob unbury failed");
+		tracing::warn!(sha, keep, tree = tree.dir(), error = %e, "unbury failed");
 	}
 	in_use.map(|_| ())
 }
 
-/// The shas of `blobs/??/??/*` files last modified more than `max_age` ago; `tmp/` is skipped.
-fn old_blob_files(data_dir: &str, max_age: std::time::Duration) -> std::io::Result<Vec<String>> {
+/// The shas of `{tree}/??/??/*` files last modified more than `max_age` ago; `tmp/` is skipped.
+pub(crate) fn old_files(
+	data_dir: &str,
+	tree: ShaTree,
+	max_age: std::time::Duration,
+) -> std::io::Result<Vec<String>> {
 	let read = |p: &std::path::Path| match std::fs::read_dir(p) {
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
 		r => r?.collect::<std::io::Result<Vec<_>>>(),
 	};
 	let mut out = Vec::new();
-	for a in read(&PathBuf::from(data_dir).join("blobs"))? {
+	for a in read(&PathBuf::from(data_dir).join(tree.dir()))? {
 		if a.file_name().len() != 2 || !a.file_type()?.is_dir() {
 			continue;
 		}
@@ -539,11 +578,10 @@ fn old_blob_files(data_dir: &str, max_age: std::time::Duration) -> std::io::Resu
 pub async fn gc(app: &App) -> ClResult<()> {
 	let ttl = app.settings.int("blob.unclaimed_ttl_secs").await?;
 	let cutoff = Timestamp(Timestamp::now().0.saturating_sub(ttl));
-	let data_dir = &app.config.data_dir;
 	loop {
 		let shas = app.store.blob_sweep(cutoff, SWEEP_BATCH).await?;
 		for sha in &shas {
-			reap(app, sha).await?;
+			reap(app, ShaTree::Blobs, sha).await?;
 		}
 		if i64::try_from(shas.len()).unwrap_or(i64::MAX) < SWEEP_BATCH {
 			break;
@@ -551,24 +589,34 @@ pub async fn gc(app: &App) -> ClResult<()> {
 	}
 	// Rows can vanish without the sweep seeing their sha: an org's cascade, GDPR erasure, a
 	// crash mid-sweep. Their files are found here instead.
-	let (dir, age) = (data_dir.clone(), std::time::Duration::from_secs(ttl.unsigned_abs()));
-	let old = tokio::task::spawn_blocking(move || old_blob_files(&dir, age))
+	collect_files(app, ShaTree::Blobs, std::time::Duration::from_secs(ttl.unsigned_abs())).await
+}
+
+/// The file half of a GC pass over `tree`: reaps files older than `file_age` no row names,
+/// settles tombs, then removes scratch files older than [`TMP_MAX_AGE`].
+pub(crate) async fn collect_files(
+	app: &App,
+	tree: ShaTree,
+	file_age: std::time::Duration,
+) -> ClResult<()> {
+	let dir = app.config.data_dir.clone();
+	let old = tokio::task::spawn_blocking(move || old_files(&dir, tree, file_age))
 		.await
-		.map_err(|e| Error::internal(format!("blob: scan task: {e}")))?;
+		.map_err(|e| Error::internal(format!("{}: scan task: {e}", tree.dir())))?;
 	match old {
 		// One in-use query per old file each run; batch the lookup if the store grows large
 		Ok(shas) => {
 			for sha in &shas {
-				reap(app, sha).await?;
+				reap(app, tree, sha).await?;
 			}
 		}
-		Err(e) => tracing::warn!(error = %e, "blob tree scan failed"),
+		Err(e) => tracing::warn!(tree = tree.dir(), error = %e, "tree scan failed"),
 	}
-	recover_tombs(app).await?;
-	let dir = data_dir.clone();
-	match tokio::task::spawn_blocking(move || clean_tmp(&dir, TMP_MAX_AGE)).await {
-		Ok(Err(e)) => tracing::warn!(error = %e, "blob tmp cleanup failed"),
-		Err(e) => tracing::warn!(error = %e, "blob tmp cleanup task failed"),
+	recover_tombs(app, tree).await?;
+	let dir = app.config.data_dir.clone();
+	match tokio::task::spawn_blocking(move || clean_tmp(&dir, tree, TMP_MAX_AGE)).await {
+		Ok(Err(e)) => tracing::warn!(tree = tree.dir(), error = %e, "tmp cleanup failed"),
+		Err(e) => tracing::warn!(tree = tree.dir(), error = %e, "tmp cleanup task failed"),
 		Ok(Ok(())) => {}
 	}
 	Ok(())
@@ -626,27 +674,29 @@ mod tests {
 		let path = blob_path(d, "abcdef").unwrap();
 		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 		std::fs::write(&path, b"x").unwrap();
-		let (p, tomb) = bury(d, "abcdef").unwrap().unwrap();
+		let (p, tomb) = bury(d, ShaTree::Blobs, "abcdef").unwrap().unwrap();
 		assert!(!path.exists());
 		restore(&p, &tomb).unwrap();
 		assert_eq!(std::fs::read(&path).unwrap(), b"x");
-		let (_, tomb) = bury(d, "abcdef").unwrap().unwrap();
+		let (_, tomb) = bury(d, ShaTree::Blobs, "abcdef").unwrap().unwrap();
 		discard(&tomb).unwrap();
 		assert!(!path.exists() && !tomb.exists());
-		assert!(bury(d, "abcdef").unwrap().is_none());
+		assert!(bury(d, ShaTree::Blobs, "abcdef").unwrap().is_none());
 		// A tomb is never aged out: only `recover_tombs` settles it.
-		std::fs::write(tmp_dir(d).join("abcdef.tomb"), b"x").unwrap();
+		std::fs::write(tmp_dir(d, ShaTree::Blobs).join("abcdef.tomb"), b"x").unwrap();
 		// A fresh scratch file survives the cleanup; a zero max age removes it.
 		std::fs::write(tmp_path(d).unwrap(), b"y").unwrap();
-		clean_tmp(d, TMP_MAX_AGE).unwrap();
-		assert_eq!(std::fs::read_dir(tmp_dir(d)).unwrap().count(), 2);
+		clean_tmp(d, ShaTree::Blobs, TMP_MAX_AGE).unwrap();
+		assert_eq!(std::fs::read_dir(tmp_dir(d, ShaTree::Blobs)).unwrap().count(), 2);
 		std::thread::sleep(std::time::Duration::from_millis(20));
-		clean_tmp(d, std::time::Duration::ZERO).unwrap();
-		let left: Vec<_> =
-			std::fs::read_dir(tmp_dir(d)).unwrap().map(|e| e.unwrap().file_name()).collect();
+		clean_tmp(d, ShaTree::Blobs, std::time::Duration::ZERO).unwrap();
+		let left: Vec<_> = std::fs::read_dir(tmp_dir(d, ShaTree::Blobs))
+			.unwrap()
+			.map(|e| e.unwrap().file_name())
+			.collect();
 		assert_eq!(left, ["abcdef.tomb"]);
 		std::fs::remove_dir_all(&dir).unwrap();
-		clean_tmp(d, TMP_MAX_AGE).unwrap();
+		clean_tmp(d, ShaTree::Blobs, TMP_MAX_AGE).unwrap();
 	}
 
 	#[test]

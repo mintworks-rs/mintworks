@@ -29,7 +29,7 @@ use mintworks_core::{
 };
 use mintworks_invoice::{routes as invoice_routes, store::InvoiceStore};
 use mintworks_nav::{NavOp, NavStore, NavVerdict};
-use mintworks_script::{ScriptApp, TxBody, TxHook};
+use mintworks_script::{IoProfile, ScriptApp, TxBody, TxHook};
 use mintworks_store_sqlite::{FRAMEWORK, SqliteStore};
 use serde_json::{Value as Json, json};
 use tower::ServiceExt;
@@ -48,6 +48,8 @@ pub async fn main(app) {
 	app.post("/api/echo-small", echo).max_body(16);
 	app.post("/api/upload", upload).raw().max_body(4 * 1024 * 1024);
 	app.get("/api/upload/{uid}", download);
+	app.post("/api/blob-from", blob_from);
+	app.post("/api/budgets", budgets);
 	app.post("/api/boom", boom);
 	app.post("/api/boom-tx", boom_tx);
 	app.post("/api/caught", caught);
@@ -130,13 +132,27 @@ pub async fn upload(ctx, req) {
 	let early = blob::put(ctx, req.body, #{ org: "org_00000000000000000000000000", mime: "x/y" })
 		.await
 		.is_err();
+	let bad_cache = cache::put(ctx, "k", req.body, #{ mime: "" }).await.is_err();
 	let uid = blob::put(ctx, req.body, #{ org: req.query.org, mime: "application/octet-stream" })
 		.await?;
 	let again = match blob::put(ctx, req.body, #{ org: req.query.org, mime: "x/y" }).await {
 		Ok(_) => "stored",
 		Err(_) => "refused",
 	};
-	#{ uid: uid, again: again, early: early }
+	let meta = blob::meta(ctx, uid).await?;
+	log::warn("upload: stored");
+	#{ uid: uid, again: again, early: early, badCache: bad_cache, meta: meta }
+}
+
+pub async fn blob_from(ctx, req) {
+	let up = http::stream(#{ url: req.body.url }).await?;
+	#{ uid: blob::put(ctx, up, #{ org: req.body.org, mime: "application/octet-stream" }).await? }
+}
+
+pub async fn budgets(ctx, req) {
+	spend::set_budgets(sys::escalate(ctx)?, "s", [#{ window: "day", cap: 10 }, #{ window: 60, cap: 5 }]).await?;
+	let refused = spend::set_budgets(sys::escalate(ctx)?, "s", [#{ window: "fortnight", cap: 1 }]).await.is_err();
+	#{ windows: spend::windows(ctx, "s").await?, refused: refused }
 }
 
 pub async fn download(ctx, req) {
@@ -237,6 +253,14 @@ async fn install(
 }
 
 /// The app over an existing database: what a second boot of the same deployment builds.
+/// Flagged like `llm.profile.`, which this harness does not register (`mintworks-llm` is `ai`-only).
+static TEST_SETTINGS: &[mintworks_core::settings::SettingDef] = &[
+	mintworks_core::settings::SettingDef::text("test.profile.", "", "A script-writable family.")
+		.family()
+		.script_writable()
+		.operator_only(),
+];
+
 async fn build(
 	db: &TmpDb,
 	store: &SqliteStore,
@@ -251,6 +275,7 @@ async fn build(
 		.store(Arc::new(store.clone()) as Arc<dyn CoreStore>)
 		.settings(mintworks_core::blob::SETTINGS)
 		.settings(mintworks_invoice::SETTINGS)
+		.settings(TEST_SETTINGS)
 		.bundle("invoice.org_read", |g| invoice_routes::org_read(g).scope("invoice"))
 		.bundle("invoice.org_manage", |g| invoice_routes::org_manage(g).scope("invoice"))
 		.bundle("invoice.org_seller", |g| invoice_routes::org_seller(g).into())
@@ -260,13 +285,17 @@ async fn build(
 		.extension(Arc::new(store.clone()) as Arc<dyn NavStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_entitle::EntitleStore>)
 		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_plans::PlanStore>)
-		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_core::refs::RefStore>);
+		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_core::refs::RefStore>)
+		.extension(Arc::new(store.clone()) as Arc<dyn mintworks_spend::SpendStore>);
+	let builder = mintworks_spend::install(builder, ());
 
 	let script = ScriptApp::new(vec![("t.rn".to_owned(), src.to_owned())], db.0.clone())
 		.gate(gate)
 		.tx_hook(Arc::new(TestTxHook(store.clone())))
 		.app_db(Arc::new(SqliteAppDb::new(db.0.join("app.db"))))
-		.modules(vec![nap_module]);
+		.modules(vec![nap_module])
+		// The wiremock upstreams `blob_from` reads listen on loopback.
+		.io(IoProfile { http_hosts: vec!["127.0.0.1".into()], ..IoProfile::app(db.0.clone()) });
 
 	if suite {
 		let root = db.0.clone();
@@ -2076,6 +2105,8 @@ async fn a_raw_route_stores_a_body_past_two_mib() {
 	assert_eq!(status, StatusCode::OK, "{body}");
 	assert_eq!(body["again"], "refused");
 	assert_eq!(body["early"], true, "an unknown org fails before the body is taken");
+	assert_eq!(body["badCache"], true, "a bad cache::put mime fails before the body is taken");
+	assert_eq!(body["meta"], json!({ "mime": "application/octet-stream", "size": bytes.len() }));
 	let uid = body["uid"].as_str().unwrap();
 	let req = Request::builder()
 		.uri(format!("/api/upload/{uid}"))
@@ -2086,6 +2117,81 @@ async fn a_raw_route_stores_a_body_past_two_mib() {
 	assert_eq!(res.status(), StatusCode::OK);
 	assert_eq!(res.headers()["cache-control"], "private, max-age=60");
 	assert!(res.into_body().collect().await.unwrap().to_bytes() == bytes);
+}
+
+/// `blob::put` of an `http::stream` reply spools its body; a non-2xx or encoded reply is refused
+/// unread.
+#[tokio::test]
+async fn a_blob_is_put_from_an_upstream_stream() {
+	use wiremock::{Mock, ResponseTemplate, matchers::path};
+	let (_db, app, router, _store) =
+		serve("blob-from", mintworks_auth::routes::consent_gate(), true).await;
+	let tok = token(&app, ORG_A).await;
+	let server = wiremock::MockServer::builder().start().await;
+	let bytes: Vec<u8> = (0..1_100_000u32).map(|i| (i % 251) as u8).collect();
+	Mock::given(path("/ok"))
+		.respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+		.mount(&server)
+		.await;
+	Mock::given(path("/gone"))
+		.respond_with(ResponseTemplate::new(404))
+		.mount(&server)
+		.await;
+	Mock::given(path("/gz"))
+		.respond_with(
+			ResponseTemplate::new(200)
+				.insert_header("content-encoding", "gzip")
+				.set_body_bytes(b"x".to_vec()),
+		)
+		.mount(&server)
+		.await;
+	let put =
+		|at: &str| json!({ "url": format!("{}{at}", server.uri()), "org": ORG_A }).to_string();
+
+	let (status, body) =
+		call(&router, "POST", "/api/blob-from", Some(&tok), Some(&put("/ok"))).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	let req = Request::builder()
+		.uri(format!("/api/upload/{}", body["uid"].as_str().unwrap()))
+		.header("authorization", format!("Bearer {tok}"))
+		.body(Body::empty())
+		.unwrap();
+	let res = router.clone().oneshot(req).await.unwrap();
+	assert_eq!(res.status(), StatusCode::OK);
+	assert!(res.into_body().collect().await.unwrap().to_bytes() == bytes);
+
+	let (status, body) =
+		call(&router, "POST", "/api/blob-from", Some(&tok), Some(&put("/gone"))).await;
+	assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+	assert!(body.to_string().contains("the upstream answered 404"), "{body}");
+
+	let (status, body) =
+		call(&router, "POST", "/api/blob-from", Some(&tok), Some(&put("/gz"))).await;
+	assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+	assert!(body.to_string().contains("gzip-encoded"), "{body}");
+
+	app.settings.set("blob.max_org_bytes", "1048576", None).await.unwrap();
+	let (status, body) =
+		call(&router, "POST", "/api/blob-from", Some(&tok), Some(&put("/ok"))).await;
+	assert_eq!(err_code(&body), "E-CORE-QUOTA", "{status} {body}");
+}
+
+/// `spend::set_budgets`/`windows` round-trip a rolling and a calendar window through `Window`'s
+/// serde shape, and an unknown calendar unit is refused.
+#[tokio::test]
+async fn spend_windows_take_seconds_or_a_calendar_unit() {
+	let (_db, app, router, _store) =
+		serve("spend-windows", mintworks_auth::routes::consent_gate(), true).await;
+	let tok = token(&app, ORG_A).await;
+	let (status, body) = call(&router, "POST", "/api/budgets", Some(&tok), Some("{}")).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(body["refused"], true);
+	let ws = body["windows"].as_array().unwrap();
+	assert_eq!(ws.len(), 2, "{body}");
+	assert_eq!(ws[0]["window"], 60, "rolling first");
+	assert_eq!(ws[1]["window"], "day");
+	assert!(ws[1]["resetsAt"].is_i64(), "{body}");
+	assert!(ws[0].get("resetsAt").is_some(), "{body}");
 }
 
 #[tokio::test]
@@ -2455,6 +2561,74 @@ pub async fn probe(ctx, req) {
 }
 
 #[tokio::test]
+async fn settings_set_writes_a_script_writable_key_for_the_operator_only() {
+	let src = r#"
+pub async fn main(app) {
+	app.on_init(init);
+	app.get("/api/read", read);
+	app.post("/api/write", write);
+	app.post("/api/other", other);
+}
+
+pub async fn init(ctx) {
+	settings::set(ctx, "test.profile.boot", "from-init", #{}).await?;
+}
+
+pub async fn read(ctx, req) {
+	#{
+		boot: settings::get(ctx, "test.profile.boot", #{}).await?,
+		x: settings::get(ctx, "test.profile.x", #{}).await?,
+	}
+}
+
+pub async fn write(ctx, req) {
+	settings::set(ctx, "test.profile.x", "from-route", #{}).await?;
+	#{ ok: true }
+}
+
+pub async fn other(ctx, req) {
+	settings::set(ctx, "script.timeout_ms", "1000", #{}).await?;
+	#{ ok: true }
+}
+"#;
+	let gate = mintworks_auth::routes::consent_gate;
+	let (_db, app, router, store) =
+		serve_src("settings-script-writable", gate(), true, src, false).await;
+	let tok = token(&app, ORG_A).await;
+
+	let (status, body) = call(&router, "POST", "/api/write", Some(&tok), None).await;
+	assert_eq!((status, err_code(&body)), (StatusCode::FORBIDDEN, "E-AUTH-FORBIDDEN"), "{body}");
+
+	let (status, body) = call(&router, "POST", "/api/other", Some(&tok), None).await;
+	assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+	assert_eq!(
+		body.pointer("/error/errStr").and_then(Json::as_str),
+		Some("script.timeout_ms: settings::set writes app.* keys only")
+	);
+
+	sqlx::query(
+		"INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at) \
+		 SELECT id, ?, 'ADMIN', 0, 0 FROM orgs WHERE kind = 'ROOT'",
+	)
+	.bind(1_i64)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	let (status, body) = call(&router, "POST", "/api/write", Some(&tok), None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	let (status, body) = call(&router, "GET", "/api/read", Some(&tok), None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!((&body["boot"], &body["x"]), (&json!("from-init"), &json!("from-route")));
+}
+
+#[cfg(feature = "ai")]
+#[test]
+fn llm_profiles_are_script_writable_and_operator_only() {
+	let def = mintworks_llm::SETTINGS.iter().find(|d| d.key == "llm.profile.").unwrap();
+	assert!(def.prefix && def.script_writable && def.operator_only);
+}
+
+#[tokio::test]
 async fn an_env_scoped_setting_default_follows_deployment_env() {
 	let src = r#"
 pub async fn main(app) {
@@ -2596,7 +2770,7 @@ async fn an_oidc_and_an_oauth2_provider_install_oauth_providers() {
 	app.oauth_provider("oidp", #{{ issuer: "https://id.example.test", clientId: "app.idp_id", clientSecret: "app.idp_secret" }});
 	app.oauth_provider("plain", #{{ authorizeUrl: "https://p.example.test/auth", tokenUrl: "https://p.example.test/token",
 		userinfoUrl: "https://p.example.test/me", scope: "profile", subject: "id", email: "mail", emailVerified: true,
-		clientId: "app.idp_id", clientSecret: "app.idp_secret" }});
+		autoLink: false, clientId: "app.idp_id", clientSecret: "app.idp_secret" }});
 }}"#
 	);
 	let (_db, app, _router, _store) =
@@ -2612,6 +2786,8 @@ async fn an_oidc_and_an_oauth2_provider_install_oauth_providers() {
 		matches!(&oidp.kind, ProviderKind::Oidc { issuer } if issuer == "https://id.example.test")
 	);
 	assert_eq!(plain.name, "plain");
+	assert!(oidp.auto_link, "autoLink defaults to true");
+	assert!(!plain.auto_link);
 	assert!(matches!(
 		&plain.kind,
 		ProviderKind::Oauth2 { subject, email, email_verified: Verified::Trusted, .. }

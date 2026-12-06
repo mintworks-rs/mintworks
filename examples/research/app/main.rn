@@ -241,7 +241,7 @@ pub async fn thread_create(ctx, req) {
 	let subject = subject(ctx).await?;
 	let usage = spend::usage(ctx, `${subject}`).await?;
 	if match usage.budget { () => true, _ => false } {
-		spend::set_budget(ctx, `${subject}`, BUDGET_MICRO_EUR).await?;
+		spend::set_budget(sys::escalate(ctx)?, `${subject}`, BUDGET_MICRO_EUR).await?;
 	}
 	let thread = agent::create_thread(ctx, #{ subject, title: truncate(question, 80) }).await?;
 	match project {

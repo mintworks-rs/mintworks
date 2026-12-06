@@ -92,6 +92,7 @@ fn oauth2(name: &str, base: &str, client_id_key: &'static str) -> OauthProvider 
 			email: "mail".to_owned(),
 			email_verified: Verified::Trusted,
 		},
+		auto_link: true,
 	}
 }
 
@@ -132,8 +133,10 @@ async fn harness_with(name: &str, userinfo: Value, issuer: Option<&str>) -> H {
 			client_id_key: "app.oidp_client_id",
 			client_secret_key: "app.oidp_client_secret",
 			kind: ProviderKind::Oidc { issuer: base.clone() },
+			auto_link: true,
 		},
 		oauth2("plain", &base, "app.plain_client_id"),
+		OauthProvider { auto_link: false, ..oauth2("nolink", &base, "app.plain_client_id") },
 		oauth2("blank", &base, "app.blank_client_id"),
 		oauth2("insecure", "http://example.com", "app.plain_client_id"),
 	]);
@@ -463,6 +466,24 @@ async fn passwordless_pending(store: &SqliteStore, email: &str) -> mintworks_aut
 	let (account, _) = store.create_account(&new, &[]).await.unwrap();
 	assert_eq!(account.status, AccountStatus::Pending);
 	account
+}
+
+#[tokio::test]
+async fn a_provider_without_auto_link_refuses_an_existing_email_and_registers_a_new_one() {
+	let h = harness("no-auto-link", json!({ "id": 21, "mail": "Taken@e.st" })).await;
+	let existing = account(&h.store, "taken@e.st", true).await;
+	let resp = login(&h, "nolink").await;
+	assert_eq!(location(&resp), format!("{BASE}/home#oauthError=E-AUTH-OAUTH-LINK-REQUIRED"));
+	assert!(!signed_in(&resp));
+	assert!(h.store.oauth_identity_by_subject("nolink", "21").await.unwrap().is_none());
+	assert!(h.store.oauth_identities(existing.id).await.unwrap().is_empty());
+
+	let h = harness("no-auto-link-new", json!({ "id": 22, "mail": "new@e.st" })).await;
+	let resp = login(&h, "nolink").await;
+	assert!(signed_in(&resp), "{}", location(&resp));
+	let account = h.store.account_by_email("new@e.st").await.unwrap().unwrap();
+	let ident = h.store.oauth_identity_by_subject("nolink", "22").await.unwrap().unwrap();
+	assert_eq!(ident.account_id, account.id);
 }
 
 #[tokio::test]

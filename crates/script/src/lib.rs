@@ -21,6 +21,7 @@ mod api;
 mod auth;
 mod billing;
 mod blob;
+mod cache;
 mod ctx;
 pub mod db;
 mod email;
@@ -33,6 +34,7 @@ mod io;
 mod jobs;
 #[cfg(feature = "ai")]
 mod llm;
+mod log;
 #[cfg(feature = "ai")]
 mod memory;
 mod money;
@@ -68,6 +70,7 @@ pub use db::{ColDef, ColType, TableDef, app_db};
 pub use error::{E_BUDGET, E_COMPILE, E_DB, E_RUNTIME, E_TIMEOUT};
 pub use io::IoProfile;
 pub use money::{Money, Qty};
+pub use stream::FileHandle;
 pub use testing::declaring_extension;
 pub use time::{from_local, to_local};
 pub use tx::{E_TX_REMOTE, E_TX_TIMEOUT};
@@ -430,6 +433,8 @@ impl ScriptApp {
 		modules.push(pdf::module().map_err(ce)?);
 		modules.push(refs::module().map_err(ce)?);
 		modules.push(blob::module().map_err(ce)?);
+		modules.push(cache::module().map_err(ce)?);
+		modules.push(log::module().map_err(ce)?);
 		modules.push(entitle::module().map_err(ce)?);
 		modules.push(plans::module().map_err(ce)?);
 		modules.push(stream::module().map_err(ce)?);

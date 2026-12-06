@@ -19,7 +19,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`] — or, for a change the `create` pass has no DDL for, a one-time
 /// data migration there. No block below [`OLDEST_UPGRADABLE`] survives.
-pub const VERSION: i64 = 61;
+pub const VERSION: i64 = 63;
 
 /// The oldest version this build upgrades from. Every database in the wild is v12 or newer, so
 /// the blocks below it are deleted, not kept as history. Raise this and delete the blocks below
@@ -72,6 +72,7 @@ async fn create(conn: &mut SqliteConnection) -> ClResult<()> {
 	sqlx::raw_sql(AGENT).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(SEARCH).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(BLOBS).execute(&mut *conn).await.db()?;
+	sqlx::raw_sql(CACHE).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(DOCUMENTS).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(ENTITLE).execute(&mut *conn).await.db()?;
 	sqlx::raw_sql(PLANS).execute(&mut *conn).await.db()?;
@@ -1087,11 +1088,15 @@ CREATE TABLE spend_budgets (
 
 CREATE TABLE spend_budget_windows (
 	subject			TEXT NOT NULL,
-	window_secs		INTEGER NOT NULL CHECK (window_secs > 0),
+	window_secs		INTEGER,		-- a rolling window; NULL for a calendar one
+	calendar		TEXT,			-- 'day' | 'week' | 'month' in spend.calendar_tz
 	cap_micro_eur		INTEGER NOT NULL CHECK (cap_micro_eur >= 0),
 	updated_at		INTEGER NOT NULL,
-	PRIMARY KEY (subject, window_secs)
-) WITHOUT ROWID;
+	CHECK ((window_secs IS NOT NULL AND window_secs > 0 AND calendar IS NULL)
+		OR (window_secs IS NULL AND calendar IS NOT NULL AND calendar IN ('day','week','month')))
+);
+CREATE UNIQUE INDEX idx_spend_budget_windows_window
+	ON spend_budget_windows(subject, COALESCE(window_secs, 0), COALESCE(calendar, ''));
 ";
 
 /// `mintworks-agent`'s runs and the events each streamed; threads live in the app DB. Created in
@@ -1200,6 +1205,28 @@ CREATE TABLE blob_refs (
 
 -- `blob_release_holder_except` finds a holder's refs across blobs.
 CREATE INDEX idx_blob_refs_ref ON blob_refs(ref);
+";
+
+/// `mintworks-core`'s bounded, evictable cache: global entries (`org_id` NULL) and per-org ones,
+/// which go with their org. The file under `cache/` is named by its sha and goes only once no
+/// entry names it. The upgrade block runs this same text.
+pub(crate) const CACHE: &str = r"
+CREATE TABLE cache_entries (
+	id		INTEGER NOT NULL PRIMARY KEY,
+	org_id		INTEGER REFERENCES orgs(id) ON DELETE CASCADE,	-- NULL: deployment-wide
+	key		TEXT NOT NULL,
+	sha256		TEXT NOT NULL,			-- also its location under cache/
+	mime		TEXT NOT NULL,
+	size		INTEGER NOT NULL,
+	created_at	INTEGER NOT NULL,
+	last_used_at	INTEGER NOT NULL,
+	expires_at	INTEGER				-- NULL: never expires
+);
+
+-- NULL org counts as one value, so a global key is unique too.
+CREATE UNIQUE INDEX idx_cache_entries_key ON cache_entries(COALESCE(org_id, 0), key);
+CREATE INDEX idx_cache_entries_sha ON cache_entries(sha256);
+CREATE INDEX idx_cache_entries_used ON cache_entries(last_used_at);
 ";
 
 /// `mintworks-entitle`'s grants, the usage ledger drawn from them and seat assignments.

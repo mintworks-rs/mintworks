@@ -3,10 +3,15 @@
 //!
 //! Compiled into every build, not only `ai`; without a registered spend store a call fails
 //! `E-SPEND-CONFIG`.
+//!
+//! `usage`/`windows` read any subject by design; `set_budget`, `set_budgets` and
+//! `forget_subject` need a `System` (`sys::escalate`d) or operator ctx, else `E-AUTH-FORBIDDEN`.
+//! Subjects are deployment-global, so an escalated script reaches every subject's budgets, not
+//! only its org's: the app's privilege, as the script is the operator's own code.
 
 use mintworks_core::ids::AccountId;
 use mintworks_core::prelude::Timestamp;
-use mintworks_spend::{UsageDim, UsageQuery, UsageRow};
+use mintworks_spend::{UsageDim, UsageQuery, UsageRow, Window};
 use rune::{ContextError, Module, Value, runtime::Ref};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -33,9 +38,9 @@ async fn check(c: Ref<ScriptCtx>, subject: Option<String>) -> R<()> {
 #[rune::function]
 async fn set_budget(c: Ref<ScriptCtx>, subject: String, micro_eur: i64) -> R<()> {
 	tx::outside_tx("spend::")?;
-	let app = c.app()?.clone();
+	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	mintworks_spend::set_budget(&app, &subject, micro_eur)
+	mintworks_spend::set_budget(&app, &ctx, &subject, micro_eur)
 		.await
 		.map_err(ScriptError)
 }
@@ -45,9 +50,9 @@ async fn set_budget(c: Ref<ScriptCtx>, subject: String, micro_eur: i64) -> R<()>
 #[rune::function]
 async fn forget_subject(c: Ref<ScriptCtx>, subject: String) -> R<()> {
 	tx::outside_tx("spend::")?;
-	let app = c.app()?.clone();
+	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
-	mintworks_spend::forget_subject(&app, &subject).await.map_err(ScriptError)
+	mintworks_spend::forget_subject(&app, &ctx, &subject).await.map_err(ScriptError)
 }
 
 /// `spend::usage(ctx, subject)` → `#{spent, budget}` in micro-EUR; `budget` is `()` when uncapped.
@@ -63,24 +68,29 @@ async fn usage(c: Ref<ScriptCtx>, subject: String) -> R<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WindowArg {
-	window: i64,
+	window: Window,
 	cap: i64,
 }
 
-/// `spend::set_budgets(ctx, subject, [#{window, cap}])` — replaces the subject's rolling windows
-/// (`window` in seconds, `cap` in micro-EUR). `[]` removes them; `cap: 0` refuses every call.
+/// `spend::set_budgets(ctx, subject, [#{window, cap}])` — replaces the subject's windows
+/// (`window` in seconds, or `"day"`/`"week"`/`"month"` in `spend.calendar_tz`; `cap` in
+/// micro-EUR). `[]` removes them; `cap: 0` refuses every call.
 #[rune::function]
 async fn set_budgets(c: Ref<ScriptCtx>, subject: String, windows: Value) -> R<()> {
 	tx::outside_tx("spend::")?;
-	let app = c.app()?.clone();
+	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
 	drop(c);
 	let ws: Vec<WindowArg> = de(&windows, "spend::set_budgets")?;
-	let ws: Vec<(i64, i64)> = ws.into_iter().map(|w| (w.window, w.cap)).collect();
-	mintworks_spend::set_budgets(&app, &subject, &ws).await.map_err(ScriptError)
+	let ws: Vec<_> = ws.into_iter().map(|w| (w.window, w.cap)).collect();
+	mintworks_spend::set_budgets(&app, &ctx, &subject, &ws)
+		.await
+		.map_err(ScriptError)
 }
 
-/// `spend::windows(ctx, subject)` → `[#{window, cap, spent, oldest}]`, ordered by `window`;
-/// `oldest` is the unix seconds of the oldest booking inside the window, or `()`.
+/// `spend::windows(ctx, subject)` → `[#{window, cap, spent, oldest, resetsAt}]`, rolling windows
+/// first by length, then day, week, month; `oldest` is the unix seconds of the oldest booking
+/// inside the window, or `()`; `resetsAt` when its spend next drops (`()` for a rolling window
+/// with nothing spent).
 #[rune::function]
 async fn windows(c: Ref<ScriptCtx>, subject: String) -> R<Value> {
 	let app = c.app()?.clone();
@@ -89,10 +99,11 @@ async fn windows(c: Ref<ScriptCtx>, subject: String) -> R<Value> {
 	let items: Vec<WindowRow> = ws
 		.into_iter()
 		.map(|w| WindowRow {
-			window: w.window_secs,
+			window: w.window,
 			cap: w.cap,
 			spent: w.spent,
 			oldest: w.oldest.map(|t| t.0),
+			resets_at: w.resets_at.map(|t| t.0),
 		})
 		.collect();
 	out(&items)
@@ -100,11 +111,13 @@ async fn windows(c: Ref<ScriptCtx>, subject: String) -> R<Value> {
 
 /// A `spend::windows` row.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct WindowRow {
-	window: i64,
+	window: Window,
 	cap: i64,
 	spent: i64,
 	oldest: Option<i64>,
+	resets_at: Option<i64>,
 }
 
 /// The `#{…}` argument of `spend::record`.

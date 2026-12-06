@@ -3074,6 +3074,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "url",
  "webauthn-rs",
  "wiremock",
 ]
@@ -3399,8 +3400,10 @@ name = "mintworks-spend"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "jiff 1.0.3",
  "mintworks-core",
  "mintworks-store-sqlite",
+ "serde",
  "tokio",
 ]
 

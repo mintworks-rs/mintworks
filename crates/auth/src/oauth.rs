@@ -46,6 +46,10 @@ pub struct OauthProvider {
 	pub client_id_key: &'static str,     // a setting the app declares
 	pub client_secret_key: &'static str, // a secret the app declares
 	pub kind: ProviderKind,
+	/// false: an unknown identity whose verified email belongs to an existing account is refused
+	/// ([`link_required`]) instead of linked; the user links it from a signed-in session (link
+	/// mode). Registering a new account is unaffected.
+	pub auto_link: bool,
 }
 
 #[derive(Clone)]
@@ -67,6 +71,7 @@ pub enum ProviderKind {
 /// How an `Oauth2` provider's email is judged verified: a boolean userinfo field, or every
 /// returned email — the latter is the application's trust decision, not mintworks'.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Verified {
 	Field(String),
 	Trusted,
@@ -111,6 +116,16 @@ pub(crate) fn unverified() -> Error {
 	)
 }
 
+/// `E-AUTH-OAUTH-LINK-REQUIRED`: an unknown identity of a provider without `auto_link` whose
+/// verified email belongs to an existing account.
+pub(crate) fn link_required() -> Error {
+	Error::coded(
+		StatusCode::CONFLICT,
+		"E-AUTH-OAUTH-LINK-REQUIRED",
+		"this email has an account: sign in and link the provider from settings",
+	)
+}
+
 /// `E-AUTH-OAUTH-LAST-METHOD`: unlinking would leave the account no way to sign in.
 pub fn last_method() -> Error {
 	Error::coded(
@@ -120,15 +135,18 @@ pub fn last_method() -> Error {
 	)
 }
 
+/// The provider registered as `name`, enabled or not.
+pub(crate) fn find<'a>(app: &'a App, name: &str) -> Option<&'a OauthProvider> {
+	app.extensions
+		.get::<OauthProviders>()
+		.and_then(|ps| ps.0.iter().find(|p| p.name == name))
+}
+
 /// The provider registered as `name` with its trimmed client id and client secret, when both
 /// resolve non-blank; otherwise [`provider_unavailable`]. Resolved per call, so an operator
 /// enables or disables a provider by setting or clearing the keys, without a restart.
 async fn resolve<'a>(app: &'a App, name: &str) -> ClResult<(&'a OauthProvider, String, String)> {
-	let p = app
-		.extensions
-		.get::<OauthProviders>()
-		.and_then(|ps| ps.0.iter().find(|p| p.name == name))
-		.ok_or_else(|| provider_unavailable(name))?;
+	let p = find(app, name).ok_or_else(|| provider_unavailable(name))?;
 	let id = app.settings.text(p.client_id_key).await?.trim().to_owned();
 	let secret = app.secrets.get(p.client_secret_key).await?.unwrap_or_default();
 	let secret = String::from_utf8(secret)
@@ -160,12 +178,22 @@ static DISCOVERY: LazyLock<Mutex<HashMap<String, (Instant, Discovery)>>> =
 	LazyLock::new(Default::default);
 
 /// Plain `http` only for loopback, which is where a test's mock provider listens.
-fn secure_endpoint(url: &str) -> bool {
-	url.starts_with("https://")
-		|| ["http://127.0.0.1", "http://localhost", "http://[::1]"].iter().any(|h| {
-			url.strip_prefix(h)
-				.is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
-		})
+fn secure_endpoint(raw: &str) -> bool {
+	// Parsed, not prefix-matched: `http://localhost:80@evil.example` starts like loopback.
+	let Ok(u) = url::Url::parse(raw) else { return false };
+	let loopback = match u.host() {
+		Some(url::Host::Domain(d)) => d == "localhost",
+		Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+		Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+		None => false,
+	};
+	u.username().is_empty()
+		&& u.password().is_none()
+		&& match u.scheme() {
+			"https" => true,
+			"http" => loopback,
+			_ => false,
+		}
 }
 
 /// `issuer`'s discovery document, cached for [`DISCOVERY_TTL`].
@@ -756,6 +784,16 @@ pub(crate) async fn callback(
 mod tests {
 	use super::*;
 
+	#[test]
+	fn endpoints_are_https_or_loopback_http() {
+		for ok in ["https://x", "http://127.0.0.1:8080/a", "http://[::1]/", "http://localhost"] {
+			assert!(secure_endpoint(ok), "{ok}");
+		}
+		for bad in ["http://localhost:80@evil.example/x", "http://evil.example", "ftp://x", "x"] {
+			assert!(!secure_endpoint(bad), "{bad}");
+		}
+	}
+
 	fn flow(provider: &str, exp: i64) -> Flow {
 		Flow {
 			carried: Carried {
@@ -823,6 +861,7 @@ mod tests {
 				email: "mail".to_owned(),
 				email_verified: verified,
 			},
+			auto_link: true,
 		}
 	}
 

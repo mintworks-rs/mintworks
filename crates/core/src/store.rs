@@ -153,6 +153,23 @@ pub struct Blob {
 	pub unref_at: Option<Timestamp>,
 }
 
+/// One `cache_entries` row. `org_id` is `None` for a deployment-wide entry. `(org_id, key)` is
+/// unique, NULL counting as one org. The file under `cache/` is named by `sha256` and shared by
+/// every entry with the same bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheEntry {
+	pub id: i64,
+	pub org_id: Option<i64>,
+	pub key: String,
+	pub sha256: String,
+	pub mime: String,
+	pub size: i64,
+	pub created_at: Timestamp,
+	pub last_used_at: Timestamp,
+	/// An entry at or past this reads as a miss and is swept.
+	pub expires_at: Option<Timestamp>,
+}
+
 /// One `(kind, status)` group of the `jobs` table, for `GET /metrics`. Aggregates only: no
 /// org, payload or error text, so the scrape cannot leak org data.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -592,6 +609,56 @@ pub trait CoreStore: Send + Sync + 'static {
 
 	/// Deletes one row, for an upload whose file write failed.
 	async fn blob_delete(&self, blob_id: i64) -> ClResult<()>;
+
+	// ---- cache ---------------------------------------------------------------------
+
+	/// First writer wins: inserts `e` (its `id` is ignored, `e.created_at` is "now") unless a
+	/// live entry holds `(e.org_id, e.key)`, and returns the stored row either way. An expired
+	/// entry under that key is replaced; its sha comes back as the second value, for the caller
+	/// to remove once [`CoreStore::cache_sha_in_use`] is false. One write, never a held
+	/// transaction's.
+	async fn cache_put(&self, e: &CacheEntry) -> ClResult<(CacheEntry, Option<String>)>;
+
+	/// The live entry under `(org_id, key)`: one whose `expires_at` is unset or after `now`.
+	async fn cache_get(
+		&self,
+		org_id: Option<i64>,
+		key: &str,
+		now: Timestamp,
+	) -> ClResult<Option<CacheEntry>>;
+
+	/// Sets `last_used_at = at` on entry `id` only if it is before `older_than`, so a hot entry
+	/// is not rewritten on every hit.
+	async fn cache_touch(&self, id: i64, at: Timestamp, older_than: Timestamp) -> ClResult<()>;
+
+	/// Deletes up to `limit` entries whose `expires_at` is at or before `now`, returning their
+	/// shas. A file goes only once [`CoreStore::cache_sha_in_use`] is false.
+	async fn cache_sweep_expired(&self, now: Timestamp, limit: i64) -> ClResult<Vec<String>>;
+
+	/// Deletes entries of one budget (`None` = the global entries, else one org's) until its
+	/// bytes are at most `max_bytes`, returning their shas: those expired at `now` first, then
+	/// the least recently used.
+	async fn cache_evict(
+		&self,
+		org_id: Option<i64>,
+		max_bytes: i64,
+		now: Timestamp,
+	) -> ClResult<Vec<String>>;
+
+	/// [`CoreStore::cache_evict`] across every entry, the global and all orgs' together.
+	async fn cache_evict_total(&self, max_bytes: i64, now: Timestamp) -> ClResult<Vec<String>>;
+
+	/// Deletes entry `id`, returning its sha if it existed: a row whose file is missing or
+	/// short. A file goes only once [`CoreStore::cache_sha_in_use`] is false.
+	async fn cache_drop(&self, id: i64) -> ClResult<Option<String>>;
+
+	async fn cache_sha_in_use(&self, sha256: &str) -> ClResult<bool>;
+
+	/// Bytes of one budget: `None` = the global entries, else one org's.
+	async fn cache_bytes(&self, org_id: Option<i64>) -> ClResult<i64>;
+
+	/// The orgs whose entries exceed `max_org_bytes`, ordered by id.
+	async fn cache_orgs_over(&self, max_org_bytes: i64) -> ClResult<Vec<i64>>;
 }
 
 // vim: ts=4

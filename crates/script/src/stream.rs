@@ -44,7 +44,7 @@ impl HttpStream {
 		Self { status, headers, body: Mutex::new(Some(body)) }
 	}
 
-	fn take(&self) -> R<BodyStream> {
+	pub(crate) fn take(&self) -> R<BodyStream> {
 		self.body
 			.lock()
 			.ok()
@@ -71,6 +71,15 @@ pub struct FileHandle {
 	pub(crate) name: Option<String>,
 	/// A blob: served with `Content-Disposition`. An `fs::open` file keeps the bare response.
 	pub(crate) attachment: bool,
+}
+
+impl FileHandle {
+	/// A blob's handle, as `blob::open` returns it: `resp::stream` serves it with `mime` and a
+	/// `Content-Disposition` naming `name`. For a host that resolves the blob itself, after its
+	/// own access check; `path` must come from `mintworks_core::blob::Blobs::open`.
+	pub fn blob(path: PathBuf, mime: String, name: Option<String>) -> Self {
+		Self { path, mime: Some(mime), name, attachment: true }
+	}
 }
 
 pub(crate) enum Source {

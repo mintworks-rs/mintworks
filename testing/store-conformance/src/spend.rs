@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `SpendStore` conformance: the ledger's sums by subject and by time, the budget upsert and the
-//! rolling windows.
+//! rolling and calendar windows.
 
 use mintworks_core::prelude::Timestamp;
-use mintworks_spend::{SpendStore, UsageDim, UsageQuery, UsageRow};
+use mintworks_spend::{
+	CalendarStarts, CalendarUnit, SpendStore, UsageDim, UsageQuery, UsageRow, Window,
+};
 
 use crate::{Harness, fresh};
 
@@ -227,9 +229,18 @@ where
 	assert_eq!(store.budget_get("s2").await.unwrap(), None);
 }
 
-/// `(window_secs, cap)` of each of the subject's windows.
-async fn caps<S: SpendStore>(store: &S, subject: &str) -> Vec<(i64, i64)> {
-	let rows = store.budget_windows(subject, Timestamp(0)).await.unwrap();
+/// The calendar periods the store tests pass: the month from 400, the week from 700, the day
+/// from 1 000.
+const STARTS: CalendarStarts =
+	CalendarStarts { day: Timestamp(1_000), week: Timestamp(700), month: Timestamp(400) };
+
+const fn secs(s: i64) -> Window {
+	Window::Secs(s)
+}
+
+/// `(window, cap)` of each of the subject's windows.
+async fn caps<S: SpendStore>(store: &S, subject: &str) -> Vec<(Window, i64)> {
+	let rows = store.budget_windows(subject, Timestamp(0), &STARTS).await.unwrap();
 	rows.into_iter().map(|(w, cap, _, _)| (w, cap)).collect()
 }
 
@@ -239,15 +250,23 @@ where
 {
 	let h = fresh!(H, "spend-windows");
 	let store = h.store();
+	let day = Window::Calendar(CalendarUnit::Day);
 	assert!(caps(store, "s1").await.is_empty());
-	store.budget_windows_set("s1", &[(86_400, 900), (3_600, 100)]).await.unwrap();
-	store.budget_windows_set("s2", &[(60, 5)]).await.unwrap();
-	assert_eq!(caps(store, "s1").await, [(3_600, 100), (86_400, 900)]);
-	store.budget_windows_set("s1", &[(18_000, 0)]).await.unwrap();
-	assert_eq!(caps(store, "s1").await, [(18_000, 0)], "replaced, not merged");
+	store
+		.budget_windows_set("s1", &[(day, 50), (secs(86_400), 900), (secs(3_600), 100)])
+		.await
+		.unwrap();
+	store.budget_windows_set("s2", &[(secs(60), 5)]).await.unwrap();
+	assert_eq!(
+		caps(store, "s1").await,
+		[(secs(3_600), 100), (secs(86_400), 900), (day, 50)],
+		"a rolling day and a calendar day are two windows"
+	);
+	store.budget_windows_set("s1", &[(secs(18_000), 0)]).await.unwrap();
+	assert_eq!(caps(store, "s1").await, [(secs(18_000), 0)], "replaced, not merged");
 	store.budget_windows_set("s1", &[]).await.unwrap();
 	assert!(caps(store, "s1").await.is_empty());
-	assert_eq!(caps(store, "s2").await, [(60, 5)]);
+	assert_eq!(caps(store, "s2").await, [(secs(60), 5)]);
 }
 
 pub async fn budget_windows_sum_one_subject_since_and_report_the_oldest<H: Harness>()
@@ -256,9 +275,12 @@ where
 {
 	let h = fresh!(H, "spend-usage-window");
 	let store = h.store();
-	store.budget_windows_set("s1", &[(1_000, 9), (100, 8), (300, 7)]).await.unwrap();
-	let empty = [(100, 8, 0, None), (300, 7, 0, None), (1_000, 9, 0, None)];
-	assert_eq!(store.budget_windows("s1", Timestamp(300)).await.unwrap(), empty);
+	store
+		.budget_windows_set("s1", &[(secs(1_000), 9), (secs(100), 8), (secs(300), 7)])
+		.await
+		.unwrap();
+	let empty = [(secs(100), 8, 0, None), (secs(300), 7, 0, None), (secs(1_000), 9, 0, None)];
+	assert_eq!(store.budget_windows("s1", Timestamp(300), &STARTS).await.unwrap(), empty);
 
 	store.usage_insert(&row(100, Some("s1"), 5)).await.unwrap();
 	store.usage_insert(&row(200, Some("s1"), 7)).await.unwrap();
@@ -267,16 +289,49 @@ where
 	store.usage_insert(&row(260, None, 17)).await.unwrap();
 
 	assert_eq!(
-		store.budget_windows("s1", Timestamp(300)).await.unwrap(),
+		store.budget_windows("s1", Timestamp(300), &STARTS).await.unwrap(),
 		[
-			(100, 8, 18, Some(Timestamp(200))),
-			(300, 7, 23, Some(Timestamp(100))),
-			(1_000, 9, 23, Some(Timestamp(100))),
+			(secs(100), 8, 18, Some(Timestamp(200))),
+			(secs(300), 7, 23, Some(Timestamp(100))),
+			(secs(1_000), 9, 23, Some(Timestamp(100))),
 		],
 		"`now - window_secs` is inclusive"
 	);
-	let late = store.budget_windows("s1", Timestamp(1_301)).await.unwrap();
-	assert_eq!(late, [(100, 8, 0, None), (300, 7, 0, None), (1_000, 9, 0, None)]);
+	let late = store.budget_windows("s1", Timestamp(1_301), &STARTS).await.unwrap();
+	assert_eq!(late, empty);
+}
+
+pub async fn budget_windows_sum_calendar_windows_from_their_period_start<H: Harness>()
+where
+	H::Store: SpendStore,
+{
+	let h = fresh!(H, "spend-calendar-window");
+	let store = h.store();
+	let (day, week, month) = (
+		Window::Calendar(CalendarUnit::Day),
+		Window::Calendar(CalendarUnit::Week),
+		Window::Calendar(CalendarUnit::Month),
+	);
+	store
+		.budget_windows_set("s1", &[(month, 30), (secs(50), 5), (day, 10), (week, 20)])
+		.await
+		.unwrap();
+	store.usage_insert(&row(399, Some("s1"), 1)).await.unwrap();
+	store.usage_insert(&row(400, Some("s1"), 2)).await.unwrap();
+	store.usage_insert(&row(700, Some("s1"), 4)).await.unwrap();
+	store.usage_insert(&row(1_000, Some("s1"), 8)).await.unwrap();
+	store.usage_insert(&row(1_020, Some("s2"), 16)).await.unwrap();
+
+	assert_eq!(
+		store.budget_windows("s1", Timestamp(1_040), &STARTS).await.unwrap(),
+		[
+			(secs(50), 5, 8, Some(Timestamp(1_000))),
+			(day, 10, 8, Some(Timestamp(1_000))),
+			(week, 20, 12, Some(Timestamp(700))),
+			(month, 30, 14, Some(Timestamp(400))),
+		],
+		"rolling first, then day, week, month, each summed from its own start, inclusive"
+	);
 }
 
 pub async fn subject_forget_drops_budgets_and_keeps_the_spend<H: Harness>()
@@ -287,7 +342,7 @@ where
 	let store = h.store();
 	store.budget_set("s1", 50).await.unwrap();
 	store.budget_set("s2", 60).await.unwrap();
-	store.budget_windows_set("s1", &[(3_600, 100)]).await.unwrap();
+	store.budget_windows_set("s1", &[(secs(3_600), 100)]).await.unwrap();
 	store.usage_insert(&row(100, Some("s1"), 5)).await.unwrap();
 	store.usage_insert(&row(200, Some("s2"), 7)).await.unwrap();
 

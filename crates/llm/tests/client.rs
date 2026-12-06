@@ -349,7 +349,7 @@ async fn ledger_records_each_attempt_and_budget_refuses() {
 		step: "s".into(),
 		..Default::default()
 	};
-	mintworks_spend::set_budget(&app, "project:p1", 1).await.unwrap();
+	mintworks_spend::set_budget(&app, &ctx, "project:p1", 1).await.unwrap();
 
 	q.push(Canned::text("abcd"));
 	Llm::from_app(&app).unwrap().complete(&ctx, &spec).await.unwrap();

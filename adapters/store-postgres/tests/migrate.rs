@@ -88,6 +88,8 @@ async fn rewind_to_v11(store: &PgStore) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v35(store).await;
+	undo_v34(store).await;
 	undo_v33(store).await;
 	undo_v32_to_v30(store).await;
 	undo_v29(store).await;
@@ -137,6 +139,29 @@ async fn undo_v32_to_v30(store: &PgStore) {
 		 DROP INDEX idx_documents_blob;
 		 ALTER TABLE documents DROP COLUMN blob_id, ADD COLUMN sha256 TEXT, ADD COLUMN bytes BIGINT;
 		 CREATE INDEX idx_documents_sha ON documents(sha256);",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+}
+
+/// Undoes block 35: the cache table.
+async fn undo_v35(store: &PgStore) {
+	sqlx::raw_sql("DROP TABLE cache_entries;")
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+}
+
+/// Undoes block 34: the calendar budget windows, back to the `(subject, window_secs)` key.
+async fn undo_v34(store: &PgStore) {
+	sqlx::raw_sql(
+		"DROP INDEX idx_spend_budget_windows_window;
+		 ALTER TABLE spend_budget_windows DROP CONSTRAINT spend_budget_windows_window_check,
+			DROP COLUMN calendar,
+			ALTER COLUMN window_secs SET NOT NULL,
+			ADD CONSTRAINT spend_budget_windows_window_secs_check CHECK (window_secs > 0),
+			ADD PRIMARY KEY (subject, window_secs);",
 	)
 	.execute(store.write_pool())
 	.await
@@ -294,6 +319,8 @@ async fn a_v32_membership_inherits_after_the_upgrade() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v35(&store).await;
+	undo_v34(&store).await;
 	undo_v33(&store).await;
 	sqlx::raw_sql(
 		"INSERT INTO accounts (id, uid, email, created_at) VALUES (900, 'acc_m', 'm@e.st', 0);
@@ -321,6 +348,8 @@ async fn a_v25_database_keeps_its_flag_values_as_booleans() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v35(&store).await;
+	undo_v34(&store).await;
 	undo_v33(&store).await;
 	undo_v32_to_v30(&store).await;
 	undo_v29(&store).await;
@@ -368,6 +397,8 @@ async fn a_v19_database_gains_the_comparison_columns() {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v35(&store).await;
+	undo_v34(&store).await;
 	undo_v33(&store).await;
 	undo_v32_to_v30(&store).await;
 	undo_v29(&store).await;

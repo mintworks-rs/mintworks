@@ -4,7 +4,9 @@
 
 use async_trait::async_trait;
 use mintworks_core::prelude::*;
-use mintworks_spend::{SpendStore, UsageDim, UsageGroup, UsageQuery, UsageRow};
+use mintworks_spend::{
+	CalendarStarts, SpendStore, UsageDim, UsageGroup, UsageQuery, UsageRow, Window,
+};
 
 use crate::SqliteStore;
 use crate::util::DbExt;
@@ -165,7 +167,7 @@ impl SpendStore for SqliteStore {
 		Ok(())
 	}
 
-	async fn budget_windows_set(&self, subject: &str, windows: &[(i64, i64)]) -> ClResult<()> {
+	async fn budget_windows_set(&self, subject: &str, windows: &[(Window, i64)]) -> ClResult<()> {
 		let now = Timestamp::now().0;
 		let tx = self.write_tx().await?;
 		sqlx::query("DELETE FROM spend_budget_windows WHERE subject = ?")
@@ -173,13 +175,16 @@ impl SpendStore for SqliteStore {
 			.execute(&mut *tx.lock().await?)
 			.await
 			.db()?;
-		for &(window_secs, cap) in windows {
+		for &(window, cap) in windows {
+			let (window_secs, calendar) = window.columns();
 			sqlx::query(
-				"INSERT INTO spend_budget_windows (subject, window_secs, cap_micro_eur, updated_at)
-				 VALUES (?, ?, ?, ?)",
+				"INSERT INTO spend_budget_windows
+					(subject, window_secs, calendar, cap_micro_eur, updated_at)
+				 VALUES (?, ?, ?, ?, ?)",
 			)
 			.bind(subject)
 			.bind(window_secs)
+			.bind(calendar)
 			.bind(cap)
 			.bind(now)
 			.execute(&mut *tx.lock().await?)
@@ -207,24 +212,34 @@ impl SpendStore for SqliteStore {
 		&self,
 		subject: &str,
 		now: Timestamp,
-	) -> ClResult<Vec<(i64, i64, i64, Option<Timestamp>)>> {
-		let rows: Vec<(i64, i64, i64, Option<i64>)> = sqlx::query_as(
-			"SELECT w.window_secs, w.cap_micro_eur, COALESCE(SUM(u.cost_micro_eur), 0), MIN(u.at)
+		starts: &CalendarStarts,
+	) -> ClResult<Vec<(Window, i64, i64, Option<Timestamp>)>> {
+		let rows: Vec<(Option<i64>, Option<String>, i64, i64, Option<i64>)> = sqlx::query_as(
+			"SELECT w.window_secs, w.calendar, w.cap_micro_eur,
+				COALESCE(SUM(u.cost_micro_eur), 0), MIN(u.at)
 			   FROM spend_budget_windows w
-			   LEFT JOIN spend_ledger u ON u.subject = w.subject AND u.at >= ? - w.window_secs
+			   LEFT JOIN spend_ledger u ON u.subject = w.subject AND u.at >= CASE w.calendar
+					WHEN 'day' THEN ? WHEN 'week' THEN ? WHEN 'month' THEN ?
+					ELSE ? - w.window_secs END
 			  WHERE w.subject = ?
-			  GROUP BY w.window_secs, w.cap_micro_eur
-			  ORDER BY w.window_secs",
+			  GROUP BY w.window_secs, w.calendar, w.cap_micro_eur
+			  ORDER BY w.calendar IS NOT NULL, w.window_secs,
+				CASE w.calendar WHEN 'day' THEN 1 WHEN 'week' THEN 2 ELSE 3 END",
 		)
+		.bind(starts.day.0)
+		.bind(starts.week.0)
+		.bind(starts.month.0)
 		.bind(now.0)
 		.bind(subject)
 		.fetch_all(&mut *self.reader().await?)
 		.await
 		.db()?;
-		Ok(rows
-			.into_iter()
-			.map(|(w, cap, spent, oldest)| (w, cap, spent, oldest.map(Timestamp)))
-			.collect())
+		rows.into_iter()
+			.map(|(secs, calendar, cap, spent, oldest)| {
+				let window = Window::from_columns(secs, calendar.as_deref())?;
+				Ok((window, cap, spent, oldest.map(Timestamp)))
+			})
+			.collect()
 	}
 }
 

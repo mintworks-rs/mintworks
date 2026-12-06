@@ -109,6 +109,7 @@ pub fn intern_settings(defs: &[SettingDef]) -> &'static [SettingDef] {
 				required,
 				user_writable,
 				operator_only,
+				script_writable,
 				check: _,
 			} = *d;
 			(
@@ -123,6 +124,7 @@ pub fn intern_settings(defs: &[SettingDef]) -> &'static [SettingDef] {
 				required,
 				user_writable,
 				operator_only,
+				script_writable,
 			)
 		};
 		k(a) == k(b)
@@ -815,11 +817,13 @@ fn member_role(this: &Decl, args: &[Value]) {
 }
 
 /// `app.oauth_provider("acme", #{issuer?, authorizeUrl?, tokenUrl?, userinfoUrl?, scope?,
-/// subject?, email?, emailVerified?, clientId, clientSecret})` — a login provider. `issuer` makes
-/// it OIDC (discovery) and excludes the rest; otherwise `authorizeUrl`/`tokenUrl`/`userinfoUrl`/
+/// subject?, email?, emailVerified?, autoLink?, clientId, clientSecret})` — a login provider.
+/// `issuer` makes it OIDC (discovery) and excludes the rest; otherwise `authorizeUrl`/`tokenUrl`/`userinfoUrl`/
 /// `scope`/`subject`/`email` are all required, and `emailVerified` is a userinfo field name
-/// (default `"email_verified"`) or `true` to trust every returned email. `clientId` names a global
-/// text `app.setting`, `clientSecret` an `app.secret`; [`Decl::take`] checks both.
+/// (default `"email_verified"`) or `true` to trust every returned email. `autoLink: false` (default
+/// `true`) refuses an unknown identity whose verified email has an account
+/// (`E-AUTH-OAUTH-LINK-REQUIRED`) instead of linking it. `clientId` names a global text
+/// `app.setting`, `clientSecret` an `app.secret`; [`Decl::take`] checks both.
 #[rune::function(instance)]
 fn oauth_provider(this: &Decl, name: String, decl: Value) {
 	use mintworks_auth::{OauthProvider, ProviderKind, Verified};
@@ -834,6 +838,7 @@ fn oauth_provider(this: &Decl, name: String, decl: Value) {
 		subject: Option<String>,
 		email: Option<String>,
 		email_verified: Option<serde_json::Value>,
+		auto_link: Option<bool>,
 		client_id: String,
 		client_secret: String,
 	}
@@ -907,8 +912,13 @@ fn oauth_provider(this: &Decl, name: String, decl: Value) {
 	};
 	match intern(&a.client_id).and_then(|id| Ok((id, intern(&a.client_secret)?))) {
 		Ok((client_id_key, client_secret_key)) => {
-			d.oauth_providers
-				.push(OauthProvider { name, client_id_key, client_secret_key, kind });
+			d.oauth_providers.push(OauthProvider {
+				name,
+				client_id_key,
+				client_secret_key,
+				kind,
+				auto_link: a.auto_link.unwrap_or(true),
+			});
 		}
 		Err(e) => d.fail(format!("app.oauth_provider '{name}': {e}")),
 	}

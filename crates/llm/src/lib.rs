@@ -76,7 +76,10 @@ pub static SETTINGS: &[SettingDef] = &[
 		"A role's ordered provider:model fallback list, comma-separated.",
 	)
 	.family()
-	.check(config::check_profile),
+	.check(config::check_profile)
+	// operator_only: script-writable must not let an org admin's script write it at `#{org}`.
+	.script_writable()
+	.operator_only(),
 	// The key is `llm.price.<provider>:<model>` in the model's own spelling.
 	SettingDef::text(
 		"llm.price.",

@@ -1075,6 +1075,34 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	if from < 62 {
+		// Calendar budget windows: `window_secs` turns nullable beside `calendar`, so the table
+		// is rebuilt with a unique index for its key.
+		sqlx::raw_sql(
+			"CREATE TABLE spend_budget_windows_new (
+				subject			TEXT NOT NULL,
+				window_secs		INTEGER,		-- a rolling window; NULL for a calendar one
+				calendar		TEXT,			-- 'day' | 'week' | 'month' in spend.calendar_tz
+				cap_micro_eur		INTEGER NOT NULL CHECK (cap_micro_eur >= 0),
+				updated_at		INTEGER NOT NULL,
+				CHECK ((window_secs IS NOT NULL AND window_secs > 0 AND calendar IS NULL)
+					OR (window_secs IS NULL AND calendar IS NOT NULL AND calendar IN ('day','week','month')))
+			);
+			INSERT INTO spend_budget_windows_new (subject, window_secs, cap_micro_eur, updated_at)
+				SELECT subject, window_secs, cap_micro_eur, updated_at FROM spend_budget_windows;
+			DROP TABLE spend_budget_windows;
+			ALTER TABLE spend_budget_windows_new RENAME TO spend_budget_windows;
+			CREATE UNIQUE INDEX idx_spend_budget_windows_window
+				ON spend_budget_windows(subject, COALESCE(window_secs, 0), COALESCE(calendar, ''));",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
+	if from < 63 {
+		// Takes `schema::CACHE`, so the two shapes cannot differ.
+		sqlx::raw_sql(crate::schema::CACHE).execute(&mut *conn).await.db()?;
+	}
 	Ok(())
 }
 

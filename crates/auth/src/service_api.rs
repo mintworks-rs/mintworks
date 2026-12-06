@@ -878,18 +878,20 @@ impl Auth {
 	/// Sign in with an identity an OAuth provider vouched for ([`Auth::oauth_exchange`]).
 	///
 	/// A known identity signs its account in. Otherwise a verified email links the identity to
-	/// the account holding that address, or registers a new one under `auth.registration` with
-	/// the carried ref — no password and no activation mail, because the provider verified the
-	/// address; consents are owed at the router gate. A `PENDING` account is activated on the
-	/// way through, exactly as a token activation would — but an unknown identity adopts one
-	/// only when it has no password or passkey. TOTP still applies.
+	/// the account holding that address (refused for a provider without `auto_link`), or
+	/// registers a new one under `auth.registration` with the carried ref — no password and no
+	/// activation mail, because the provider verified the address; consents are owed at the
+	/// router gate. A `PENDING` account is activated on the way through, exactly as a token
+	/// activation would — but an unknown identity adopts one only when it has no password or
+	/// passkey. TOTP still applies.
 	///
 	/// `pub(crate)`: a caller holding an `ExternalIdentity` it built itself would mint a session
 	/// for any email.
 	///
 	/// # Errors
 	/// `403 E-AUTH-OAUTH-UNVERIFIED` for an unknown identity without a verified email,
-	/// `409 E-AUTH-OAUTH-LINKED`, the `auth.registration` refusals, and `ensure_usable`'s.
+	/// `409 E-AUTH-OAUTH-LINK-REQUIRED` for one whose provider may not auto-link an existing
+	/// account, `409 E-AUTH-OAUTH-LINKED`, the `auth.registration` refusals, and `ensure_usable`'s.
 	pub(crate) async fn oauth_login(
 		&self,
 		ctx: &Ctx,
@@ -900,6 +902,7 @@ impl Auth {
 			return Err(Error::internal("oauth: link mode is not supported"));
 		}
 		let store = self.store();
+		let provider = oauth::find(&self.app, &ident.provider);
 		let (account, identity_id) = if let Some(found) =
 			store.oauth_identity_by_subject(&ident.provider, &ident.subject).await?
 		{
@@ -911,7 +914,9 @@ impl Auth {
 				Some(e) if ident.email_verified => e.to_lowercase(),
 				_ => return Err(oauth::unverified()),
 			};
+			let auto_link = provider.is_none_or(|p| p.auto_link);
 			let account = match store.account_by_email(&email).await? {
+				Some(_) if !auto_link => return Err(oauth::link_required()),
 				// Before the insert, so a suspended account gains no identity.
 				Some(a) if a.status != AccountStatus::Pending => {
 					login::ensure_usable(&a)?;

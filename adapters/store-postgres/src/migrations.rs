@@ -478,6 +478,28 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	if from < 34 {
+		// Calendar budget windows: `window_secs` turns nullable beside `calendar`, so the
+		// primary key gives way to a unique index.
+		sqlx::raw_sql(
+			"ALTER TABLE spend_budget_windows DROP CONSTRAINT spend_budget_windows_pkey,
+				DROP CONSTRAINT spend_budget_windows_window_secs_check,
+				ALTER COLUMN window_secs DROP NOT NULL,
+				ADD COLUMN calendar TEXT,
+				ADD CONSTRAINT spend_budget_windows_window_check
+					CHECK ((window_secs IS NOT NULL AND window_secs > 0 AND calendar IS NULL)
+						OR (window_secs IS NULL AND calendar IS NOT NULL AND calendar IN ('day','week','month')));
+			 CREATE UNIQUE INDEX idx_spend_budget_windows_window
+				ON spend_budget_windows(subject, COALESCE(window_secs, 0), COALESCE(calendar, ''));",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
+	if from < 35 {
+		// Takes `schema::CACHE`, so the two shapes cannot differ.
+		sqlx::raw_sql(crate::schema::CACHE).execute(&mut *conn).await.db()?;
+	}
 	Ok(())
 }
 

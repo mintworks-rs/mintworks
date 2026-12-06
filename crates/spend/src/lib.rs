@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The operator's outgoing-spend ledger: the record, the pre-call cap check, per-subject budgets
-//! and rolling windows, the daily ceiling and its alerts. Not behind `ai`: any paid call books here.
+//! and their rolling or calendar windows, the daily ceiling and its alerts. Not behind `ai`: any
+//! paid call books here.
 
 #![forbid(unsafe_code)]
 
@@ -8,18 +9,21 @@ mod store;
 
 use std::sync::Arc;
 
+use jiff::{Span, civil::Date, tz::TimeZone};
 use mintworks_core::{
-	App, ClResult, Error,
+	Actor, App, ClResult, Ctx, Error,
 	alert::{Alert, Severity},
 	error::StatusCode,
 	prelude::Timestamp,
 	settings::SettingDef,
 };
 
-pub use store::{SpendStore, UsageDim, UsageGroup, UsageQuery, UsageRow};
+pub use store::{
+	CalendarStarts, CalendarUnit, SpendStore, UsageDim, UsageGroup, UsageQuery, UsageRow, Window,
+};
 
-/// The subject's lifetime spend reached its `set_budget` value, or one of its rolling windows
-/// reached its cap.
+/// The subject's lifetime spend reached its `set_budget` value, or one of its windows reached
+/// its cap.
 pub const E_BUDGET: &str = "E-SPEND-BUDGET";
 /// Today's deployment-wide spend reached `spend.daily_ceiling_micro_eur`.
 pub const E_CEILING: &str = "E-SPEND-CEILING";
@@ -45,7 +49,22 @@ pub static SETTINGS: &[SettingDef] = &[
 		"Daily spend in micro-EUR above which A-SPEND-LOADED-COST is raised.",
 	)
 	.range(0, i64::MAX),
+	SettingDef::text(
+		"spend.calendar_tz",
+		"UTC",
+		"IANA time zone the day, week (from Monday) and month budget windows start in. The \
+		 daily ceiling still counts UTC days.",
+	)
+	.check(check_tz),
 ];
+
+fn check_tz(name: &str) -> ClResult<()> {
+	TimeZone::get(name).map(|_| ()).map_err(bad)
+}
+
+fn bad(e: impl std::fmt::Display) -> Error {
+	Error::validation(e.to_string())
+}
 
 /// The ledger `ctx` may read, grouped per `q`: an `Operator` or unescalated `System` ctx the deployment-wide
 /// one (or `q.org_id` as given), anyone else only `ctx.org_id`'s and only as its Admin or Owner.
@@ -138,38 +157,61 @@ pub async fn check(app: &App, subject: Option<&str>) -> ClResult<()> {
 		return Err(Error::coded(
 			StatusCode::PAYMENT_REQUIRED,
 			E_BUDGET,
-			format!("the {} s budget window of {subject} is spent", w.window_secs),
+			format!("the {} budget window of {subject} is spent", w.window),
 		));
 	}
 	Ok(())
 }
 
-/// One rolling window of a subject's budget, with what it has spent inside it.
+/// One window of a subject's budget, with what it has spent inside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BudgetWindow {
-	pub window_secs: i64,
+	pub window: Window,
 	pub cap: i64,
 	pub spent: i64,
-	/// `at` of the oldest usage row inside the window; the window reopens at `oldest + window_secs`.
+	/// `at` of the oldest usage row inside the window.
 	pub oldest: Option<Timestamp>,
+	/// When the window's spend next drops: `oldest + secs` for a rolling window (`None` while
+	/// nothing is spent), the end of the current period for a calendar one.
+	pub resets_at: Option<Timestamp>,
 }
 
-/// Replace `subject`'s rolling windows, `(window_secs, cap_micro_eur)` each. An empty slice
-/// removes them; to refuse every call, set a window with cap 0.
+/// Budgets are deployment policy: the framework (a job, a hook, an escalated script) or an
+/// operator sets them. Reads and `record` stay open by design. Subjects are deployment-global,
+/// not org-scoped, so a `System` ctx — an escalated script included — may set, replace or
+/// forget any subject's budgets: the app's own privilege, since scripts are the operator's code.
+async fn require_manager(app: &App, ctx: &Ctx) -> ClResult<()> {
+	if matches!(ctx.actor, Actor::System { .. }) {
+		return Ok(());
+	}
+	mintworks_core::auth_mw::require_operator(app, ctx).await
+}
+
+/// Ten years: a longer rolling window overflows `at + secs`.
+const MAX_WINDOW_SECS: i64 = 10 * 366 * 86_400;
+
+/// Replace `subject`'s windows, `(window, cap_micro_eur)` each. An empty slice removes them; to
+/// refuse every call, set a window with cap 0.
 ///
 /// # Errors
-/// `E-CORE-VALIDATION` for a non-positive window, a negative cap or a repeated window, or the
-/// store's error.
-pub async fn set_budgets(app: &App, subject: &str, windows: &[(i64, i64)]) -> ClResult<()> {
+/// `E-AUTH-FORBIDDEN` unless [`require_manager`] passes; `E-CORE-VALIDATION` for a rolling
+/// window outside 1 second to 10 years, a negative cap or a repeated window; the store's error.
+pub async fn set_budgets(
+	app: &App,
+	ctx: &Ctx,
+	subject: &str,
+	windows: &[(Window, i64)],
+) -> ClResult<()> {
+	require_manager(app, ctx).await?;
 	let mut seen = std::collections::HashSet::new();
-	for &(window_secs, cap) in windows {
-		if window_secs <= 0 {
-			return Err(Error::validation("a budget window must be positive"));
+	for &(window, cap) in windows {
+		if matches!(window, Window::Secs(s) if s <= 0 || s > MAX_WINDOW_SECS) {
+			return Err(Error::validation("a budget window must be 1 second to 10 years"));
 		}
 		if cap < 0 {
 			return Err(Error::validation("a budget cap cannot be negative"));
 		}
-		if !seen.insert(window_secs) {
+		if !seen.insert(window) {
 			return Err(Error::validation("a budget window is given twice"));
 		}
 	}
@@ -180,28 +222,71 @@ pub async fn set_budgets(app: &App, subject: &str, windows: &[(i64, i64)]) -> Cl
 /// keeping their spend in the global totals.
 ///
 /// # Errors
-/// A store failure.
-pub async fn forget_subject(app: &App, subject: &str) -> ClResult<()> {
+/// `E-AUTH-FORBIDDEN` unless [`require_manager`] passes, or a store failure.
+pub async fn forget_subject(app: &App, ctx: &Ctx, subject: &str) -> ClResult<()> {
+	require_manager(app, ctx).await?;
 	store(app)?.subject_forget(subject).await
 }
 
-/// `subject`'s rolling windows with their current spend, ordered by `window_secs`.
+/// `subject`'s windows with their current spend: rolling ones first by length, then day, week,
+/// month. Calendar periods are those of now in `spend.calendar_tz`.
 ///
 /// # Errors
-/// A store failure.
+/// A store or settings failure.
 pub async fn windows(app: &App, subject: &str) -> ClResult<Vec<BudgetWindow>> {
-	let rows = store(app)?.budget_windows(subject, Timestamp::now()).await?;
+	let now = Timestamp::now();
+	let tz = TimeZone::get(&app.settings.text("spend.calendar_tz").await?).map_err(bad)?;
+	let day = period(CalendarUnit::Day, now, &tz)?;
+	let week = period(CalendarUnit::Week, now, &tz)?;
+	let month = period(CalendarUnit::Month, now, &tz)?;
+	let starts = CalendarStarts { day: day.0, week: week.0, month: month.0 };
+	let rows = store(app)?.budget_windows(subject, now, &starts).await?;
 	Ok(rows
 		.into_iter()
-		.map(|(window_secs, cap, spent, oldest)| BudgetWindow { window_secs, cap, spent, oldest })
+		.map(|(window, cap, spent, oldest)| {
+			let resets_at = match window {
+				Window::Secs(s) => oldest.map(|o| Timestamp(o.0.saturating_add(s))),
+				Window::Calendar(CalendarUnit::Day) => Some(day.1),
+				Window::Calendar(CalendarUnit::Week) => Some(week.1),
+				Window::Calendar(CalendarUnit::Month) => Some(month.1),
+			};
+			BudgetWindow { window, cap, spent, oldest, resets_at }
+		})
 		.collect())
+}
+
+/// The `[start, end)` of the `unit` period holding `now` in `tz`, each at local midnight (a
+/// midnight skipped by a DST gap resolves forward).
+fn period(unit: CalendarUnit, now: Timestamp, tz: &TimeZone) -> ClResult<(Timestamp, Timestamp)> {
+	let today = jiff::Timestamp::from_second(now.0)
+		.map_err(bad)?
+		.to_zoned_datetime(tz.clone())
+		.date();
+	let (start, len) = match unit {
+		CalendarUnit::Day => (today, Span::new().days(1)),
+		CalendarUnit::Week => (
+			today
+				.checked_sub(Span::new().days(today.weekday().to_monday_zero_offset()))
+				.map_err(bad)?,
+			Span::new().weeks(1),
+		),
+		CalendarUnit::Month => (today.first_of_month(), Span::new().months(1)),
+	};
+	let end = start.checked_add(len).map_err(bad)?;
+	Ok((midnight(start, tz)?, midnight(end, tz)?))
+}
+
+fn midnight(date: Date, tz: &TimeZone) -> ClResult<Timestamp> {
+	Ok(Timestamp(date.to_zoned_datetime(tz.clone()).map_err(bad)?.timestamp().as_second()))
 }
 
 /// Set `subject`'s lifetime budget in micro-EUR.
 ///
 /// # Errors
-/// `E-CORE-VALIDATION` for a negative budget, or the store's error.
-pub async fn set_budget(app: &App, subject: &str, micro_eur: i64) -> ClResult<()> {
+/// `E-AUTH-FORBIDDEN` unless [`require_manager`] passes; `E-CORE-VALIDATION` for a negative
+/// budget; the store's error.
+pub async fn set_budget(app: &App, ctx: &Ctx, subject: &str, micro_eur: i64) -> ClResult<()> {
+	require_manager(app, ctx).await?;
 	if micro_eur < 0 {
 		return Err(Error::validation("a budget cannot be negative"));
 	}
@@ -268,6 +353,44 @@ fn day_start() -> Timestamp {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn at(local: &str, tz: &str) -> Timestamp {
+		let dt: jiff::civil::DateTime = local.parse().unwrap();
+		let zoned = dt.to_zoned_datetime(TimeZone::get(tz).unwrap()).unwrap();
+		Timestamp(zoned.timestamp().as_second())
+	}
+
+	#[test]
+	fn calendar_periods_start_at_local_midnight_monday_and_the_first() {
+		let bud = TimeZone::get("Europe/Budapest").unwrap();
+		let local = |s: &str| at(s, "Europe/Budapest");
+		// Thursday 00:30 in Budapest is still Wednesday in UTC: the zone decides the day.
+		let now = local("2026-03-26T00:30:00");
+		let p = |u| period(u, now, &bud).unwrap();
+		assert_eq!(
+			p(CalendarUnit::Day),
+			(local("2026-03-26T00:00:00"), local("2026-03-27T00:00:00"))
+		);
+		let week = p(CalendarUnit::Week);
+		assert_eq!(week, (local("2026-03-23T00:00:00"), local("2026-03-30T00:00:00")));
+		assert_eq!(week.1.0 - week.0.0, 167 * 3_600, "the DST switch on Sunday 29 March");
+		assert_eq!(
+			p(CalendarUnit::Month),
+			(local("2026-03-01T00:00:00"), local("2026-04-01T00:00:00"))
+		);
+		let utc = TimeZone::get("UTC").unwrap();
+		let utc_day = period(CalendarUnit::Day, now, &utc).unwrap();
+		assert_eq!(utc_day.0, at("2026-03-25T00:00:00", "UTC"));
+		let sunday = at("2026-03-29T12:00:00", "UTC");
+		let utc_week = period(CalendarUnit::Week, sunday, &utc).unwrap();
+		assert_eq!(utc_week.0, at("2026-03-23T00:00:00", "UTC"));
+	}
+
+	#[test]
+	fn the_calendar_tz_setting_refuses_an_unknown_zone() {
+		assert!(check_tz("Europe/Budapest").is_ok());
+		assert!(check_tz("Mars/Olympus").is_err());
+	}
 
 	#[test]
 	fn per_mtok_rounds_up() {

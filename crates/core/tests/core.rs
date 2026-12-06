@@ -25,7 +25,7 @@ use mintworks_core::job::{
 use mintworks_core::ratelimit::{RateLimiter, default_mw};
 use mintworks_core::secrets::SecretStore;
 use mintworks_core::settings::{Registry, SettingDef, SettingDefault, Settings};
-use mintworks_core::store::{CoreStore, Role};
+use mintworks_core::store::{CacheEntry, CoreStore, Role};
 use mintworks_core::types::Timestamp;
 use mintworks_core::{AppBuilder, audit};
 use mintworks_store_sqlite::SqliteStore;
@@ -506,6 +506,55 @@ impl CoreStore for PoolDown {
 	}
 	async fn blob_delete(&self, blob_id: i64) -> Result<(), Error> {
 		self.0.blob_delete(blob_id).await
+	}
+	async fn cache_put(&self, e: &CacheEntry) -> Result<(CacheEntry, Option<String>), Error> {
+		self.0.cache_put(e).await
+	}
+	async fn cache_get(
+		&self,
+		org_id: Option<i64>,
+		key: &str,
+		now: Timestamp,
+	) -> Result<Option<CacheEntry>, Error> {
+		self.0.cache_get(org_id, key, now).await
+	}
+	async fn cache_touch(
+		&self,
+		id: i64,
+		at: Timestamp,
+		older_than: Timestamp,
+	) -> Result<(), Error> {
+		self.0.cache_touch(id, at, older_than).await
+	}
+	async fn cache_sweep_expired(&self, now: Timestamp, limit: i64) -> Result<Vec<String>, Error> {
+		self.0.cache_sweep_expired(now, limit).await
+	}
+	async fn cache_evict(
+		&self,
+		org_id: Option<i64>,
+		max_bytes: i64,
+		now: Timestamp,
+	) -> Result<Vec<String>, Error> {
+		self.0.cache_evict(org_id, max_bytes, now).await
+	}
+	async fn cache_evict_total(
+		&self,
+		max_bytes: i64,
+		now: Timestamp,
+	) -> Result<Vec<String>, Error> {
+		self.0.cache_evict_total(max_bytes, now).await
+	}
+	async fn cache_drop(&self, id: i64) -> Result<Option<String>, Error> {
+		self.0.cache_drop(id).await
+	}
+	async fn cache_sha_in_use(&self, sha256: &str) -> Result<bool, Error> {
+		self.0.cache_sha_in_use(sha256).await
+	}
+	async fn cache_bytes(&self, org_id: Option<i64>) -> Result<i64, Error> {
+		self.0.cache_bytes(org_id).await
+	}
+	async fn cache_orgs_over(&self, max_org_bytes: i64) -> Result<Vec<i64>, Error> {
+		self.0.cache_orgs_over(max_org_bytes).await
 	}
 }
 
@@ -3426,10 +3475,169 @@ async fn blob_app(name: &str) -> (TmpDb, mintworks_core::App, SqliteStore) {
 		.config(db.config())
 		.store(store)
 		.settings(mintworks_core::blob::SETTINGS)
+		.settings(mintworks_core::cache::SETTINGS)
 		.build()
 		.await
 		.unwrap();
 	(db, app, sql)
+}
+
+/// An org-scoped cache call needs membership of that org; a global one checks nothing but the key.
+#[tokio::test]
+async fn a_cache_call_outside_the_callers_org_is_refused() {
+	use mintworks_core::cache::Cache;
+	let (_db, app, _sql) = blob_app("cache-scope").await;
+	let root = app.store.root_org_id().await.unwrap();
+	let cache = Cache::from_app(&app).unwrap();
+
+	let stranger = Ctx { actor: Actor::User { account_id: 900 }, ..Ctx::system("t") };
+	let got = cache.get(&stranger, Some(root), "k").await;
+	assert!(matches!(got, Err(Error::NotFound)), "{got:?}");
+	let esc = Ctx::public("x").with_org(root + 1).as_system("s");
+	let got = cache.get(&esc, Some(root), "k").await;
+	assert!(matches!(got, Err(Error::NotFound)), "{got:?}");
+
+	assert!(cache.get(&Ctx::public("x"), None, "k").await.unwrap().is_none());
+	assert!(cache.get(&Ctx::system("job"), Some(root), "k").await.unwrap().is_none());
+	for bad in [String::new(), "k".repeat(257)] {
+		let got = cache.get(&Ctx::public("x"), None, &bad).await;
+		assert!(matches!(got, Err(Error::Validation(_))), "{got:?}");
+	}
+}
+
+async fn spooled(app: &mintworks_core::App, bytes: Vec<u8>) -> mintworks_core::blob::Upload {
+	let body = http_body_util::Full::new(axum::body::Bytes::from(bytes));
+	mintworks_core::blob::spool(&app.config.data_dir, body).await.unwrap()
+}
+
+async fn cache_put(
+	app: &mintworks_core::App,
+	org: Option<i64>,
+	key: &str,
+	bytes: Vec<u8>,
+) -> Result<(CacheEntry, std::path::PathBuf), Error> {
+	let up = spooled(app, bytes).await;
+	let cache = mintworks_core::cache::Cache::from_app(app).unwrap();
+	cache.put_upload(&Ctx::system("t"), org, key, up, "text/plain", None).await
+}
+
+#[tokio::test]
+async fn put_places_the_file_and_get_returns_it() {
+	let (_db, app, _sql) = blob_app("cache-put").await;
+	let (e, path) = cache_put(&app, None, "k", b"hello".to_vec()).await.unwrap();
+	let cache = mintworks_core::cache::Cache::from_app(&app).unwrap();
+	let (got, got_path) = cache.get(&Ctx::public("x"), None, "k").await.unwrap().unwrap();
+	assert_eq!((got.sha256, &got_path), (e.sha256, &path));
+	assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+}
+
+#[tokio::test]
+async fn a_short_file_is_a_miss() {
+	let (_db, app, _sql) = blob_app("cache-short").await;
+	let (_, path) = cache_put(&app, None, "k", b"hello".to_vec()).await.unwrap();
+	std::fs::write(&path, b"he").unwrap();
+	let cache = mintworks_core::cache::Cache::from_app(&app).unwrap();
+	assert!(cache.get(&Ctx::public("x"), None, "k").await.unwrap().is_none());
+}
+
+/// A row whose file vanished is dropped on read, so the next put is not answered by it.
+#[tokio::test]
+async fn a_missing_file_is_dropped_and_stored_again() {
+	let (_db, app, _sql) = blob_app("cache-missing").await;
+	let (_, path) = cache_put(&app, None, "k", b"hello".to_vec()).await.unwrap();
+	std::fs::remove_file(&path).unwrap();
+	let cache = mintworks_core::cache::Cache::from_app(&app).unwrap();
+	assert!(cache.get(&Ctx::public("x"), None, "k").await.unwrap().is_none());
+	let (_, path) = cache_put(&app, None, "k", b"again".to_vec()).await.unwrap();
+	assert_eq!(std::fs::read(&path).unwrap(), b"again");
+}
+
+#[tokio::test]
+async fn a_losing_put_gets_the_winners_existing_file() {
+	let (_db, app, _sql) = blob_app("cache-race").await;
+	let (first, _) = cache_put(&app, None, "k", b"one".to_vec()).await.unwrap();
+	let (second, path) = cache_put(&app, None, "k", b"two".to_vec()).await.unwrap();
+	assert_eq!(second.sha256, first.sha256);
+	assert_eq!(std::fs::read(&path).unwrap(), b"one");
+}
+
+/// A losing put reaps its own file now and counts as a use of the winner, so the eviction it
+/// triggers takes another entry rather than the one it returns.
+#[tokio::test]
+async fn a_losing_put_reaps_its_file_and_keeps_the_winner() {
+	let (db, app, sql) = blob_app("cache-race-evict").await;
+	let root = app.store.root_org_id().await.unwrap();
+	let (_, a) = cache_put(&app, Some(root), "k", vec![1; 700 * 1024]).await.unwrap();
+	let (_, o) = cache_put(&app, None, "o", vec![2; 400 * 1024]).await.unwrap();
+	sqlx::query("UPDATE cache_entries SET last_used_at = last_used_at - 10")
+		.execute(sql.write_pool())
+		.await
+		.unwrap();
+	app.settings.set("cache.max_total_bytes", "1048576", None).await.unwrap();
+	let body = vec![3; 700 * 1024];
+	let lost = sha_of(&body);
+	let (_, path) = cache_put(&app, Some(root), "k", body).await.unwrap();
+	assert_eq!(path, a);
+	assert!(path.exists());
+	assert!(!o.exists(), "the older entry is evicted, not the winner");
+	let data_dir = &db.config().data_dir;
+	let lost = mintworks_core::cache::cache_path(data_dir, &lost).unwrap();
+	assert!(!lost.exists(), "the losing file is reaped");
+}
+
+#[tokio::test]
+async fn a_failed_write_leaves_no_row() {
+	let (db, app, _sql) = blob_app("cache-failed").await;
+	let blocker = std::path::Path::new(&db.config().data_dir).join("cache");
+	std::fs::write(&blocker, b"not a dir").unwrap();
+	let got = cache_put(&app, None, "k", b"one".to_vec()).await;
+	assert!(matches!(got, Err(Error::Unavailable(_))), "{got:?}");
+	std::fs::remove_file(&blocker).unwrap();
+	let (e, path) = cache_put(&app, None, "k", b"two".to_vec()).await.unwrap();
+	assert_eq!(std::fs::read(&path).unwrap(), b"two", "{e:?}");
+}
+
+#[tokio::test]
+async fn put_evicts_lru_over_the_org_budget() {
+	let (_db, app, _sql) = blob_app("cache-evict").await;
+	let root = app.store.root_org_id().await.unwrap();
+	app.settings.set("cache.max_org_bytes", "1048576", None).await.unwrap();
+	let (_, a) = cache_put(&app, Some(root), "a", vec![1; 600 * 1024]).await.unwrap();
+	let (_, b) = cache_put(&app, Some(root), "b", vec![2; 600 * 1024]).await.unwrap();
+	let cache = mintworks_core::cache::Cache::from_app(&app).unwrap();
+	let ctx = Ctx::system("t");
+	assert!(cache.get(&ctx, Some(root), "a").await.unwrap().is_none());
+	assert!(!a.exists() && b.exists());
+	let got = cache_put(&app, Some(root), "big", vec![3; 1024 * 1024 + 1]).await;
+	assert!(matches!(got, Err(Error::Validation(_))), "{got:?}");
+	app.settings.set("cache.max_org_bytes", "2097152", None).await.unwrap();
+	app.settings.set("cache.max_total_bytes", "1048576", None).await.unwrap();
+	let got = cache_put(&app, Some(root), "big", vec![3; 1024 * 1024 + 1]).await;
+	assert!(matches!(got, Err(Error::Validation(_))), "over the total budget: {got:?}");
+}
+
+#[tokio::test]
+async fn sweep_reaps_orphans_and_recovers_tombs() {
+	let (db, app, _sql) = blob_app("cache-sweep").await;
+	let data_dir = db.config().data_dir;
+	let orphan = mintworks_core::cache::cache_path(&data_dir, &"ab".repeat(32)).unwrap();
+	std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+	std::fs::write(&orphan, b"orphan").unwrap();
+	let old = std::time::SystemTime::now() - std::time::Duration::from_hours(2);
+	std::fs::File::options()
+		.write(true)
+		.open(&orphan)
+		.unwrap()
+		.set_modified(old)
+		.unwrap();
+	let (e, live) = cache_put(&app, None, "k", b"live".to_vec()).await.unwrap();
+	let tomb = std::path::Path::new(&data_dir).join(format!("cache/tmp/{}.tomb", e.sha256));
+	std::fs::rename(&live, &tomb).unwrap();
+
+	mintworks_core::cache::sweep(&app).await.unwrap();
+	assert!(!orphan.exists());
+	assert!(!tomb.exists());
+	assert_eq!(std::fs::read(&live).unwrap(), b"live");
 }
 
 /// Claimed then released far enough back that any `blob.unclaimed_ttl_secs` has run out.

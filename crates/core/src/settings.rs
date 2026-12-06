@@ -97,6 +97,9 @@ pub struct SettingDef {
 	/// Readable along its `Scope` chain like any key, but [`write_scoped`] lets only the
 	/// operator write it, at any level: a cap an org must not raise for itself.
 	pub operator_only: bool,
+	/// A non-`app.*` key Rune `settings::set` may write. Widens which keys a script reaches,
+	/// never who may write them: [`write_scoped`] still decides that.
+	pub script_writable: bool,
 }
 
 impl SettingDef {
@@ -119,6 +122,7 @@ impl SettingDef {
 			check: None,
 			user_writable: false,
 			operator_only: false,
+			script_writable: false,
 		}
 	}
 
@@ -129,6 +133,11 @@ impl SettingDef {
 
 	pub const fn user_writable(mut self) -> Self {
 		self.user_writable = true;
+		self
+	}
+
+	pub const fn script_writable(mut self) -> Self {
+		self.script_writable = true;
 		self
 	}
 

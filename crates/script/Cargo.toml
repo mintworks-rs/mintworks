@@ -32,8 +32,7 @@ async-trait.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
-# IANA zones for `time::to_local`/`from_local`; the bundled tzdb, so a slim image without tzdata works.
-jiff = { version = "1", features = ["tzdb-bundle-always"] }
+jiff.workspace = true
 rune.workspace = true
 serde.workspace = true
 serde_json.workspace = true

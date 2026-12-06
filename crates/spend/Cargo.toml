@@ -1,6 +1,6 @@
 [package]
 name = "mintworks-spend"
-description = "The operator's outgoing-spend ledger for Mintworks: micro-EUR records, per-subject budgets, rolling windows and a daily ceiling."
+description = "The operator's outgoing-spend ledger for Mintworks: micro-EUR records, per-subject budgets, rolling and calendar windows and a daily ceiling."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,9 @@ categories = ["web-programming"]
 
 [dependencies]
 async-trait.workspace = true
+jiff.workspace = true
 mintworks-core.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 mintworks-store-sqlite = { path = "../../adapters/store-sqlite" }

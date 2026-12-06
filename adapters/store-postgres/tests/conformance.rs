@@ -61,6 +61,11 @@ mod blob {
 	mintworks_store_conformance::blob_tests!(PgHarness);
 }
 
+mod cache {
+	use super::common::PgHarness;
+	mintworks_store_conformance::cache_tests!(PgHarness);
+}
+
 mod entitle {
 	use super::common::PgHarness;
 	mintworks_store_conformance::entitle_tests!(PgHarness);

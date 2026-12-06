@@ -263,7 +263,7 @@ pub async fn seat_of_account(ctx, req) {
 /// refusal — 402 `E-SPEND-BUDGET`. Outside `tx::run`: `record` and `check` refuse inside one.
 pub async fn spend_capped(ctx, req) {
 	let subject = `${req.body.subject}`;
-	spend::set_budget(ctx, subject.clone(), 300).await?;
+	spend::set_budget(sys::escalate(ctx)?, subject.clone(), 300).await?;
 	spend::check(ctx, Some(subject.clone())).await?;
 	spend::record(ctx, #{
 		provider: "deepl", step: "translate", subject: subject.clone(), units: 42, costMicroEur: 300,

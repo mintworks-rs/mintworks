@@ -179,6 +179,22 @@ async fn an_upgraded_database_reaches_the_same_shape_as_a_fresh_install() {
 	assert_eq!(version, schema::VERSION);
 }
 
+/// Rewinds blocks 63 and 62: drops the cache and gives `spend_budget_windows` its v61 shape,
+/// keeping its rolling rows. Run before any older rewind.
+const UNDO_V63_V62: &str = "DROP TABLE cache_entries;
+	DROP INDEX idx_spend_budget_windows_window;
+	ALTER TABLE spend_budget_windows RENAME TO spend_budget_windows_old;
+	CREATE TABLE spend_budget_windows (
+		subject TEXT NOT NULL,
+		window_secs INTEGER NOT NULL CHECK (window_secs > 0),
+		cap_micro_eur INTEGER NOT NULL CHECK (cap_micro_eur >= 0),
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY (subject, window_secs)) WITHOUT ROWID;
+	INSERT INTO spend_budget_windows
+		SELECT subject, window_secs, cap_micro_eur, updated_at FROM spend_budget_windows_old
+		 WHERE window_secs IS NOT NULL;
+	DROP TABLE spend_budget_windows_old;";
+
 /// Block 49 runs only from v48: older databases get the columns from block 48's `schema::NAV`.
 #[tokio::test]
 async fn a_v48_database_gains_the_comparison_columns() {
@@ -186,6 +202,7 @@ async fn a_v48_database_gains_the_comparison_columns() {
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
 	let before = shape(store.read_pool()).await;
+	sqlx::raw_sql(UNDO_V63_V62).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(
 		"ALTER TABLE nav_submissions DROP COLUMN adopt_result;
 		 ALTER TABLE nav_submissions DROP COLUMN adopt_detail;
@@ -236,6 +253,7 @@ async fn a_v60_membership_inherits_after_the_upgrade() {
 	let db = TmpDb::new("v60-inherits");
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	sqlx::raw_sql(UNDO_V63_V62).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(
 		"ALTER TABLE memberships DROP COLUMN inherits;
 		 ALTER TABLE jobs DROP COLUMN confined_org_id;
@@ -263,6 +281,36 @@ async fn a_v60_membership_inherits_after_the_upgrade() {
 		.await
 		.unwrap();
 	assert_eq!(inherits, 1, "an existing membership must keep inheriting");
+}
+
+/// Block 62 rebuilds `spend_budget_windows`; a v61 rolling window comes through it.
+#[tokio::test]
+async fn a_v61_budget_windows_keep_their_rows() {
+	let db = TmpDb::new("v61-windows");
+	let store = open(&db).await;
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+	let before = shape(store.read_pool()).await;
+	sqlx::raw_sql(UNDO_V63_V62).execute(store.write_pool()).await.unwrap();
+	sqlx::query("INSERT INTO spend_budget_windows VALUES ('s', 3600, 5, 0)")
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	sqlx::query("UPDATE schema_version SET version = 61 WHERE module = ?")
+		.bind(schema::MODULE_NAME)
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+
+	let row: (i64, Option<String>, i64) = sqlx::query_as(
+		"SELECT window_secs, calendar, cap_micro_eur FROM spend_budget_windows WHERE subject = 's'",
+	)
+	.fetch_one(store.read_pool())
+	.await
+	.unwrap();
+	assert_eq!(row, (3600, None, 5));
+	assert_eq!(shape(store.read_pool()).await, before);
 }
 
 /// Every row a v12 database already holds comes through the upgrade untouched.

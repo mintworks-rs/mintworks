@@ -10,7 +10,7 @@ use mintworks_core::ids::BlobId;
 use mintworks_core::job::{Job, JobOrigin};
 use mintworks_core::prelude::*;
 use mintworks_core::store::{
-	ApiKey, AuditEntry, Blob, CoreStore, JobCount, Role, SettingChainRow, TokenAccount,
+	ApiKey, AuditEntry, Blob, CacheEntry, CoreStore, JobCount, Role, SettingChainRow, TokenAccount,
 };
 use sqlx::{Row, sqlite::SqliteRow};
 
@@ -965,6 +965,178 @@ impl CoreStore for SqliteStore {
 			.db()?;
 		Ok(())
 	}
+
+	// ---- cache ---------------------------------------------------------------------
+
+	async fn cache_put(&self, e: &CacheEntry) -> ClResult<(CacheEntry, Option<String>)> {
+		let tx = self.write_tx().await?;
+		let mut conn = tx.lock().await?;
+		// An expired entry is a miss, so a put replaces it rather than losing to it.
+		let freed: Option<String> = sqlx::query_scalar(
+			"DELETE FROM cache_entries WHERE COALESCE(org_id, 0) = COALESCE(?1, 0) AND key = ?2 \
+			 AND expires_at IS NOT NULL AND expires_at <= ?3 RETURNING sha256",
+		)
+		.bind(e.org_id)
+		.bind(&e.key)
+		.bind(e.created_at.0)
+		.fetch_optional(&mut *conn)
+		.await
+		.db()?;
+		sqlx::query(
+			"INSERT INTO cache_entries (org_id, key, sha256, mime, size, created_at, last_used_at, \
+			 expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT DO NOTHING",
+		)
+		.bind(e.org_id)
+		.bind(&e.key)
+		.bind(&e.sha256)
+		.bind(&e.mime)
+		.bind(e.size)
+		.bind(e.created_at.0)
+		.bind(e.last_used_at.0)
+		.bind(e.expires_at.map(|t| t.0))
+		.execute(&mut *conn)
+		.await
+		.db()?;
+		let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+			"SELECT {CACHE_COLS} FROM cache_entries \
+			 WHERE COALESCE(org_id, 0) = COALESCE(?1, 0) AND key = ?2"
+		)))
+		.bind(e.org_id)
+		.bind(&e.key)
+		.fetch_one(&mut *conn)
+		.await
+		.db()?;
+		let stored = cache_row(&row)?;
+		drop(conn);
+		tx.commit().await?;
+		Ok((stored, freed))
+	}
+
+	async fn cache_get(
+		&self,
+		org_id: Option<i64>,
+		key: &str,
+		now: Timestamp,
+	) -> ClResult<Option<CacheEntry>> {
+		sqlx::query(sqlx::AssertSqlSafe(format!(
+			"SELECT {CACHE_COLS} FROM cache_entries \
+			 WHERE COALESCE(org_id, 0) = COALESCE(?1, 0) AND key = ?2 \
+			 AND (expires_at IS NULL OR expires_at > ?3)"
+		)))
+		.bind(org_id)
+		.bind(key)
+		.bind(now.0)
+		.fetch_optional(&mut *self.reader().await?)
+		.await
+		.one(cache_row)
+	}
+
+	async fn cache_touch(&self, id: i64, at: Timestamp, older_than: Timestamp) -> ClResult<()> {
+		sqlx::query(
+			"UPDATE cache_entries SET last_used_at = ?1 WHERE id = ?2 AND last_used_at < ?3",
+		)
+		.bind(at.0)
+		.bind(id)
+		.bind(older_than.0)
+		.execute(&mut *self.conn().await?)
+		.await
+		.db()?;
+		Ok(())
+	}
+
+	async fn cache_sweep_expired(&self, now: Timestamp, limit: i64) -> ClResult<Vec<String>> {
+		sqlx::query_scalar(
+			"DELETE FROM cache_entries WHERE id IN (
+				SELECT id FROM cache_entries
+				 WHERE expires_at IS NOT NULL AND expires_at <= ?1
+				 ORDER BY expires_at LIMIT ?2)
+			 RETURNING sha256",
+		)
+		.bind(now.0)
+		.bind(limit)
+		.fetch_all(&mut *self.conn().await?)
+		.await
+		.db()
+	}
+
+	async fn cache_evict(
+		&self,
+		org_id: Option<i64>,
+		max_bytes: i64,
+		now: Timestamp,
+	) -> ClResult<Vec<String>> {
+		self.cache_evict_in(true, org_id, max_bytes, now).await
+	}
+
+	async fn cache_evict_total(&self, max_bytes: i64, now: Timestamp) -> ClResult<Vec<String>> {
+		self.cache_evict_in(false, None, max_bytes, now).await
+	}
+
+	async fn cache_drop(&self, id: i64) -> ClResult<Option<String>> {
+		sqlx::query_scalar("DELETE FROM cache_entries WHERE id = ?1 RETURNING sha256")
+			.bind(id)
+			.fetch_optional(&mut *self.conn().await?)
+			.await
+			.db()
+	}
+
+	async fn cache_sha_in_use(&self, sha256: &str) -> ClResult<bool> {
+		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cache_entries WHERE sha256 = ?1)")
+			.bind(sha256)
+			.fetch_one(&mut *self.reader().await?)
+			.await
+			.db()
+	}
+
+	async fn cache_bytes(&self, org_id: Option<i64>) -> ClResult<i64> {
+		sqlx::query_scalar(
+			"SELECT COALESCE(SUM(size), 0) FROM cache_entries \
+			 WHERE COALESCE(org_id, 0) = COALESCE(?1, 0)",
+		)
+		.bind(org_id)
+		.fetch_one(&mut *self.reader().await?)
+		.await
+		.db()
+	}
+
+	async fn cache_orgs_over(&self, max_org_bytes: i64) -> ClResult<Vec<i64>> {
+		sqlx::query_scalar(
+			"SELECT org_id FROM cache_entries WHERE org_id IS NOT NULL \
+			 GROUP BY org_id HAVING SUM(size) > ?1 ORDER BY org_id",
+		)
+		.bind(max_org_bytes)
+		.fetch_all(&mut *self.reader().await?)
+		.await
+		.db()
+	}
+}
+
+impl SqliteStore {
+	/// Keeps the most recently used live prefix that fits `max_bytes`; expired entries sort
+	/// last, so they go first. Unscoped is every entry, else `org_id`'s budget.
+	async fn cache_evict_in(
+		&self,
+		scoped: bool,
+		org_id: Option<i64>,
+		max_bytes: i64,
+		now: Timestamp,
+	) -> ClResult<Vec<String>> {
+		let filter = if scoped { "WHERE COALESCE(org_id, 0) = COALESCE(?3, 0)" } else { "" };
+		let sql = format!(
+			"DELETE FROM cache_entries WHERE id IN (
+				SELECT id FROM (
+					SELECT id, SUM(size) OVER (ORDER BY CASE WHEN expires_at IS NOT NULL \
+					 AND expires_at <= ?2 THEN 1 ELSE 0 END, last_used_at DESC, id DESC) AS run
+					  FROM cache_entries {filter}) ranked
+				 WHERE run > ?1)
+			 RETURNING sha256"
+		);
+		let mut q = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(max_bytes).bind(now.0);
+		if scoped {
+			q = q.bind(org_id);
+		}
+		q.fetch_all(&mut *self.conn().await?).await.db()
+	}
 }
 
 pub(crate) use mintworks_auth::store::MAX_ORG_DEPTH;
@@ -1121,6 +1293,23 @@ fn blob_row(row: &SqliteRow) -> ClResult<Blob> {
 		created_by: row.try_get("created_by").db()?,
 		created_at: Timestamp(row.try_get("created_at").db()?),
 		unref_at: row.try_get::<Option<i64>, _>("unref_at").db()?.map(Timestamp),
+	})
+}
+
+const CACHE_COLS: &str =
+	"id, org_id, key, sha256, mime, size, created_at, last_used_at, expires_at";
+
+fn cache_row(row: &SqliteRow) -> ClResult<CacheEntry> {
+	Ok(CacheEntry {
+		id: row.try_get("id").db()?,
+		org_id: row.try_get("org_id").db()?,
+		key: row.try_get("key").db()?,
+		sha256: row.try_get("sha256").db()?,
+		mime: row.try_get("mime").db()?,
+		size: row.try_get("size").db()?,
+		created_at: Timestamp(row.try_get("created_at").db()?),
+		last_used_at: Timestamp(row.try_get("last_used_at").db()?),
+		expires_at: row.try_get::<Option<i64>, _>("expires_at").db()?.map(Timestamp),
 	})
 }
 
