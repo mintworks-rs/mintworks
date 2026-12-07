@@ -1738,7 +1738,8 @@ async fn doc_blob(sql: &SqliteStore, org: i64, sha: &str, size: i64) -> BlobId {
 	let row = mintworks_core::store::Blob {
 		id: 0,
 		uid: uid.clone(),
-		org_id: org,
+		org_id: Some(org),
+		owner_ref: None,
 		sha256: sha.to_owned(),
 		mime: "application/pdf".to_owned(),
 		size,

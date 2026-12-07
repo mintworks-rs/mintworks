@@ -74,6 +74,8 @@ pub struct AppState {
 	pub route_scopes: BTreeSet<&'static str>,
 	/// The ref purposes the feature crates declared, by name; see [`crate::refs::RefPurpose`].
 	pub ref_purposes: HashMap<&'static str, &'static RefPurpose>,
+	/// See [`AppBuilder::blob_pin`].
+	pub blob_pins: Vec<&'static str>,
 	pub started_at: Timestamp,
 	/// Set once, immediately after the runner's workers are spawned. Behind a `Mutex` so
 	/// [`AppState::shutdown_jobs`] can take the handles out and await them — a `OnceLock` alone
@@ -223,6 +225,7 @@ pub struct AppBuilder {
 	alert_sources: Vec<AlertSource>,
 	pub(crate) hooks: crate::hooks::Pend,
 	id_prefixes: Vec<(&'static str, &'static str)>,
+	blob_pins: Vec<&'static str>,
 	on_init: Vec<InitCallback>,
 	settings: Vec<&'static [SettingDef]>,
 	ref_purposes: Vec<&'static [RefPurpose]>,
@@ -345,6 +348,14 @@ impl AppBuilder {
 	#[must_use]
 	pub fn id_prefix(mut self, prefix: &'static str, owner: &'static str) -> Self {
 		self.id_prefixes.push((prefix, owner));
+		self
+	}
+
+	/// A holder-ref prefix whose hold pins a blob: `Blobs::adopt` refuses a blob any such hold
+	/// names.
+	#[must_use]
+	pub fn blob_pin(mut self, prefix: &'static str) -> Self {
+		self.blob_pins.push(prefix);
 		self
 	}
 
@@ -488,6 +499,7 @@ impl AppBuilder {
 			hooks,
 			route_scopes: std::mem::take(&mut self.scopes),
 			ref_purposes,
+			blob_pins: std::mem::take(&mut self.blob_pins),
 			started_at: Timestamp::now(),
 			jobs: OnceLock::new(),
 			stop_jobs: OnceLock::new(),

@@ -5,7 +5,7 @@
 //!
 //! The framework confines a blob to the caller's orgs and a hold's release to the account that
 //! claimed it (or an org `ADMIN`); who may claim or read it is the application's decision, as
-//! with `fs::open`.
+//! with `fs::open`. A ref-owned blob ([`Blobs::adopt`]) is reachable only by framework code.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::app::App;
-use crate::auth_mw::member_role_on;
+use crate::auth_mw::{member_role_on, require_framework};
 use crate::ctx::Ctx;
 use crate::error::{ClResult, Error};
 use crate::ids::{AccountId, BlobId};
@@ -279,7 +279,8 @@ pub(crate) fn clean_tmp(
 }
 
 /// The blob service handle. Every method confines to the orgs `ctx` belongs to: a blob of
-/// another org is `E-CORE-NOTFOUND`. `System` reaches every org.
+/// another org is `E-CORE-NOTFOUND`. `System` reaches every org. A ref-owned blob
+/// ([`Blobs::adopt`]) is reachable only by framework code.
 #[derive(Clone)]
 pub struct Blobs {
 	app: App,
@@ -377,7 +378,8 @@ impl Blobs {
 		let row = Blob {
 			id: 0,
 			uid: uid.clone(),
-			org_id,
+			org_id: Some(org_id),
+			owner_ref: None,
 			sha256: upload.sha256.clone(),
 			mime: mime.to_owned(),
 			size: upload.size,
@@ -429,12 +431,17 @@ impl Blobs {
 	async fn find(&self, ctx: &Ctx, uid: &str) -> ClResult<(Blob, Option<Role>)> {
 		let uid = BlobId::parse(uid).map_err(|_| Error::NotFound)?;
 		let blob = self.app.store.blob_get(&uid).await?.ok_or(Error::NotFound)?;
-		let role = member_role_on(&self.app, ctx, blob.org_id).await?;
+		let role = match blob.org_id {
+			Some(org) => member_role_on(&self.app, ctx, org).await?,
+			// NotFound, not 403: a ref-owned blob must be indistinguishable from a missing one.
+			None => require_framework(ctx).map(|()| None).map_err(|_| Error::NotFound)?,
+		};
 		Ok((blob, role))
 	}
 
 	/// Idempotent per `holder`. A `holder` another account already claims is
-	/// `E-AUTH-FORBIDDEN` for a caller below `ADMIN`, who could not release it either.
+	/// `E-AUTH-FORBIDDEN` for a caller below `ADMIN`, who could not release it either. An adopted
+	/// blob is `E-CORE-NOTFOUND`: only its owner holds it.
 	pub async fn claim(&self, ctx: &Ctx, uid: &str, holder: &str) -> ClResult<()> {
 		label("ref", holder)?;
 		let (blob, by) = self.hold_scope(ctx, uid).await?;
@@ -479,13 +486,33 @@ impl Blobs {
 	/// Releases `holder` on every blob but `keep`: a re-render's superseded PDF, or the one a
 	/// crashed attempt claimed before its row named it. Framework only.
 	pub async fn release_others(&self, ctx: &Ctx, holder: &str, keep: &BlobId) -> ClResult<()> {
-		crate::auth_mw::require_framework(ctx)?;
+		require_framework(ctx)?;
 		label("ref", holder)?;
 		let blob = self.app.store.blob_get(keep).await?.ok_or(Error::NotFound)?;
 		self.app
 			.store
 			.blob_release_holder_except(holder, blob.id, Timestamp::now())
 			.await
+	}
+
+	/// Moves a blob of the ctx's org to the holder ref `owner_ref`, one-way (see
+	/// [`CoreStore::blob_adopt`]). Framework only (`E-AUTH-FORBIDDEN`); another org's or ref's blob
+	/// is `E-CORE-NOTFOUND`, a pinned one `E-CORE-CONFLICT`. An adopter must answer
+	/// `auth.account_erase` for the records it adopts into; the framework only forgets its `name`.
+	pub async fn adopt(&self, ctx: &Ctx, uid: &str, owner_ref: &str) -> ClResult<()> {
+		require_framework(ctx)?;
+		let org = ctx.org()?;
+		label("ref", owner_ref)?;
+		let uid = BlobId::parse(uid).map_err(|_| Error::NotFound)?;
+		let blob = self.app.store.blob_get(&uid).await?.ok_or(Error::NotFound)?;
+		if blob.org_id != Some(org) && blob.owner_ref.as_deref() != Some(owner_ref) {
+			return Err(Error::NotFound);
+		}
+		let pins = &self.app.blob_pins;
+		if !self.app.store.blob_adopt(&uid, owner_ref, pins, Timestamp::now()).await? {
+			return Err(Error::conflict("blob owned by another ref or pinned"));
+		}
+		Ok(())
 	}
 
 	pub async fn refs(&self, ctx: &Ctx, uid: &str) -> ClResult<Vec<String>> {
@@ -639,8 +666,9 @@ pub(crate) async fn collect_files(
 	Ok(())
 }
 
-/// GDPR: lists the blobs an account uploaded. Erasure deletes the blobs of its personal org; a
-/// blob of any other org is that org's, so it stays but loses the name the uploader gave it.
+/// GDPR: lists the blobs an account uploaded. Erasure deletes its personal org's *org-owned*
+/// blobs; any other blob (another org's, or one a ref adopted) stays but loses the name the
+/// uploader gave it, and an adopted one stays in the export while `created_by` names the account.
 /// Registered on `mintworks-auth`'s `auth.account_export`/`auth.account_erase` hook points by
 /// the composition root, as section `"blobs"` — core cannot name them.
 pub struct BlobHook {

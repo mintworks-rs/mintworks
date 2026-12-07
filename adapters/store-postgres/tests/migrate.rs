@@ -63,7 +63,7 @@ async fn a_fresh_database_gets_the_framework_schema_and_a_rerun_is_a_no_op() {
 
 static SEEN: AtomicI64 = AtomicI64::new(-1);
 
-/// Undoes blocks 12–32 of `migrations.rs` and stamps v11. A new block needs its undo added here.
+/// Undoes blocks 12–36 of `migrations.rs` and stamps v11. A new block needs its undo added here.
 /// Block 19 rebuilds the filing tables, so the stubs carry only what blocks 13 and 17 touch.
 async fn rewind_to_v11(store: &PgStore) {
 	sqlx::raw_sql(
@@ -88,6 +88,7 @@ async fn rewind_to_v11(store: &PgStore) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v36(store).await;
 	undo_v35(store).await;
 	undo_v34(store).await;
 	undo_v33(store).await;
@@ -139,6 +140,17 @@ async fn undo_v32_to_v30(store: &PgStore) {
 		 DROP INDEX idx_documents_blob;
 		 ALTER TABLE documents DROP COLUMN blob_id, ADD COLUMN sha256 TEXT, ADD COLUMN bytes BIGINT;
 		 CREATE INDEX idx_documents_sha ON documents(sha256);",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+}
+
+/// Undoes block 36: blob ownership.
+async fn undo_v36(store: &PgStore) {
+	sqlx::raw_sql(
+		"ALTER TABLE blobs DROP CONSTRAINT blobs_one_owner, DROP COLUMN owner_ref,
+		 ALTER COLUMN org_id SET NOT NULL;",
 	)
 	.execute(store.write_pool())
 	.await
@@ -319,6 +331,7 @@ async fn a_v32_membership_inherits_after_the_upgrade() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v36(&store).await;
 	undo_v35(&store).await;
 	undo_v34(&store).await;
 	undo_v33(&store).await;
@@ -343,11 +356,79 @@ async fn a_v32_membership_inherits_after_the_upgrade() {
 	assert!(inherits, "an existing membership must keep inheriting");
 }
 
+/// Block 36 adds `owner_ref`; a v35 blob and every row pointing at it come through, org-owned,
+/// and the one-owner check holds.
+#[tokio::test]
+async fn a_v35_blob_keeps_its_rows_and_gains_the_owner_check() {
+	let db = test_db!();
+	let store = db.open().await;
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v36(&store).await;
+	let root: i64 = sqlx::query_scalar("SELECT id FROM orgs WHERE kind = 'ROOT'")
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	let seed = format!(
+		"INSERT INTO blobs (id, uid, org_id, sha256, mime, size, created_at)
+		   VALUES (900, 'blb_m', {root}, 'aa', 'application/pdf', 3, 0);
+		 INSERT INTO blob_refs (blob_id, ref, created_at) VALUES (900, 'invoice:900', 0);
+		 INSERT INTO sellers (id, uid, org_id, nav_base_url, created_at)
+		   VALUES (900, 'sel_m', {root}, '', 0);
+		 INSERT INTO invoices (id, uid, org_id, seller_id, currency, created_at, updated_at)
+		   VALUES (900, 'inv_m', {root}, 900, 'HUF', 0, 0);
+		 INSERT INTO invoice_documents (invoice_id, blob_id, template_version, rendered_at)
+		   VALUES (900, 900, 'v1', 0);
+		 INSERT INTO documents (id, uid, org_id, template, job_key, blob_id, created_at)
+		   VALUES (900, 'doc_m', {root}, 't', 'k', 900, 0);"
+	);
+	sqlx::raw_sql(sqlx::AssertSqlSafe(seed))
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	sqlx::query("UPDATE schema_version SET version = 35 WHERE module = $1")
+		.bind(schema::MODULE_NAME)
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+
+	let row: (Option<i64>, Option<String>) =
+		sqlx::query_as("SELECT org_id, owner_ref FROM blobs WHERE id = 900")
+			.fetch_one(store.read_pool())
+			.await
+			.unwrap();
+	assert_eq!(row, (Some(root), None));
+	// FKs are never off on PostgreSQL, so a surviving row is one whose reference still holds.
+	for table in ["blob_refs", "invoice_documents", "documents"] {
+		let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+			"SELECT COUNT(*) FROM {table} WHERE blob_id = 900"
+		)))
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+		assert_eq!(n, 1, "{table} lost its row");
+	}
+	for (uid, org, owner) in [("blb_both", Some(root), Some("rec_1")), ("blb_none", None, None)] {
+		let res = sqlx::query(
+			"INSERT INTO blobs (uid, org_id, owner_ref, sha256, mime, size, created_at)
+			 VALUES ($1, $2, $3, 'bb', 'application/pdf', 3, 0)",
+		)
+		.bind(uid)
+		.bind(org)
+		.bind(owner)
+		.execute(store.write_pool())
+		.await;
+		assert!(res.is_err(), "{uid} must fail the one-owner check");
+	}
+}
+
 #[tokio::test]
 async fn a_v25_database_keeps_its_flag_values_as_booleans() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v36(&store).await;
 	undo_v35(&store).await;
 	undo_v34(&store).await;
 	undo_v33(&store).await;
@@ -397,6 +478,7 @@ async fn a_v19_database_gains_the_comparison_columns() {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v36(&store).await;
 	undo_v35(&store).await;
 	undo_v34(&store).await;
 	undo_v33(&store).await;

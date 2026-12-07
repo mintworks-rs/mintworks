@@ -772,12 +772,13 @@ impl CoreStore for SqliteStore {
 		// already (no row, `NotFound`) or re-checks `unref_at` and skips it.
 		let tx = self.write_tx().await?;
 		let mut conn = tx.lock().await?;
-		let hit: Option<i64> =
-			sqlx::query_scalar("UPDATE blobs SET unref_at = NULL WHERE id = ?1 RETURNING id")
-				.bind(blob_id)
-				.fetch_optional(&mut *conn)
-				.await
-				.db()?;
+		let hit: Option<i64> = sqlx::query_scalar(
+			"UPDATE blobs SET unref_at = NULL WHERE id = ?1 AND owner_ref IS NULL RETURNING id",
+		)
+		.bind(blob_id)
+		.fetch_optional(&mut *conn)
+		.await
+		.db()?;
 		if hit.is_none() {
 			return Err(Error::NotFound);
 		}
@@ -802,6 +803,63 @@ impl CoreStore for SqliteStore {
 		drop(conn);
 		tx.commit().await?;
 		Ok(holder_by)
+	}
+
+	async fn blob_adopt(
+		&self,
+		uid: &BlobId,
+		owner_ref: &str,
+		pins: &[&str],
+		at: Timestamp,
+	) -> ClResult<bool> {
+		// Row update first, as in `blob_claim`: the lock that orders a pin's claim against us.
+		let tx = self.write_tx().await?;
+		let mut conn = tx.lock().await?;
+		let adopted: Option<i64> = sqlx::query_scalar(
+			"UPDATE blobs SET org_id = NULL, owner_ref = ?2, unref_at = NULL \
+			 WHERE uid = ?1 AND (org_id IS NOT NULL OR owner_ref = ?2) RETURNING id",
+		)
+		.bind(uid.as_str())
+		.bind(owner_ref)
+		.fetch_optional(&mut *conn)
+		.await
+		.db()?;
+		let Some(blob_id) = adopted else {
+			let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM blobs WHERE uid = ?1")
+				.bind(uid.as_str())
+				.fetch_optional(&mut *conn)
+				.await
+				.db()?;
+			return if exists.is_none() { Err(Error::NotFound) } else { Ok(false) };
+		};
+		let refs: Vec<String> = sqlx::query_scalar("SELECT ref FROM blob_refs WHERE blob_id = ?1")
+			.bind(blob_id)
+			.fetch_all(&mut *conn)
+			.await
+			.db()?;
+		if refs.iter().any(|r| r != owner_ref && pins.iter().any(|p| r.starts_with(p))) {
+			// Dropped uncommitted: the row update rolls back.
+			return Ok(false);
+		}
+		sqlx::query("DELETE FROM blob_refs WHERE blob_id = ?1 AND ref <> ?2")
+			.bind(blob_id)
+			.bind(owner_ref)
+			.execute(&mut *conn)
+			.await
+			.db()?;
+		sqlx::query(
+			"INSERT INTO blob_refs (blob_id, ref, created_at, claimed_by) \
+			 VALUES (?1, ?2, ?3, NULL) ON CONFLICT (blob_id, ref) DO UPDATE SET claimed_by = NULL",
+		)
+		.bind(blob_id)
+		.bind(owner_ref)
+		.bind(at.0)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+		drop(conn);
+		tx.commit().await?;
+		Ok(true)
 	}
 
 	async fn blob_release(
@@ -849,7 +907,8 @@ impl CoreStore for SqliteStore {
 		let tx = self.write_tx().await?;
 		let mut conn = tx.lock().await?;
 		let ids: Vec<i64> = sqlx::query_scalar(
-			"DELETE FROM blob_refs WHERE ref = ?1 AND blob_id <> ?2 RETURNING blob_id",
+			"DELETE FROM blob_refs WHERE ref = ?1 AND blob_id <> ?2 \
+			 AND blob_id NOT IN (SELECT id FROM blobs WHERE owner_ref = ?1) RETURNING blob_id",
 		)
 		.bind(holder)
 		.bind(keep_blob_id)
@@ -881,6 +940,7 @@ impl CoreStore for SqliteStore {
 	}
 
 	async fn blob_sweep(&self, older_than: Timestamp, limit: i64) -> ClResult<Vec<String>> {
+		// `invoice_documents`: a statutory backstop, not a pin list; pins are holds (`blob_pin`).
 		sqlx::query_scalar(
 			"DELETE FROM blobs WHERE unref_at IS NOT NULL AND unref_at < ?1 AND id IN (
 				SELECT b.id FROM blobs b
@@ -1279,13 +1339,14 @@ fn role_of(rank: i64) -> Role {
 }
 
 const BLOB_COLS: &str =
-	"id, uid, org_id, sha256, mime, size, name, created_by, created_at, unref_at";
+	"id, uid, org_id, owner_ref, sha256, mime, size, name, created_by, created_at, unref_at";
 
 fn blob_row(row: &SqliteRow) -> ClResult<Blob> {
 	Ok(Blob {
 		id: row.try_get("id").db()?,
 		uid: BlobId::from_trusted(row.try_get::<String, _>("uid").db()?),
 		org_id: row.try_get("org_id").db()?,
+		owner_ref: row.try_get("owner_ref").db()?,
 		sha256: row.try_get("sha256").db()?,
 		mime: row.try_get("mime").db()?,
 		size: row.try_get("size").db()?,

@@ -500,6 +500,17 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		// Takes `schema::CACHE`, so the two shapes cannot differ.
 		sqlx::raw_sql(crate::schema::CACHE).execute(&mut *conn).await.db()?;
 	}
+	if from < 36 {
+		// A blob owned by a holder ref.
+		sqlx::raw_sql(
+			"ALTER TABLE blobs ALTER COLUMN org_id DROP NOT NULL,
+				ADD COLUMN owner_ref TEXT,
+				ADD CONSTRAINT blobs_one_owner CHECK ((org_id IS NULL) <> (owner_ref IS NULL));",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
 	Ok(())
 }
 

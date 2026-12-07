@@ -318,6 +318,9 @@ async fn software(app: &App) -> serde_json::Value {
 
 // ---------------------------------------------------------------- the logo
 
+/// The prefix of an issued invoice's PDF hold, `invoice:{id}`; a pin (`AppBuilder::blob_pin`).
+pub const PDF_HOLDER_PREFIX: &str = "invoice:";
+
 /// A larger logo blob is skipped like an unknown format: it would only bloat every PDF.
 pub(crate) const MAX_LOGO_BYTES: usize = 2 * 1024 * 1024;
 
@@ -344,7 +347,9 @@ async fn logo(
 		Err(e) => return Err(e),
 	};
 	// The seller's org, not `invoice.org_id` (the buyer's): another org's blob never prints.
-	if seller_org != blob.org_id || !usize::try_from(blob.size).is_ok_and(|n| n <= MAX_LOGO_BYTES) {
+	if Some(seller_org) != blob.org_id
+		|| !usize::try_from(blob.size).is_ok_and(|n| n <= MAX_LOGO_BYTES)
+	{
 		return Ok(None);
 	}
 	let bytes = match tokio::fs::read(&path).await {
@@ -528,8 +533,11 @@ pub async fn run(app: &App, store: &dyn InvoiceStore, invoice_id: i64) -> ClResu
 	// Through the blob store, claimed before the row lands: a row whose blob `BLOB_GC` could
 	// still collect would lose the statutory copy, and a retry short-circuits on the row.
 	// A priority put: the quota was checked before issue (`issue::run`), never here.
-	let (ctx, blobs, holder) =
-		(Ctx::system("invoice-pdf"), Blobs::from_app(app)?, format!("invoice:{invoice_id}"));
+	let (ctx, blobs, holder) = (
+		Ctx::system("invoice-pdf"),
+		Blobs::from_app(app)?,
+		format!("{PDF_HOLDER_PREFIX}{invoice_id}"),
+	);
 	let uid = blobs
 		.put_priority(&ctx, seller_org, axum::body::Bytes::from(pdf), "application/pdf", None)
 		.await?;

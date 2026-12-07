@@ -203,6 +203,16 @@ async fn release(c: Ref<ScriptCtx>, uid: Ref<str>, holder: Ref<str>) -> R<()> {
 	Blobs::from_app(&app)?.release(&ctx, &uid, &holder).await.map_err(ScriptError)
 }
 
+/// `blob::adopt(ctx, uid, ref)` — moves a blob of the ctx's org (another via `sys::in_org`) to
+/// the holder `ref`; init and job handlers only (an escalated or request ctx is
+/// `E-AUTH-FORBIDDEN`).
+#[rune::function]
+async fn adopt(c: Ref<ScriptCtx>, uid: Ref<str>, owner_ref: Ref<str>) -> R<()> {
+	let (app, ctx) = (c.app()?.clone(), c.ctx().clone());
+	drop(c);
+	Blobs::from_app(&app)?.adopt(&ctx, &uid, &owner_ref).await.map_err(ScriptError)
+}
+
 /// `blob::refs(ctx, uid)` — the holders, as `[ref]`.
 #[rune::function]
 async fn refs(c: Ref<ScriptCtx>, uid: Ref<str>) -> R<Vec<String>> {
@@ -239,6 +249,7 @@ pub fn module() -> Result<Module, ContextError> {
 	m.function_meta(put)?;
 	m.function_meta(claim)?;
 	m.function_meta(release)?;
+	m.function_meta(adopt)?;
 	m.function_meta(refs)?;
 	m.function_meta(open)?;
 	m.function_meta(meta)?;

@@ -1103,6 +1103,37 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		// Takes `schema::CACHE`, so the two shapes cannot differ.
 		sqlx::raw_sql(crate::schema::CACHE).execute(&mut *conn).await.db()?;
 	}
+	// A blob owned by a holder ref: `org_id` loses NOT NULL, so a rebuild.
+	if from < 64 {
+		sqlx::raw_sql(
+			"
+			CREATE TABLE blobs_new (
+				id		INTEGER NOT NULL PRIMARY KEY,
+				uid		TEXT NOT NULL UNIQUE,
+				org_id		INTEGER REFERENCES orgs(id) ON DELETE CASCADE,
+				sha256		TEXT NOT NULL,
+				mime		TEXT NOT NULL,
+				size		INTEGER NOT NULL,
+				name		TEXT,
+				created_by	INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+				created_at	INTEGER NOT NULL,
+				unref_at	INTEGER,
+				owner_ref	TEXT,
+				CHECK ((org_id IS NULL) <> (owner_ref IS NULL))
+			);
+			INSERT INTO blobs_new (id, uid, org_id, sha256, mime, size, name, created_by,
+					created_at, unref_at)
+				SELECT id, uid, org_id, sha256, mime, size, name, created_by,
+					created_at, unref_at FROM blobs;
+			DROP TABLE blobs;
+			ALTER TABLE blobs_new RENAME TO blobs;
+			CREATE INDEX idx_blobs_sha ON blobs(sha256);
+			CREATE INDEX idx_blobs_unref ON blobs(unref_at) WHERE unref_at IS NOT NULL;",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
 	Ok(())
 }
 

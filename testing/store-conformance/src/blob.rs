@@ -19,7 +19,8 @@ where
 	let row = Blob {
 		id: 0,
 		uid: uid.clone(),
-		org_id: store.root_org_id().await.unwrap(),
+		org_id: Some(store.root_org_id().await.unwrap()),
+		owner_ref: None,
 		sha256: sha.to_owned(),
 		mime: "text/plain".to_owned(),
 		size: 3,
@@ -198,7 +199,8 @@ where
 	let row = Blob {
 		id: 0,
 		uid: BlobId::generate(),
-		org_id: other,
+		org_id: Some(other),
+		owner_ref: None,
 		sha256: "ab77".to_owned(),
 		mime: "text/plain".to_owned(),
 		size: 50,
@@ -226,7 +228,8 @@ where
 	let row = |size| Blob {
 		id: 0,
 		uid: BlobId::generate(),
-		org_id: root,
+		org_id: Some(root),
+		owner_ref: None,
 		sha256: format!("cap{size}"),
 		mime: "text/plain".to_owned(),
 		size,
@@ -303,6 +306,206 @@ where
 	assert!(store.blob_get(&uid).await.unwrap().is_none());
 	assert_eq!(store.blob_org_bytes(store.root_org_id().await.unwrap()).await.unwrap(), 0);
 	assert!(!store.blob_sha_in_use("ff00").await.unwrap());
+}
+
+/// Adopting moves the blob out of its org: `owner_ref` set, `org_id` NULL, its hold stands,
+/// and the old org's bytes drop.
+pub async fn adopt_moves_a_blob_out_of_its_org<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-adopt");
+	let store = h.store();
+	let root = store.root_org_id().await.unwrap();
+	let (id, uid) = put(&h, "ad01", None, 100).await;
+	assert_eq!(store.blob_org_bytes(root).await.unwrap(), 3);
+	assert!(store.blob_adopt(&uid, "rec_1", &[], Timestamp(110)).await.unwrap());
+	let blob = store.blob_get(&uid).await.unwrap().unwrap();
+	assert_eq!(blob.org_id, None);
+	assert_eq!(blob.owner_ref.as_deref(), Some("rec_1"));
+	assert_eq!(blob.unref_at, None);
+	assert_eq!(store.blob_refs(id).await.unwrap(), ["rec_1"]);
+	assert_eq!(store.blob_org_bytes(root).await.unwrap(), 0);
+	assert!(!store.blob_sha_in_org("ad01", root).await.unwrap());
+}
+
+/// A repeated adopt by the same owner answers true; another owner gets false and changes nothing.
+/// A missing blob is `NotFound`.
+pub async fn adopt_is_idempotent_and_refuses_a_second_owner<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-adopt-twice");
+	let store = h.store();
+	let (id, uid) = put(&h, "ad02", None, 100).await;
+	assert!(store.blob_adopt(&uid, "rec_1", &[], Timestamp(110)).await.unwrap());
+	assert!(store.blob_adopt(&uid, "rec_1", &[], Timestamp(120)).await.unwrap());
+	assert!(!store.blob_adopt(&uid, "rec_2", &[], Timestamp(130)).await.unwrap());
+	assert_eq!(store.blob_get(&uid).await.unwrap().unwrap().owner_ref.as_deref(), Some("rec_1"));
+	assert_eq!(store.blob_refs(id).await.unwrap(), ["rec_1"]);
+	let err = store
+		.blob_adopt(&BlobId::generate(), "rec_1", &[], Timestamp(140))
+		.await
+		.unwrap_err();
+	assert!(matches!(err, Error::NotFound), "{err:?}");
+}
+
+/// No hold but the owner's can be added after adoption, so a claim is `NotFound`.
+pub async fn claiming_an_adopted_blob_is_not_found<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-adopt-claim");
+	let store = h.store();
+	let (id, uid) = put(&h, "ad09", None, 100).await;
+	assert!(store.blob_adopt(&uid, "rec_1", &[], Timestamp(110)).await.unwrap());
+	let err = store.blob_claim(id, "msg_1", None, Timestamp(120)).await.unwrap_err();
+	assert!(matches!(err, Error::NotFound), "{err:?}");
+	assert_eq!(store.blob_refs(id).await.unwrap(), ["rec_1"]);
+}
+
+/// Every hold but the owner's goes with the adopt, so no org-scoped holder can keep it alive; a
+/// pin list none of them matches changes nothing.
+pub async fn adopt_drops_other_holds<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-adopt-holds");
+	let store = h.store();
+	h.exec("INSERT INTO accounts (uid, email, created_at) VALUES ('acc_hold', 'h@e.st', 0)", &[])
+		.await;
+	let acc = h
+		.scalar_i64("SELECT id FROM accounts WHERE uid = ?", &[json!("acc_hold")])
+		.await;
+	let (id, uid) = put(&h, "ad03", None, 100).await;
+	store.blob_claim(id, "lesson:1", None, Timestamp(105)).await.unwrap();
+	store.blob_claim(id, "rec_1", Some(acc), Timestamp(105)).await.unwrap();
+	assert!(store.blob_adopt(&uid, "rec_1", &["invoice:"], Timestamp(110)).await.unwrap());
+	assert_eq!(store.blob_refs(id).await.unwrap(), ["rec_1"]);
+	// The owner hold is nobody's: an account-scoped release must not drop it.
+	let sql = "SELECT COUNT(*) FROM blob_refs WHERE blob_id = ? AND claimed_by IS NULL";
+	assert_eq!(h.scalar_i64(sql, &[json!(id)]).await, 1);
+}
+
+/// A hold under a pin prefix refuses the adopt and leaves the row and its holds as they were;
+/// the owner's own hold is no pin.
+pub async fn adopt_refuses_a_blob_a_pin_holder_holds<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-adopt-pin");
+	let store = h.store();
+	let root = store.root_org_id().await.unwrap();
+	let (id, uid) = put(&h, "ad08", None, 100).await;
+	store.blob_claim(id, "invoice:1", None, Timestamp(105)).await.unwrap();
+	assert!(!store.blob_adopt(&uid, "rec_1", &["invoice:"], Timestamp(110)).await.unwrap());
+	let blob = store.blob_get(&uid).await.unwrap().unwrap();
+	assert_eq!((blob.org_id, blob.owner_ref), (Some(root), None));
+	assert_eq!(store.blob_refs(id).await.unwrap(), ["invoice:1"]);
+	assert!(
+		store
+			.blob_adopt(&uid, "invoice:1", &["invoice:"], Timestamp(120))
+			.await
+			.unwrap()
+	);
+}
+
+/// `blob_release_holder_except` keeps an adopted blob's owner hold: adoption is released only
+/// explicitly.
+pub async fn release_except_keeps_an_adopted_blobs_owner_hold<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-adopt-except");
+	let store = h.store();
+	let (a, a_uid) = put(&h, "ad0a", None, 100).await;
+	let (b, _) = put(&h, "ad0b", None, 100).await;
+	assert!(store.blob_adopt(&a_uid, "invoice:1", &[], Timestamp(110)).await.unwrap());
+	store.blob_claim(b, "invoice:1", None, Timestamp(110)).await.unwrap();
+	store.blob_release_holder_except("invoice:1", b, Timestamp(120)).await.unwrap();
+	assert_eq!(store.blob_refs(a).await.unwrap(), ["invoice:1"]);
+	assert_eq!(unref_at(&h, &a_uid).await, None);
+}
+
+/// Adopting again after the owner released its hold re-inserts the hold and clears `unref_at`.
+pub async fn readopting_after_release_revives_the_owner_hold<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-adopt-revive");
+	let store = h.store();
+	let (id, uid) = put(&h, "ad04", None, 100).await;
+	assert!(store.blob_adopt(&uid, "rec_1", &[], Timestamp(110)).await.unwrap());
+	assert!(store.blob_release(id, "rec_1", None, Timestamp(200)).await.unwrap());
+	assert_eq!(unref_at(&h, &uid).await, Some(Timestamp(200)));
+	assert!(store.blob_adopt(&uid, "rec_1", &[], Timestamp(210)).await.unwrap());
+	assert_eq!(store.blob_refs(id).await.unwrap(), ["rec_1"]);
+	assert_eq!(unref_at(&h, &uid).await, None);
+	assert!(store.blob_sweep(Timestamp(i64::MAX), 10).await.unwrap().is_empty());
+}
+
+/// An adopted blob from the account's personal org survives erasure, with its name forgotten.
+pub async fn blobs_erase_keeps_an_adopted_blob<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-adopt-erase");
+	let store = h.store();
+	h.exec("INSERT INTO accounts (uid, email, created_at) VALUES ('acc_adopt', 'a@e.st', 0)", &[])
+		.await;
+	let acc = h
+		.scalar_i64("SELECT id FROM accounts WHERE uid = ?", &[json!("acc_adopt")])
+		.await;
+	let root = store.root_org_id().await.unwrap();
+	let sql = "INSERT INTO orgs (uid, parent_id, kind, name, owner_account_id, created_at) \
+	           VALUES ('org_adopt', ?, 'PERSONAL', 'p', ?, 0)";
+	h.exec(sql, &[json!(root), json!(acc)]).await;
+	let personal = h.scalar_i64("SELECT id FROM orgs WHERE uid = ?", &[json!("org_adopt")]).await;
+	let (id, uid) = put(&h, "ad05", Some(acc), 100).await;
+	h.exec("UPDATE blobs SET org_id = ? WHERE id = ?", &[json!(personal), json!(id)])
+		.await;
+	assert!(store.blob_adopt(&uid, "rec_1", &[], Timestamp(110)).await.unwrap());
+	store.blobs_erase(&AccountId::from_trusted("acc_adopt".into())).await.unwrap();
+	let blob = store.blob_get(&uid).await.unwrap().unwrap();
+	assert_eq!(blob.name, None);
+	assert_eq!(store.blob_refs(id).await.unwrap(), ["rec_1"]);
+}
+
+/// Releasing the owner's hold starts the grace period; the sweep past it removes the blob.
+pub async fn releasing_the_owner_hold_lets_the_sweep_remove_it<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-adopt-sweep");
+	let store = h.store();
+	let (id, uid) = put(&h, "ad06", None, 100).await;
+	assert!(store.blob_adopt(&uid, "rec_1", &[], Timestamp(110)).await.unwrap());
+	assert!(store.blob_sweep(Timestamp(i64::MAX), 10).await.unwrap().is_empty());
+	assert!(store.blob_release(id, "rec_1", None, Timestamp(200)).await.unwrap());
+	assert_eq!(unref_at(&h, &uid).await, Some(Timestamp(200)));
+	assert_eq!(store.blob_sweep(Timestamp(201), 10).await.unwrap(), ["ad06"]);
+	assert!(store.blob_get(&uid).await.unwrap().is_none());
+}
+
+/// Deleting the org an adopted blob came from leaves the blob and its owner hold alone.
+pub async fn deleting_the_org_keeps_an_adopted_blob<H: Harness>()
+where
+	H::Store: CoreStore,
+{
+	let h = fresh!(H, "blob-adopt-org");
+	let store = h.store();
+	let root = store.root_org_id().await.unwrap();
+	let sql = "INSERT INTO orgs (uid, parent_id, kind, name, created_at) \
+	           VALUES ('org_adopt_x', ?, 'SHARED', 'x', 0)";
+	h.exec(sql, &[json!(root)]).await;
+	let org = h.scalar_i64("SELECT id FROM orgs WHERE uid = ?", &[json!("org_adopt_x")]).await;
+	let (id, uid) = put(&h, "ad07", None, 100).await;
+	h.exec("UPDATE blobs SET org_id = ? WHERE id = ?", &[json!(org), json!(id)])
+		.await;
+	assert!(store.blob_adopt(&uid, "rec_1", &[], Timestamp(110)).await.unwrap());
+	h.exec("DELETE FROM orgs WHERE id = ?", &[json!(org)]).await;
+	assert_eq!(store.blob_get(&uid).await.unwrap().unwrap().owner_ref.as_deref(), Some("rec_1"));
+	assert_eq!(store.blob_refs(id).await.unwrap(), ["rec_1"]);
 }
 
 // vim: ts=4

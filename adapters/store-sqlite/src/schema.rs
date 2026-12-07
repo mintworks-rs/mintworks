@@ -19,7 +19,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`] — or, for a change the `create` pass has no DDL for, a one-time
 /// data migration there. No block below [`OLDEST_UPGRADABLE`] survives.
-pub const VERSION: i64 = 63;
+pub const VERSION: i64 = 64;
 
 /// The oldest version this build upgrades from. Every database in the wild is v12 or newer, so
 /// the blocks below it are deleted, not kept as history. Raise this and delete the blocks below
@@ -1182,14 +1182,16 @@ const BLOBS: &str = r"
 CREATE TABLE blobs (
 	id		INTEGER NOT NULL PRIMARY KEY,
 	uid		TEXT NOT NULL UNIQUE,			-- 'blb_<ULID>'
-	org_id		INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+	org_id		INTEGER REFERENCES orgs(id) ON DELETE CASCADE,	-- NULL once adopted by `owner_ref`
 	sha256		TEXT NOT NULL,			-- also its location under blobs/
 	mime		TEXT NOT NULL,
 	size		INTEGER NOT NULL,
 	name		TEXT,
 	created_by	INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
 	created_at	INTEGER NOT NULL,
-	unref_at	INTEGER				-- NULL while a blob_refs row holds it
+	unref_at	INTEGER,			-- NULL while a blob_refs row holds it
+	owner_ref	TEXT,				-- a holder ref; outside every org
+	CHECK ((org_id IS NULL) <> (owner_ref IS NULL))
 );
 
 CREATE INDEX idx_blobs_sha ON blobs(sha256);

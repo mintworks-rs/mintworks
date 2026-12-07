@@ -4925,6 +4925,55 @@ async fn the_logo_read_serves_only_a_claimed_png_or_jpeg() {
 	assert_eq!((blob.mime.as_str(), bytes.as_slice()), ("image/png", &[PNG, &[3]].concat()[..]));
 }
 
+/// The pins `install` registers, on a harness that does not run it.
+async fn pinned(db: &TmpDb) -> (App, Invoices, SqliteStore) {
+	service_extra(db, None, None, |b, _| {
+		b.blob_pin(mintworks_invoice::pdf::PDF_HOLDER_PREFIX)
+			.blob_pin(mintworks_invoice::service_api::LOGO_HOLDER_PREFIX)
+	})
+	.await
+}
+
+/// A seller version's and a series' logo are pinned by their hold: `Blobs::adopt` refuses both.
+#[tokio::test]
+async fn a_seller_logo_cannot_be_adopted() {
+	let db = TmpDb::new("logo-adopt");
+	let (app, invoices, store) = pinned(&db).await;
+	let ctx = member_of(&store, 7, "SHARED", "ADMIN").await;
+	let version_logo = put_blob(&app, &ctx, PNG, "image/png").await;
+	let v =
+		SellerVersionPatch { logo_blob: Patch::Value(version_logo.clone()), ..seller_version() };
+	invoices.create_seller(&ctx, None, false, &v).await.unwrap();
+	let series_logo = put_blob(&app, &ctx, &[PNG, &[1]].concat(), "image/png").await;
+	let patch = SeriesPatch { logo_blob: Patch::Value(series_logo.clone()), ..Default::default() };
+	invoices.create_series(&ctx, "B", &patch).await.unwrap();
+
+	let blobs = mintworks_core::blob::Blobs::from_app(&app).unwrap();
+	let sys = Ctx::system("test").with_org(7);
+	for uid in [&version_logo, &series_logo] {
+		let err = blobs.adopt(&sys, uid, "rec_1").await.unwrap_err();
+		assert_eq!(err.parts().1, "E-CORE-CONFLICT", "{uid}");
+	}
+}
+
+/// An issued invoice's PDF is pinned by its hold: `Blobs::adopt` refuses it.
+#[tokio::test]
+async fn an_invoice_pdf_cannot_be_adopted() {
+	let db = TmpDb::new("pdf-adopt");
+	let (app, invoices, store) = pinned(&db).await;
+	let sys = Ctx::system("test").with_org(ORG);
+	let issued = invoices
+		.issue(&sys, service_draft(&invoices, &sys).await.uid.as_str())
+		.await
+		.unwrap();
+	mintworks_invoice::pdf::run(&app, &store, issued.id).await.unwrap();
+	let blob = store.invoice_document(issued.id).await.unwrap().unwrap().blob;
+
+	let blobs = mintworks_core::blob::Blobs::from_app(&app).unwrap();
+	let err = blobs.adopt(&sys, blob.as_str(), "rec_1").await.unwrap_err();
+	assert_eq!(err.parts().1, "E-CORE-CONFLICT");
+}
+
 /// The statutory PDF is stored under the seller's org, not the buyer's: erasing a PERSONAL
 /// buyer org must not take the seller's copy with it.
 #[tokio::test]

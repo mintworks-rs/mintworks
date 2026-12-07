@@ -139,11 +139,15 @@ pub struct SettingChainRow {
 
 /// One `blobs` row. `unref_at` is set while no `blob_refs` row holds the blob — from the
 /// upload until the first claim, and again from the last release — and is what the sweep ages.
+/// Exactly one of `org_id` and `owner_ref` is set: an upload is org-owned, and
+/// [`CoreStore::blob_adopt`] moves it to a holder ref, outside every org.
 #[derive(Clone, Debug)]
 pub struct Blob {
 	pub id: i64,
 	pub uid: BlobId,
-	pub org_id: i64,
+	pub org_id: Option<i64>,
+	/// The holder ref that adopted the blob; `None` while it is org-owned.
+	pub owner_ref: Option<String>,
 	pub sha256: String,
 	pub mime: String,
 	pub size: i64,
@@ -553,7 +557,7 @@ pub trait CoreStore: Send + Sync + 'static {
 	/// Idempotent per `holder`: clears `unref_at` (locking the row, so a concurrent
 	/// [`CoreStore::blob_sweep`] skips it), then `INSERT … ON CONFLICT DO NOTHING` recording
 	/// `claimed_by`; answers the hold's `claimed_by`, i.e. the first claimer's. A blob already
-	/// swept is `NotFound`. Joins a held transaction.
+	/// swept is `NotFound`, and so is an adopted one (`owner_ref` set). Joins a held transaction.
 	async fn blob_claim(
 		&self,
 		blob_id: i64,
@@ -561,6 +565,25 @@ pub trait CoreStore: Send + Sync + 'static {
 		claimed_by: Option<i64>,
 		at: Timestamp,
 	) -> ClResult<Option<i64>>;
+
+	/// Moves an org-owned blob to the holder ref `owner_ref` (`org_id` NULL, `owner_ref` set) in
+	/// one transaction, locking the row first as [`CoreStore::blob_claim`] does. It clears
+	/// `unref_at`, deletes every `blob_refs` row but `owner_ref`'s and inserts `owner_ref`'s hold
+	/// (`claimed_by` NULL) if missing, so `true` means the owner hold stands now. Re-adopting
+	/// with the same `owner_ref` revives the blob the same way. `false`, changing nothing, when
+	/// another `owner_ref` holds it or a hold whose ref starts with one of `pins` (other than
+	/// `owner_ref`'s) stands; `NotFound` when the blob is gone. One-way: no call moves it back.
+	///
+	/// A pin is a hold claimed *before* the row naming the blob is written; adopt and claim both
+	/// lock the blob row first, so an adopt after the claim sees the pin and a claim after the
+	/// adopt is `NotFound`. That ordering is why no feature table is named here.
+	async fn blob_adopt(
+		&self,
+		uid: &BlobId,
+		owner_ref: &str,
+		pins: &[&str],
+		at: Timestamp,
+	) -> ClResult<bool>;
 
 	/// Drops `holder`'s row — only if `by` is `None` or claimed it — and stamps `unref_at = at`
 	/// when no holder is left; `true` if a row went. Never touches the file:
@@ -576,6 +599,7 @@ pub trait CoreStore: Send + Sync + 'static {
 	/// Drops every `holder` row except the one on `keep_blob_id`, stamping `unref_at = at` on
 	/// each blob left with no holder (the same `unref_at IS NULL` guard as
 	/// [`CoreStore::blob_release`]). A re-render's earlier PDF, or a crashed attempt's, goes.
+	/// The blob whose `owner_ref` is `holder` keeps its hold: adoption is released only explicitly.
 	async fn blob_release_holder_except(
 		&self,
 		holder: &str,

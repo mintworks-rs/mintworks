@@ -460,6 +460,15 @@ impl CoreStore for PoolDown {
 	) -> Result<Option<i64>, Error> {
 		self.0.blob_claim(blob_id, holder, by, at).await
 	}
+	async fn blob_adopt(
+		&self,
+		uid: &mintworks_core::ids::BlobId,
+		owner_ref: &str,
+		pins: &[&str],
+		at: Timestamp,
+	) -> Result<bool, Error> {
+		self.0.blob_adopt(uid, owner_ref, pins, at).await
+	}
 	async fn blob_release(
 		&self,
 		blob_id: i64,
@@ -3802,6 +3811,86 @@ async fn blob_hook_exports_the_uploaders_blobs() {
 
 	BlobHook { store: Arc::clone(&app.store) }.erase(&acc).await.unwrap();
 	assert!(app.store.blob_get(&uid).await.unwrap().unwrap().name.is_none());
+}
+
+/// `adopt` is framework-only and confined to the ctx's org: a member and an escalated `System` are
+/// refused, as is a framework ctx with no org or another one. Afterwards the org's own admin cannot
+/// see the blob, while the framework still can, and a second ref finds nothing to adopt.
+#[tokio::test]
+async fn adopt_is_framework_only_and_hides_the_blob_from_its_org() {
+	use mintworks_core::blob::Blobs;
+	let (_db, app, sql) = blob_app("blob-adopt").await;
+	sqlx::query("INSERT INTO accounts (uid, email, created_at) VALUES ('acc_adm', 'a@e.st', 0)")
+		.execute(sql.write_pool())
+		.await
+		.unwrap();
+	let id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE uid = 'acc_adm'")
+		.fetch_one(sql.write_pool())
+		.await
+		.unwrap();
+	let root = app.store.root_org_id().await.unwrap();
+	sqlx::query(
+		"INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
+		 VALUES (?, ?, 'ADMIN', 0, 0)",
+	)
+	.bind(root)
+	.bind(id)
+	.execute(sql.write_pool())
+	.await
+	.unwrap();
+	let admin = Ctx { actor: Actor::User { account_id: id }, ..Ctx::system("test") };
+	let escalated = Ctx { escalated: true, ..Ctx::system("test").with_org(root) };
+	let system = Ctx::system("test");
+	let framework = Ctx::system("test").with_org(root);
+	let blobs = Blobs::from_app(&app).unwrap();
+	let uid = blobs.put(&admin, root, "pic".into(), "text/plain", None).await.unwrap();
+
+	for ctx in [&admin, &escalated, &system] {
+		let err = blobs.adopt(ctx, uid.as_str(), "rec_1").await.unwrap_err();
+		assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+	}
+	let other = Ctx::system("test").with_org(root + 1);
+	let err = blobs.adopt(&other, uid.as_str(), "rec_1").await.unwrap_err();
+	assert_eq!(err.parts().1, "E-CORE-NOTFOUND");
+	blobs.get(&admin, uid.as_str()).await.unwrap();
+	blobs.adopt(&framework, uid.as_str(), "rec_1").await.unwrap();
+	blobs.adopt(&framework, uid.as_str(), "rec_1").await.unwrap();
+	let err = blobs.adopt(&framework, uid.as_str(), "rec_2").await.unwrap_err();
+	assert_eq!(err.parts().1, "E-CORE-NOTFOUND");
+
+	for ctx in [&admin, &escalated] {
+		let err = blobs.get(ctx, uid.as_str()).await.unwrap_err();
+		assert_eq!(err.parts().1, "E-CORE-NOTFOUND");
+		let err = blobs.open(ctx, uid.as_str()).await.unwrap_err();
+		assert_eq!(err.parts().1, "E-CORE-NOTFOUND");
+	}
+	assert_eq!(blobs.get(&system, uid.as_str()).await.unwrap().owner_ref.as_deref(), Some("rec_1"));
+	blobs.open(&system, uid.as_str()).await.unwrap();
+}
+
+/// An adopted blob lives while its owner's hold stands; once released and aged, `gc` removes it.
+#[tokio::test]
+async fn gc_removes_an_adopted_blob_only_after_its_owner_releases() {
+	use mintworks_core::blob::{Blobs, blob_path, gc};
+	let (db, app, _sql) = blob_app("blob-adopt-gc").await;
+	let root = app.store.root_org_id().await.unwrap();
+	let ctx = Ctx::system("test").with_org(root);
+	let blobs = Blobs::from_app(&app).unwrap();
+	let uid = blobs.put(&ctx, root, "kept".into(), "text/plain", None).await.unwrap();
+	blobs.adopt(&ctx, uid.as_str(), "rec_1").await.unwrap();
+	let blob = app.store.blob_get(&uid).await.unwrap().unwrap();
+	let path = blob_path(&db.config().data_dir, &blob.sha256).unwrap();
+
+	gc(&app).await.unwrap();
+	assert!(path.exists());
+
+	let now = Timestamp::now().0;
+	app.store
+		.blob_release(blob.id, "rec_1", None, Timestamp(now - 100_000_000))
+		.await
+		.unwrap();
+	gc(&app).await.unwrap();
+	assert!(!path.exists());
 }
 
 #[tokio::test]

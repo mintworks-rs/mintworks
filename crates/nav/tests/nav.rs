@@ -327,7 +327,8 @@ async fn put_pdf(store: &SqliteStore, invoice: &Invoice) {
 	let row = Blob {
 		id: 0,
 		uid: blob.clone(),
-		org_id: invoice.org_id,
+		org_id: Some(invoice.org_id),
+		owner_ref: None,
 		sha256: PDF_SHA256.into(),
 		mime: "application/pdf".into(),
 		size: 1024,

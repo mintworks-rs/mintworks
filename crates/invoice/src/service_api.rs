@@ -339,9 +339,11 @@ async fn read_document(path: &std::path::Path) -> ClResult<Vec<u8>> {
 /// RFC 5321's path limit.
 const MAX_EMAIL: usize = 254;
 
-/// The `blob_refs` holder every seller logo (version or series) is claimed under.
+/// The `blob_refs` holder every seller logo (version or series) is claimed under; a pin.
+pub const LOGO_HOLDER_PREFIX: &str = "invoice-logo:";
+
 fn logo_holder(org: i64) -> String {
-	format!("invoice-logo:{org}")
+	format!("{LOGO_HOLDER_PREFIX}{org}")
 }
 
 /// A ratio is judged against the regime it lands on, stored or patched: `merged` would
@@ -3193,7 +3195,7 @@ impl Invoices {
 		if let Patch::Value(uid) = logo {
 			let blobs = mintworks_core::blob::Blobs::from_app(&self.app)?;
 			let blob = blobs.get(ctx, uid).await?;
-			if blob.org_id != org {
+			if blob.org_id != Some(org) {
 				return Err(Error::NotFound);
 			}
 			if !matches!(blob.mime.as_str(), "image/png" | "image/jpeg") {
@@ -3226,9 +3228,10 @@ impl Invoices {
 		mintworks_core::auth_mw::require_role(&self.app, ctx, Role::Member).await?;
 		let blobs = mintworks_core::blob::Blobs::from_app(&self.app)?;
 		let blob = blobs.get(ctx, uid).await?;
-		if blob.org_id != ctx.org()?
+		let org = ctx.org()?;
+		if blob.org_id != Some(org)
 			|| !matches!(blob.mime.as_str(), "image/png" | "image/jpeg")
-			|| !blobs.refs(ctx, uid).await?.contains(&logo_holder(blob.org_id))
+			|| !blobs.refs(ctx, uid).await?.contains(&logo_holder(org))
 		{
 			return Err(Error::NotFound);
 		}

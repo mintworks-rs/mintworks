@@ -35,7 +35,8 @@ where
 	let row = Blob {
 		id: 0,
 		uid: uid.clone(),
-		org_id,
+		org_id: Some(org_id),
+		owner_ref: None,
 		sha256: sha.to_owned(),
 		mime: "application/pdf".to_owned(),
 		size: 42,

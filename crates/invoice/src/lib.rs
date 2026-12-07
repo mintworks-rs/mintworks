@@ -120,6 +120,8 @@ pub fn install(builder: AppBuilder, cfg: InvoiceConfig) -> AppBuilder {
 		.id_prefix(ids::ServiceId::PREFIX, "mintworks-invoice")
 		.id_prefix(ids::InvoiceId::PREFIX, "mintworks-invoice")
 		.id_prefix(ids::MailId::PREFIX, "mintworks-invoice")
+		.blob_pin(pdf::PDF_HOLDER_PREFIX)
+		.blob_pin(service_api::LOGO_HOLDER_PREFIX)
 		.event::<events::Issued>()
 		.hook_point::<hooks::BeforeIssue>()
 		.hook_point::<hooks::OnDelete>()

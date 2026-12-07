@@ -40,7 +40,8 @@ fn blob_row(org_id: i64) -> Blob {
 	Blob {
 		id: 0,
 		uid: BlobId::generate(),
-		org_id,
+		org_id: Some(org_id),
+		owner_ref: None,
 		sha256: "aa11".to_owned(),
 		mime: "application/pdf".to_owned(),
 		size: 4,

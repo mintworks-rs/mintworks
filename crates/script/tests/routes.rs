@@ -2137,6 +2137,72 @@ async fn a_raw_route_stores_a_body_past_two_mib() {
 	assert!(res.into_body().collect().await.unwrap().to_bytes() == bytes);
 }
 
+/// `blob::adopt` is for init/job handlers and confined to the ctx's org: a request handler is
+/// refused, a job in another org finds nothing, and once a job adopts the blob in its own org
+/// that org's members no longer reach it.
+#[tokio::test]
+async fn blob_adopt_is_job_only_and_hides_the_blob_from_its_org() {
+	const SRC: &str = r#"
+pub async fn main(app) {
+	app.post("/api/upload", upload).raw();
+	app.post("/api/adopt", adopt_req);
+	app.get("/api/meta/{uid}", meta);
+	app.job("ADOPT", adopt_job);
+	app.job("ADOPT_ELSEWHERE", adopt_job);
+}
+
+pub async fn upload(ctx, req) {
+	#{ uid: blob::put(ctx, req.body, #{ org: req.query.org, mime: "x/y" }).await? }
+}
+
+pub async fn adopt_req(ctx, req) {
+	blob::adopt(ctx, req.body.uid, "rec_1").await?;
+	#{}
+}
+
+pub async fn meta(ctx, req) {
+	blob::meta(ctx, req.path.uid).await?
+}
+
+pub async fn adopt_job(ctx, payload) {
+	blob::adopt(sys::in_org(ctx, payload.org).await?, payload.uid, "rec_1").await?;
+}
+"#;
+	let (_db, app, router, store) =
+		serve_src("blob-adopt", mintworks_auth::routes::consent_gate(), true, SRC, false).await;
+	let tok = token(&app, ORG_A).await;
+	let req = Request::builder()
+		.method("POST")
+		.uri(format!("/api/upload?org={ORG_A}"))
+		.header("authorization", format!("Bearer {tok}"))
+		.header("content-type", "application/octet-stream")
+		.body(Body::from("abc"))
+		.unwrap();
+	let (status, body) = send(&router, req).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	let uid = body["uid"].as_str().unwrap().to_owned();
+	let payload = json!({ "uid": uid, "org": ORG_A }).to_string();
+
+	let (status, body) = call(&router, "POST", "/api/adopt", Some(&tok), Some(&payload)).await;
+	assert_eq!((status, err_code(&body)), (StatusCode::FORBIDDEN, "E-AUTH-FORBIDDEN"), "{body}");
+
+	let elsewhere = json!({ "uid": uid, "org": ORG_B }).to_string();
+	let job = async |kind: &str, payload: &str| {
+		sqlx::query("INSERT INTO jobs (kind, payload, run_at, created_at) VALUES (?, ?, 0, 0)")
+			.bind(kind)
+			.bind(payload)
+			.execute(store.write_pool())
+			.await
+			.unwrap();
+		wait_job(store.read_pool(), kind).await
+	};
+	let (code, _) = job("ADOPT_ELSEWHERE", &elsewhere).await;
+	assert_eq!(code.as_deref(), Some("E-CORE-NOTFOUND"));
+	assert_eq!(job("ADOPT", &payload).await, (None, "DONE".to_owned()));
+	let (status, body) = call(&router, "GET", &format!("/api/meta/{uid}"), Some(&tok), None).await;
+	assert_eq!((status, err_code(&body)), (StatusCode::NOT_FOUND, "E-CORE-NOTFOUND"), "{body}");
+}
+
 /// `blob::put` of an `http::stream` reply spools its body; a non-2xx or encoded reply is refused
 /// unread.
 #[tokio::test]

@@ -48,6 +48,7 @@ pub fn install(builder: mintworks_core::AppBuilder, cfg: PdfConfig) -> mintworks
 			register(runner, app, cfg.root, docs);
 		})
 		.id_prefix(ids::DocId::PREFIX, "mintworks-pdf")
+		.blob_pin(store::BLOB_HOLDER_PREFIX)
 }
 
 /// `render` without the export, for layout tests; not API.

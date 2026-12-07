@@ -179,6 +179,18 @@ async fn an_upgraded_database_reaches_the_same_shape_as_a_fresh_install() {
 	assert_eq!(version, schema::VERSION);
 }
 
+/// Rewinds block 64: `blobs` back to its v63 shape. Run before any older rewind.
+const UNDO_V64: &str = "CREATE TABLE blobs_v63 (
+		id INTEGER NOT NULL PRIMARY KEY, uid TEXT NOT NULL UNIQUE,
+		org_id INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+		sha256 TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, name TEXT,
+		created_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+		created_at INTEGER NOT NULL, unref_at INTEGER);
+	 DROP TABLE blobs;
+	 ALTER TABLE blobs_v63 RENAME TO blobs;
+	 CREATE INDEX idx_blobs_sha ON blobs(sha256);
+	 CREATE INDEX idx_blobs_unref ON blobs(unref_at) WHERE unref_at IS NOT NULL;";
+
 /// Rewinds blocks 63 and 62: drops the cache and gives `spend_budget_windows` its v61 shape,
 /// keeping its rolling rows. Run before any older rewind.
 const UNDO_V63_V62: &str = "DROP TABLE cache_entries;
@@ -202,6 +214,7 @@ async fn a_v48_database_gains_the_comparison_columns() {
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
 	let before = shape(store.read_pool()).await;
+	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V63_V62).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(
 		"ALTER TABLE nav_submissions DROP COLUMN adopt_result;
@@ -253,6 +266,7 @@ async fn a_v60_membership_inherits_after_the_upgrade() {
 	let db = TmpDb::new("v60-inherits");
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V63_V62).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(
 		"ALTER TABLE memberships DROP COLUMN inherits;
@@ -290,6 +304,7 @@ async fn a_v61_budget_windows_keep_their_rows() {
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
 	let before = shape(store.read_pool()).await;
+	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V63_V62).execute(store.write_pool()).await.unwrap();
 	sqlx::query("INSERT INTO spend_budget_windows VALUES ('s', 3600, 5, 0)")
 		.execute(store.write_pool())
@@ -310,6 +325,80 @@ async fn a_v61_budget_windows_keep_their_rows() {
 	.await
 	.unwrap();
 	assert_eq!(row, (3600, None, 5));
+	assert_eq!(shape(store.read_pool()).await, before);
+}
+
+/// Block 64 rebuilds `blobs`; a v63 blob and every row pointing at it come through, unowned.
+#[tokio::test]
+async fn a_v63_blob_keeps_its_rows_and_gains_the_owner_check() {
+	let db = TmpDb::new("v63-blobs");
+	let store = open(&db).await;
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+	let before = shape(store.read_pool()).await;
+	let root: i64 = sqlx::query_scalar("SELECT id FROM orgs WHERE kind = 'ROOT'")
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	// The referencing rows go in after the rebuild: the pool has FKs on, so `DROP TABLE blobs`
+	// would cascade into them.
+	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
+	let seed = format!(
+		"INSERT INTO blobs (id, uid, org_id, sha256, mime, size, created_at)
+		   VALUES (900, 'blb_m', {root}, 'aa', 'application/pdf', 3, 0);
+		 INSERT INTO blob_refs (blob_id, ref, created_at) VALUES (900, 'invoice:900', 0);
+		 INSERT INTO sellers (id, uid, org_id, nav_base_url, created_at)
+		   VALUES (900, 'sel_m', {root}, '', 0);
+		 INSERT INTO invoices (id, uid, org_id, seller_id, currency, created_at, updated_at)
+		   VALUES (900, 'inv_m', {root}, 900, 'HUF', 0, 0);
+		 INSERT INTO invoice_documents (invoice_id, blob_id, template_version, rendered_at)
+		   VALUES (900, 900, 'v1', 0);
+		 INSERT INTO documents (id, uid, org_id, template, job_key, blob_id, created_at)
+		   VALUES (900, 'doc_m', {root}, 't', 'k', 900, 0);"
+	);
+	sqlx::raw_sql(sqlx::AssertSqlSafe(seed))
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	sqlx::query("UPDATE schema_version SET version = 63 WHERE module = ?")
+		.bind(schema::MODULE_NAME)
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+
+	let row: (Option<i64>, Option<String>) =
+		sqlx::query_as("SELECT org_id, owner_ref FROM blobs WHERE id = 900")
+			.fetch_one(store.read_pool())
+			.await
+			.unwrap();
+	assert_eq!(row, (Some(root), None));
+	for table in ["blob_refs", "invoice_documents", "documents"] {
+		let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+			"SELECT COUNT(*) FROM {table} WHERE blob_id = 900"
+		)))
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+		assert_eq!(n, 1, "{table} lost its row");
+	}
+	let broken = sqlx::query("PRAGMA foreign_key_check")
+		.fetch_all(store.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(broken.len(), 0, "foreign_key_check found dangling rows");
+	for (uid, org, owner) in [("blb_both", Some(root), Some("rec_1")), ("blb_none", None, None)] {
+		let refused = sqlx::query(
+			"INSERT INTO blobs (uid, org_id, owner_ref, sha256, mime, size, created_at)
+			 VALUES (?, ?, ?, 'bb', 'text/plain', 1, 0)",
+		)
+		.bind(uid)
+		.bind(org)
+		.bind(owner)
+		.execute(store.write_pool())
+		.await;
+		assert!(refused.is_err(), "{uid} must fail the one-owner CHECK");
+	}
 	assert_eq!(shape(store.read_pool()).await, before);
 }
 

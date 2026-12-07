@@ -623,7 +623,8 @@ async fn target(fx: &'static Fixture, o: O, caller: &Subject) -> Target {
 				let row = mintworks_core::store::Blob {
 					id: 0,
 					uid: blob.clone(),
-					org_id: invoice.org_id,
+					org_id: Some(invoice.org_id),
+					owner_ref: None,
 					sha256: sha256.clone(),
 					mime: "application/pdf".into(),
 					size: 8,

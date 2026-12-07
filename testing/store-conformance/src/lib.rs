@@ -578,6 +578,16 @@ macro_rules! blob_tests {
 			a_second_claim_reports_the_first_claimer,
 			erasure_deletes_personal_blobs_and_forgets_names,
 			a_deleted_blob_is_gone,
+			adopt_moves_a_blob_out_of_its_org,
+			adopt_is_idempotent_and_refuses_a_second_owner,
+			adopt_drops_other_holds,
+			adopt_refuses_a_blob_a_pin_holder_holds,
+			readopting_after_release_revives_the_owner_hold,
+			blobs_erase_keeps_an_adopted_blob,
+			releasing_the_owner_hold_lets_the_sweep_remove_it,
+			deleting_the_org_keeps_an_adopted_blob,
+			claiming_an_adopted_blob_is_not_found,
+			release_except_keeps_an_adopted_blobs_owner_hold,
 		], multi_thread: []);
 	};
 }

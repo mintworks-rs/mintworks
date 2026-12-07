@@ -345,7 +345,8 @@ where
 	let row = Blob {
 		id: 0,
 		uid: uid.clone(),
-		org_id,
+		org_id: Some(org_id),
+		owner_ref: None,
 		sha256: sha.to_owned(),
 		mime: "application/pdf".to_owned(),
 		size: 42,
@@ -407,7 +408,8 @@ where
 		let row = Blob {
 			id: 0,
 			uid: BlobId::generate(),
-			org_id: inv.org_id,
+			org_id: Some(inv.org_id),
+			owner_ref: None,
 			sha256: sha.to_owned(),
 			mime: "application/pdf".to_owned(),
 			size: 42,
@@ -446,7 +448,8 @@ where
 	let row = Blob {
 		id: 0,
 		uid: BlobId::generate(),
-		org_id: inv.org_id,
+		org_id: Some(inv.org_id),
+		owner_ref: None,
 		sha256: "cafef00d".to_owned(),
 		mime: "application/pdf".to_owned(),
 		size: 42,

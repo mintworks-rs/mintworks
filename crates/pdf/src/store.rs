@@ -23,9 +23,12 @@ pub struct Document {
 	pub created_at: Timestamp,
 }
 
+/// The prefix of [`blob_holder`]; a pin (`AppBuilder::blob_pin`).
+pub const BLOB_HOLDER_PREFIX: &str = "document:";
+
 /// The `blob_refs.ref` a document's blob is claimed under: `document:doc_<ULID>`.
 pub fn blob_holder(uid: &DocId) -> String {
-	format!("document:{}", uid.as_str())
+	format!("{BLOB_HOLDER_PREFIX}{}", uid.as_str())
 }
 
 #[async_trait]
