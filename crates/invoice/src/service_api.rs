@@ -3278,23 +3278,29 @@ impl Invoices {
 		reason: &str,
 		send: Option<bool>,
 	) -> ClResult<Invoice> {
-		self.storno_inner(ctx, uid, reason, send, true).await
+		self.storno_inner(ctx, uid, reason, StornoMode { send, nav_gate: true, replacement: None })
+			.await
 	}
 
 	/// [`Self::storno`] without the NAV gate, for a caller that cannot retry a refusal (a
 	/// called-off pay-ahead). Safe because the storno's `NAV_REPORT` waits for the original's
 	/// acceptance in `mintworks_nav::job`; the role and step-up checks still apply.
 	pub async fn storno_queued(&self, ctx: &Ctx, uid: &str, reason: &str) -> ClResult<Invoice> {
-		self.storno_inner(ctx, uid, reason, None, false).await
+		self.storno_inner(
+			ctx,
+			uid,
+			reason,
+			StornoMode { send: None, nav_gate: false, replacement: None },
+		)
+		.await
 	}
 
-	async fn storno_inner(
+	pub(crate) async fn storno_inner(
 		&self,
 		ctx: &Ctx,
 		uid: &str,
 		reason: &str,
-		send: Option<bool>,
-		nav_gate: bool,
+		mode: StornoMode,
 	) -> ClResult<Invoice> {
 		// `storno::run` stores this verbatim in the counter-invoice's `notes` column, so it
 		// takes the same gate the other two `notes` paths do — and this one cannot be
@@ -3307,16 +3313,18 @@ impl Invoices {
 		issue::seller_open(&seller)?;
 		// Only the NAV reasons refuse here; DRAFT / ALREADY_STORNOED / IS_STORNO keep
 		// `storno::run`'s older codes.
-		if nav_gate
+		if mode.nav_gate
 			&& let Some(reason @ ("NAV_HELD" | "NOT_CONFIRMED" | "NAV_UNKNOWN")) =
 				self.storno_gate(ctx, &original).await.reason
 		{
 			return Err(storno_blocked(reason));
 		}
 		let store = self.store();
-		let cancelled = storno::run(&self.app, ctx, store.as_ref(), &original, reason).await?;
+		let cancelled =
+			storno::run(&self.app, ctx, store.as_ref(), &original, reason, mode.replacement)
+				.await?;
 		self.try_audit(ctx, "invoice", Some(cancelled.uid.as_str()), "STORNO").await?;
-		self.after_issue(ctx, &cancelled, send).await;
+		self.after_issue(ctx, &cancelled, mode.send).await;
 		Ok(cancelled)
 	}
 
@@ -3401,6 +3409,14 @@ impl Invoices {
 		}
 		Ok(issued)
 	}
+}
+
+/// How [`Invoices::storno_inner`] runs: `send` overrides `invoice.mail.auto`, `nav_gate`
+/// refuses on the NAV reasons, `replacement` is the Javítás draft `invoice.on_storno` reports.
+pub(crate) struct StornoMode {
+	pub send: Option<bool>,
+	pub nav_gate: bool,
+	pub replacement: Option<InvoiceId>,
 }
 
 /// `409 E-INV-STORNO-BLOCKED`, the reason code as the message suffix; `NAV_UNKNOWN` is a

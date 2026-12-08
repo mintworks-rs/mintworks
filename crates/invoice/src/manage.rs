@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::draft::{Line, NewDraft, Party};
 use crate::filing::FilingSummary;
 use crate::numbering::{self, MAX_FULFILMENT_DRIFT_DAYS};
-use crate::service_api::{Invoices, conflict, invoice_discount, storno_blocked};
+use crate::service_api::{Invoices, StornoMode, conflict, invoice_discount, storno_blocked};
 use crate::store::{Invoice, InvoiceCounts, InvoiceMail, InvoiceStatus, MailStatus, PaymentMethod};
 use crate::storno::StornoCheck;
 
@@ -115,7 +115,15 @@ impl Invoices {
 				}
 				st
 			}
-			None => match self.storno(ctx, uid, reason).await {
+			None => match self
+				.storno_inner(
+					ctx,
+					uid,
+					reason,
+					StornoMode { send: None, nav_gate: true, replacement: Some(draft.uid.clone()) },
+				)
+				.await
+			{
 				Ok(st) => st,
 				Err(e) => {
 					// A concurrent `correct` that won the storno shares this replayed draft.

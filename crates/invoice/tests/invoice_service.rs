@@ -620,6 +620,7 @@ async fn storno_of_a_discounted_invoice_reconciles() {
 		&store,
 		&issued,
 		"teves szamlazas",
+		None,
 	)
 	.await
 	.unwrap();
@@ -2474,6 +2475,7 @@ async fn a_storno_line_keeps_its_discount_value_and_amount_in_the_same_sign() {
 			&store,
 			&issued,
 			"teves szamlazas",
+			None,
 		)
 		.await
 		.unwrap();
@@ -6403,6 +6405,29 @@ async fn a_failed_correction_storno_deletes_its_draft() {
 		invoices.invoice(&sys, orig.uid.as_str()).await.unwrap().status,
 		InvoiceStatus::Issued
 	);
+}
+
+/// `invoice.on_storno` carries the Javítás draft as `replacement`, and nothing on a plain storno.
+#[tokio::test]
+async fn on_storno_reports_the_correction_replacement() {
+	let db = TmpDb::new("storno-replacement");
+	let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let rec = seen.clone();
+	let (_app, invoices, _store) = service_extra(&db, None, None, move |b, _| {
+		b.hook::<mintworks_invoice::hooks::OnStorno, _, _>(move |_, _, input| {
+			rec.lock().unwrap().push(input.replacement.map(|r| r.as_str().to_owned()));
+			std::future::ready(Ok(()))
+		})
+	})
+	.await;
+	let sys = Ctx::system("test").with_org(ORG);
+
+	let plain = invoices.issue_now(&sys, &plain_draft()).await.unwrap();
+	invoices.storno(&sys, plain.uid.as_str(), "t").await.unwrap();
+	let orig = invoices.issue_now(&sys, &plain_draft()).await.unwrap();
+	let c = invoices.correct(&sys, orig.uid.as_str(), "t").await.unwrap();
+
+	assert_eq!(*seen.lock().unwrap(), vec![None, Some(c.draft_uid)]);
 }
 
 /// The replacement keeps a recent fulfilment date and drops one a year or more old.

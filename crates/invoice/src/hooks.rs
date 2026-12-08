@@ -39,8 +39,9 @@ impl HookPoint for OnDelete {
 	type Input = InvoiceRef;
 }
 
-/// `Invoices::storno_with` / `storno_queued`, in-tx, before the counter-invoice is written.
-/// `invoice` is the original being cancelled.
+/// `Invoices::storno_with` / `storno_queued` / `correct`, in-tx, before the counter-invoice is
+/// written. `invoice` is the original being cancelled; `replacement` is set when the storno is
+/// a Javítás's.
 pub struct OnStorno;
 
 impl HookPoint for OnStorno {
@@ -54,6 +55,9 @@ impl HookPoint for OnStorno {
 pub struct InvoiceRef {
 	pub invoice: InvoiceId,
 	pub org: OrgId,
+	/// `invoice.on_storno` only: the Javítás draft when `Invoices::correct` makes the storno.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub replacement: Option<InvoiceId>,
 }
 
 /// The body a [`TxScope`] runs in its transaction.
@@ -69,7 +73,7 @@ pub trait TxScope: Send + Sync {
 
 pub(crate) async fn input(store: &dyn InvoiceStore, invoice: &Invoice) -> ClResult<InvoiceRef> {
 	let org = store.buyers(&[invoice.org_id]).await?.pop().ok_or(Error::NotFound)?.1.org_uid;
-	Ok(InvoiceRef { invoice: invoice.uid.clone(), org })
+	Ok(InvoiceRef { invoice: invoice.uid.clone(), org, replacement: None })
 }
 
 /// Runs `H`'s implementations and then `op` in one [`TxScope`] transaction.
@@ -85,7 +89,21 @@ where
 	T: Send,
 	Fut: Future<Output = ClResult<T>> + Send,
 {
-	let input = input(store, invoice).await?;
+	in_tx_input::<H, _, _>(app, ctx, input(store, invoice).await?, op).await
+}
+
+/// [`in_tx`] with a caller-built input (`invoice.on_storno`'s `replacement`).
+pub(crate) async fn in_tx_input<H, T, Fut>(
+	app: &App,
+	ctx: &Ctx,
+	input: InvoiceRef,
+	op: Fut,
+) -> ClResult<T>
+where
+	H: HookPoint<Input = InvoiceRef>,
+	T: Send,
+	Fut: Future<Output = ClResult<T>> + Send,
+{
 	let Some(scope) = app.extensions.get::<Arc<dyn TxScope>>().cloned() else {
 		hooks::run::<H>(app, ctx, &input).await?;
 		return op.await;

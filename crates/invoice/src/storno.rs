@@ -14,6 +14,7 @@ use mintworks_core::prelude::*;
 use serde::Serialize;
 
 use crate::filing::FilingSummary;
+use crate::ids::InvoiceId;
 use crate::issue;
 use crate::numbering;
 use crate::store::{
@@ -104,13 +105,15 @@ pub(crate) fn confirmed(f: &FilingSummary) -> bool {
 /// `idx_invoice_storno_once` is what makes a second attempt `E-INV-ALREADY-STORNOED`; the
 /// store maps that unique violation, so there is deliberately no read-then-write check here.
 ///
-/// `invoice.on_storno` runs in one transaction with the counter-invoice's write.
+/// `invoice.on_storno` runs in one transaction with the counter-invoice's write; `replacement`
+/// is the Javítás draft it reports, if any.
 pub async fn run(
 	app: &App,
 	ctx: &Ctx,
 	store: &dyn InvoiceStore,
 	original: &Invoice,
 	reason: &str,
+	replacement: Option<InvoiceId>,
 ) -> ClResult<Invoice> {
 	let conflict =
 		|code: &'static str, msg: &'static str| Error::coded(StatusCode::CONFLICT, code, msg);
@@ -252,11 +255,12 @@ pub async fn run(
 		doc_lang: original.doc_lang.clone(),
 	};
 
-	let storno = crate::hooks::in_tx::<crate::hooks::OnStorno, _, _>(
+	let input =
+		crate::hooks::InvoiceRef { replacement, ..crate::hooks::input(store, original).await? };
+	let storno = crate::hooks::in_tx_input::<crate::hooks::OnStorno, _, _>(
 		app,
 		ctx,
-		store,
-		original,
+		input,
 		store.storno(original.id, &new, &plan),
 	)
 	.await?;
