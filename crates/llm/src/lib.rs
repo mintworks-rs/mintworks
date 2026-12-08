@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! An OpenAI-compatible chat client behind role profiles and provider fallback; spend is
+//! An OpenAI-compatible and native Anthropic chat client behind role profiles and provider fallback; spend is
 //! recorded through `mintworks-spend`.
 #![forbid(unsafe_code)]
 
+mod anthropic;
 mod config;
 mod fake;
 mod pricing;
@@ -13,6 +14,7 @@ mod sse;
 mod structured;
 mod wire;
 
+pub use anthropic::Anthropic;
 pub use config::{Target, parse_profile};
 pub use fake::{Canned, FakeQueue};
 pub use prompts::Prompts;
@@ -20,7 +22,7 @@ pub use prompts::lang_code;
 pub use provider::{ChatStream, OpenAi, Provider};
 pub use service::E_CONFIG;
 pub use service::{CallSpec, Completion, Llm, LlmState, LlmStream};
-pub use wire::{ChatEvent, ChatRequest, Message, Tool, ToolCall, Usage};
+pub use wire::{ChatEvent, ChatRequest, Effort, Message, Tool, ToolCall, Usage};
 
 use mintworks_core::settings::SettingDef;
 
@@ -45,16 +47,32 @@ pub const KIND: &str = "llm";
 /// This crate's declared settings, registered with `AppBuilder::settings(mintworks_llm::SETTINGS)`.
 /// Per-provider keys are families suffixed by provider name: families match a prefix only.
 pub static SETTINGS: &[SettingDef] = &[
-	SettingDef::text("llm.base_url.", "", "A provider's OpenAI-compatible base URL, without /v1.")
-		.family(),
+	SettingDef::text(
+		"llm.base_url.",
+		"",
+		"A provider's base URL, without /v1 (anthropic kind: blank means https://api.anthropic.com).",
+	)
+	.family(),
 	SettingDef::text(
 		"llm.path.",
 		"/v1/chat/completions",
-		"A provider's chat-completions path under its base URL (Gemini: /v1beta/openai/chat/completions).",
+		"A provider's chat-completions path under its base URL (Gemini: /v1beta/openai/chat/completions; the anthropic kind uses /v1/messages unless set).",
 	)
 	.family(),
-	SettingDef::choice("llm.kind.", &["openai", "fake"], "openai", "A provider's wire protocol.")
-		.family(),
+	SettingDef::choice(
+		"llm.kind.",
+		&["openai", "anthropic", "fake"],
+		"openai",
+		"A provider's wire protocol.",
+	)
+	.family(),
+	SettingDef::choice(
+		"llm.effort.",
+		&["send", "omit"],
+		"send",
+		"Whether a call's reasoningEffort reaches the provider (omit: it rejects or ignores it), on both kinds.",
+	)
+	.family(),
 	SettingDef::int("llm.max_concurrent.", "4", "Concurrent calls allowed to one provider.")
 		.family()
 		.range(1, 256),

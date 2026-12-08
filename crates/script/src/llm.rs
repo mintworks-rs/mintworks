@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use mintworks_core::error::{Error, StatusCode};
-use mintworks_llm::{CallSpec, ChatRequest, E_CONFIG, Llm, Message, Prompts, Tool};
+use mintworks_llm::{CallSpec, ChatRequest, E_CONFIG, Effort, Llm, Message, Prompts, Tool};
 use rune::{ContextError, Module, Value, runtime::Ref};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -41,6 +41,9 @@ struct Args {
 	temperature_milli: Option<i64>,
 	#[serde(rename = "maxTokens")]
 	max_tokens: Option<u32>,
+	/// `low` | `medium` | `high`; any other value fails deserialization, a 400.
+	#[serde(rename = "reasoningEffort")]
+	reasoning_effort: Option<Effort>,
 }
 
 impl Default for Args {
@@ -59,6 +62,7 @@ impl Default for Args {
 			prefer: None,
 			temperature_milli: None,
 			max_tokens: None,
+			reasoning_effort: None,
 		}
 	}
 }
@@ -74,7 +78,7 @@ struct ToolArg {
 }
 
 /// `llm::complete(ctx, #{role, prompt, lang, vars, messages, tools, schema, subject, step, run,
-/// prefer, temperatureMilli, maxTokens})`
+/// prefer, temperatureMilli, maxTokens, reasoningEffort})`
 /// → `#{text, json, toolCalls, finish, usage, provider, model}`.
 #[rune::function]
 async fn complete(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
@@ -124,6 +128,7 @@ async fn complete(c: Ref<ScriptCtx>, args: Value) -> R<Value> {
 				.collect(),
 			max_tokens: args.max_tokens,
 			temperature_milli,
+			reasoning_effort: args.reasoning_effort,
 		},
 		schema: args.schema,
 		subject: args.subject,

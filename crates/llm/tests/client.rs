@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `Provider::OpenAi` against a `wiremock` stand-in for an OpenAI-compatible endpoint, and the
-//! `fake` queue.
+//! `Provider::OpenAi` against a `wiremock` stand-in for an OpenAI-compatible endpoint,
+//! `Provider::Anthropic` against one for `/v1/messages`, and the `fake` queue.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use mintworks_core::Retry;
 use mintworks_llm::{
-	CallSpec, Canned, ChatEvent, ChatRequest, ChatStream, FakeQueue, Llm, LlmState, Message,
-	OpenAi, Provider, Tool, ToolCall, Usage, provider,
+	Anthropic, CallSpec, Canned, ChatEvent, ChatRequest, ChatStream, Effort, FakeQueue, Llm,
+	LlmState, Message, OpenAi, Provider, Tool, ToolCall, Usage, provider,
 };
 use wiremock::{
 	Mock, MockServer, ResponseTemplate,
@@ -449,6 +449,292 @@ async fn unconfigured_role_is_config_error() {
 		.await
 		.unwrap_err();
 	assert_eq!(err.parts().1, mintworks_llm::E_CONFIG);
+}
+
+#[tokio::test]
+async fn reasoning_effort_is_sent_omitted_or_absent() {
+	let db = TmpDb::new("effort");
+	let app = app(&db).await;
+	let reply = || sse(&[r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#]);
+	let (sends, omits) = (server(200, reply()).await, server(200, reply()).await);
+	let (sends_uri, omits_uri) = (sends.uri(), omits.uri());
+	set(
+		&app,
+		&[
+			("llm.base_url.sends", &sends_uri),
+			("llm.allow_internal.sends", "1"),
+			("llm.base_url.omits", &omits_uri),
+			("llm.allow_internal.omits", "1"),
+			("llm.effort.omits", "omit"),
+			("llm.kind.f", "fake"),
+		],
+	)
+	.await;
+	let llm = Llm::from_app(&app).unwrap();
+	let ctx = mintworks_core::Ctx::system("test");
+	let effort = ChatRequest { reasoning_effort: Some(Effort::Medium), ..ask("x") };
+	for target in ["sends:m", "omits:m"] {
+		set(&app, &[("llm.profile.writer", target)]).await;
+		for request in [effort.clone(), ask("x")] {
+			let spec = CallSpec { role: "writer".into(), request, ..Default::default() };
+			llm.complete(&ctx, &spec).await.unwrap();
+		}
+	}
+	let bodies = |reqs: Vec<wiremock::Request>| {
+		reqs.iter()
+			.map(|r| r.body_json::<serde_json::Value>().unwrap().get("reasoning_effort").cloned())
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(
+		bodies(sends.received_requests().await.unwrap()),
+		vec![Some(serde_json::json!("medium")), None]
+	);
+	assert_eq!(bodies(omits.received_requests().await.unwrap()), vec![None, None]);
+
+	set(&app, &[("llm.profile.writer", "f:any")]).await;
+	let queue = app.extensions.get::<LlmState>().unwrap().fake_queue();
+	queue.push(Canned::text("ok"));
+	let spec = CallSpec { role: "writer".into(), request: effort, ..Default::default() };
+	llm.complete(&ctx, &spec).await.unwrap();
+	assert_eq!(queue.take_requests()[0].reasoning_effort, Some(Effort::Medium));
+}
+
+/// Anthropic's stream: an `event:` line per payload and no `[DONE]`. Line breaks in a payload
+/// are source wrapping and are dropped, since each payload must stay one `data:` line.
+fn anthropic_sse(events: &[&str]) -> String {
+	use std::fmt::Write;
+	events.iter().fold(String::new(), |mut out, e| {
+		let e = e.replace(['\n', '\t'], "");
+		let v: serde_json::Value = serde_json::from_str(&e).unwrap();
+		write!(out, "event: {}\ndata: {e}\n\n", v["type"].as_str().unwrap()).unwrap();
+		out
+	})
+}
+
+async fn anthropic_server(body: String) -> MockServer {
+	let server = MockServer::builder().start().await;
+	Mock::given(method("POST"))
+		.and(path("/v1/messages"))
+		.and(header("anthropic-version", "2026-10-21"))
+		.respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+		.mount(&server)
+		.await;
+	server
+}
+
+#[tokio::test]
+async fn anthropic_parses_text_tool_calls_and_usage() {
+	let server = anthropic_server(anthropic_sse(&[
+		r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":10,
+			"cache_read_input_tokens":80,"cache_creation_input_tokens":5,"output_tokens":1}}}"#,
+		r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+		r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}"#,
+		r#"{"type":"content_block_stop","index":0}"#,
+		r#"{"type":"ping"}"#,
+		r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+		r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hel"}}"#,
+		r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"lo"}}"#,
+		r#"{"type":"content_block_stop","index":1}"#,
+		r#"{"type":"content_block_start","index":2,
+			"content_block":{"type":"tool_use","id":"toolu_1","name":"f","input":{}}}"#,
+		r#"{"type":"content_block_delta","index":2,
+			"delta":{"type":"input_json_delta","partial_json":"{\"a\":"}}"#,
+		r#"{"type":"content_block_delta","index":2,
+			"delta":{"type":"input_json_delta","partial_json":"1}"}}"#,
+		r#"{"type":"content_block_stop","index":2}"#,
+		r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#,
+		r#"{"type":"message_stop"}"#,
+	]))
+	.await;
+	let mut p = Anthropic::new(server.uri(), Some("sk-ant".into()));
+	p.allow_internal = true;
+	let events = drain(Provider::Anthropic(p).stream("claude", &ask("hi")).await.unwrap()).await;
+	assert_eq!(
+		events,
+		vec![
+			ChatEvent::Text("Hel".into()),
+			ChatEvent::Text("lo".into()),
+			ChatEvent::ToolCall(ToolCall {
+				id: "toolu_1".into(),
+				name: "f".into(),
+				arguments: r#"{"a":1}"#.into(),
+			}),
+			ChatEvent::Finish("tool_calls".into()),
+			// Input includes both cache reads and cache writes; only the reads are `cached`.
+			ChatEvent::Usage(Usage { input: 95, output: 7, cached: 80 }),
+		]
+	);
+	let reqs = server.received_requests().await.unwrap();
+	assert_eq!(reqs[0].headers.get("x-api-key").and_then(|v| v.to_str().ok()), Some("sk-ant"));
+	assert_eq!(reqs[0].body_json::<serde_json::Value>().unwrap()["model"], "claude");
+}
+
+#[tokio::test]
+async fn anthropic_refusal_falls_back_to_the_next_entry() {
+	let db = TmpDb::new("refusal");
+	let app = app(&db).await;
+	let claude = anthropic_server(anthropic_sse(&[
+		r#"{"type":"message_start","message":{"usage":{"input_tokens":3}}}"#,
+		r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"I can't"}}"#,
+		r#"{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":2}}"#,
+		r#"{"type":"message_stop"}"#,
+	]))
+	.await;
+	let up = server(
+		200,
+		sse(&[r#"{"choices":[{"delta":{"content":"{\"ok\":true}"},"finish_reason":"stop"}]}"#]),
+	)
+	.await;
+	let (claude_uri, up_uri) = (claude.uri(), up.uri());
+	set(
+		&app,
+		&[
+			("llm.kind.claude", "anthropic"),
+			("llm.base_url.claude", &claude_uri),
+			("llm.allow_internal.claude", "1"),
+			("llm.base_url.up", &up_uri),
+			("llm.allow_internal.up", "1"),
+			("llm.profile.writer", "claude:m1, up:m2"),
+			("llm.price.claude:m1", "1000000,1000000"),
+		],
+	)
+	.await;
+	let spec = CallSpec {
+		role: "writer".into(),
+		request: ChatRequest { temperature_milli: Some(700), ..ask("hello") },
+		subject: Some("project:r".into()),
+		schema: Some(
+			serde_json::json!({"type": "object", "properties": {"ok": {"type": "boolean"}}}),
+		),
+		..Default::default()
+	};
+	let done = Llm::from_app(&app)
+		.unwrap()
+		.complete(&mintworks_core::Ctx::system("test"), &spec)
+		.await
+		.unwrap();
+	assert_eq!(done.target.provider, "up");
+	assert_eq!(done.json, Some(serde_json::json!({"ok": true})));
+	let billed = mintworks_spend::store(&app)
+		.unwrap()
+		.usage_cost_for_subject("project:r")
+		.await
+		.unwrap();
+	assert_eq!(billed, 5, "the refused reply's 3 in + 2 out tokens were billed");
+
+	let body: serde_json::Value = claude.received_requests().await.unwrap()[0].body_json().unwrap();
+	assert!(body["system"][0]["text"].as_str().unwrap().contains("JSON schema"));
+	assert_eq!(
+		body["messages"],
+		serde_json::json!([{"role": "user", "content": [{"type": "text", "text": "hello"}]}])
+	);
+	assert!(body.get("temperature").is_none(), "the anthropic kind drops temperature");
+	assert_eq!(
+		body["output_config"],
+		serde_json::json!({"format": {"type": "json_schema", "schema": {"type": "object",
+			"properties": {"ok": {"type": "boolean"}}, "additionalProperties": false}}})
+	);
+	let up_body: serde_json::Value = up.received_requests().await.unwrap()[0].body_json().unwrap();
+	assert!(up_body.get("output_config").is_none());
+}
+
+#[tokio::test]
+async fn anthropic_refusal_alone_is_not_retryable() {
+	let db = TmpDb::new("refused-only");
+	let app = app(&db).await;
+	let claude = anthropic_server(anthropic_sse(&[
+		r#"{"type":"message_start","message":{"usage":{"input_tokens":3}}}"#,
+		r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#,
+		r#"{"type":"message_stop"}"#,
+	]))
+	.await;
+	let uri = claude.uri();
+	set(
+		&app,
+		&[
+			("llm.kind.claude", "anthropic"),
+			("llm.base_url.claude", &uri),
+			("llm.allow_internal.claude", "1"),
+			("llm.profile.writer", "claude:m1"),
+		],
+	)
+	.await;
+	let spec = CallSpec { role: "writer".into(), request: ask("x"), ..Default::default() };
+	let err = Llm::from_app(&app)
+		.unwrap()
+		.complete(&mintworks_core::Ctx::system("test"), &spec)
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, provider::E_REFUSED);
+	assert_ne!(err.retry(), Retry::Backoff);
+}
+
+#[tokio::test]
+async fn anthropic_effort_honours_the_setting_and_the_call() {
+	let db = TmpDb::new("anthropic-effort");
+	let app = app(&db).await;
+	let reply = || {
+		anthropic_sse(&[
+			r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+			r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+			r#"{"type":"message_stop"}"#,
+		])
+	};
+	let (sends, omits) = (anthropic_server(reply()).await, anthropic_server(reply()).await);
+	let (sends_uri, omits_uri) = (sends.uri(), omits.uri());
+	set(
+		&app,
+		&[
+			("llm.kind.sends", "anthropic"),
+			("llm.base_url.sends", &sends_uri),
+			("llm.allow_internal.sends", "1"),
+			("llm.kind.omits", "anthropic"),
+			("llm.base_url.omits", &omits_uri),
+			("llm.allow_internal.omits", "1"),
+			("llm.effort.omits", "omit"),
+		],
+	)
+	.await;
+	let llm = Llm::from_app(&app).unwrap();
+	let ctx = mintworks_core::Ctx::system("test");
+	let effort = ChatRequest { reasoning_effort: Some(Effort::Medium), ..ask("x") };
+	for target in ["sends:m", "omits:m"] {
+		set(&app, &[("llm.profile.writer", target)]).await;
+		for request in [effort.clone(), ask("x")] {
+			let spec = CallSpec { role: "writer".into(), request, ..Default::default() };
+			llm.complete(&ctx, &spec).await.unwrap();
+		}
+	}
+	let efforts = |reqs: Vec<wiremock::Request>| {
+		reqs.iter()
+			.map(|r| {
+				r.body_json::<serde_json::Value>()
+					.unwrap()
+					.pointer("/output_config/effort")
+					.cloned()
+			})
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(
+		efforts(sends.received_requests().await.unwrap()),
+		vec![Some(serde_json::json!("medium")), None]
+	);
+	assert_eq!(efforts(omits.received_requests().await.unwrap()), vec![None, None]);
+}
+
+#[tokio::test]
+async fn anthropic_stops_reading_at_message_stop() {
+	let server = anthropic_server(anthropic_sse(&[
+		r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}"#,
+		r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+		r#"{"type":"message_stop"}"#,
+		r#"{"type":"error","error":{"type":"overloaded_error"}}"#,
+	]))
+	.await;
+	let mut p = Anthropic::new(server.uri(), None);
+	p.allow_internal = true;
+	let events = drain(Provider::Anthropic(p).stream("claude", &ask("hi")).await.unwrap()).await;
+	assert_eq!(events, vec![ChatEvent::Text("done".into()), ChatEvent::Finish("stop".into())]);
 }
 
 // vim: ts=4

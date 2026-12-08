@@ -376,7 +376,7 @@ fn llm_script(items: Value) -> Result<(), ScriptError> {
 	Ok(())
 }
 
-/// `test::llm_requests()` → `[#{messages, tools}]`: what the `fake` provider was sent since the
+/// `test::llm_requests()` → `[#{messages, tools, reasoningEffort}]`: what the `fake` provider was sent since the
 /// last call, oldest first. `messages` are in the OpenAI wire shape (`role`, `content`,
 /// `tool_calls[].function.{name,arguments}`, `tool_call_id`); `tools` holds names.
 #[cfg(feature = "ai")]
@@ -396,6 +396,7 @@ fn llm_requests() -> Result<Value, ScriptError> {
 				"messages": serde_json::to_value(&r.messages)
 					.map_err(|e| ScriptError(error::runtime(e.to_string())))?,
 				"tools": r.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+				"reasoningEffort": r.reasoning_effort,
 			}))
 		})
 		.collect::<Result<Vec<Json>, ScriptError>>()?;

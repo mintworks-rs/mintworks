@@ -10,10 +10,11 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
+	anthropic::{self, Anthropic},
 	config::{Price, Target, parse_profile},
 	fake::FakeQueue,
 	pricing,
-	provider::{ChatStream, OpenAi, Provider},
+	provider::{ChatStream, E_REFUSED, OpenAi, Provider},
 	structured,
 	wire::{ChatEvent, ChatRequest, Message, ToolCall, Usage},
 };
@@ -197,21 +198,24 @@ impl Llm {
 	}
 
 	/// Start a streamed completion. Fallback happens only before the first event: a 429, 5xx,
-	/// timeout or slot-wait timeout moves to the next profile entry, any other error returns.
+	/// timeout, slot-wait timeout or `E-LLM-REFUSED` moves to the next profile entry, any other
+	/// error returns.
 	///
 	/// # Errors
 	/// `E-LLM-CONFIG`, `E-LLM-BUSY`, `E-SPEND-CONFIG`, `E-SPEND-CEILING`, `E-SPEND-BUDGET`, or the
 	/// last entry's provider error.
 	pub async fn stream(&self, ctx: &Ctx, spec: &CallSpec) -> ClResult<LlmStream> {
-		self.stream_with(ctx, spec, &spec.request, false).await
+		self.stream_with(ctx, spec, &spec.request, None, false).await
 	}
 
-	/// `retry` marks every ledger row of a structured-output re-ask.
+	/// `retry` marks every ledger row of a structured-output re-ask. `schema` reaches only the
+	/// providers that enforce it natively (`anthropic`).
 	async fn stream_with(
 		&self,
 		ctx: &Ctx,
 		spec: &CallSpec,
 		request: &ChatRequest,
+		schema: Option<&serde_json::Value>,
 		retry: bool,
 	) -> ClResult<LlmStream> {
 		let state = &self.state;
@@ -267,7 +271,7 @@ impl Llm {
 				price: pricing::price(&self.app, &target).await?,
 			};
 			attempts += 1;
-			match provider.stream(&target.model, request).await {
+			match provider.start(&target.model, request, schema).await {
 				Ok(stream) => {
 					return Ok(LlmStream {
 						target,
@@ -279,10 +283,10 @@ impl Llm {
 						out_chars: 0,
 					});
 				}
-				Err(e) => {
-					// A refused request was not billed.
-					pending.record(Usage::default()).await;
-					if e.retry() != Retry::Backoff {
+				Err((e, usage)) => {
+					// A status-line refusal was not billed; a Claude reply refused or cut after 200 was.
+					pending.record(usage.unwrap_or_default()).await;
+					if e.retry() != Retry::Backoff && e.parts().1 != E_REFUSED {
 						return Err(e);
 					}
 					tracing::warn!(provider = %target.provider, model = %target.model, error = %e, "llm entry failed, falling back");
@@ -346,7 +350,7 @@ impl Llm {
 		request: &ChatRequest,
 		retry: bool,
 	) -> ClResult<Completion> {
-		let mut s = self.stream_with(ctx, spec, request, retry).await?;
+		let mut s = self.stream_with(ctx, spec, request, spec.schema.as_ref(), retry).await?;
 		let mut out = Completion {
 			target: s.target.clone(),
 			text: String::new(),
@@ -402,10 +406,14 @@ impl Llm {
 
 	async fn provider(&self, state: &LlmState, name: &str) -> ClResult<Provider> {
 		let settings = &self.app.settings;
-		if settings.text(&format!("llm.kind.{name}")).await? == "fake" {
+		let kind = settings.text(&format!("llm.kind.{name}")).await?;
+		if kind == "fake" {
 			return Ok(Provider::Fake(state.0.fake.clone()));
 		}
-		let base_url = settings.text(&format!("llm.base_url.{name}")).await?;
+		let mut base_url = settings.text(&format!("llm.base_url.{name}")).await?;
+		if kind == "anthropic" && base_url.trim().is_empty() {
+			base_url = anthropic::DEFAULT_BASE_URL.into();
+		}
 		if base_url.trim().is_empty() {
 			return Err(config(format!("no llm.base_url.{name} configured")));
 		}
@@ -416,9 +424,26 @@ impl Llm {
 			),
 			None => None,
 		};
-		let mut p = OpenAi::new(base_url, api_key);
-		p.allow_internal = settings.flag(&format!("llm.allow_internal.{name}")).await?;
+		let allow_internal = settings.flag(&format!("llm.allow_internal.{name}")).await?;
+		let send_effort = settings.text(&format!("llm.effort.{name}")).await? == "send";
+		if kind == "anthropic" {
+			// `configured`, not `text`: `llm.path.`'s registry default is the OpenAI path.
+			let mut p = Anthropic::new(base_url, api_key);
+			p.allow_internal = allow_internal;
+			p.send_effort = send_effort;
+			if let Some(path) = settings
+				.configured(&format!("llm.path.{name}"))
+				.await?
+				.filter(|p| !p.trim().is_empty())
+			{
+				p.path = path;
+			}
+			return Ok(Provider::Anthropic(p));
+		}
 		let path = settings.text(&format!("llm.path.{name}")).await?;
+		let mut p = OpenAi::new(base_url, api_key);
+		p.allow_internal = allow_internal;
+		p.send_effort = send_effort;
 		if !path.trim().is_empty() {
 			p.path = path;
 		}

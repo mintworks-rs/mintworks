@@ -3,7 +3,8 @@
 //!
 //! Errors are classified for the fallback in the service layer: `Error::retry() ==
 //! Retry::Backoff` (429, 5xx, a transport failure or timeout, a mid-stream `error`) means try
-//! the next profile entry; anything else (other 4xx) goes back to the caller.
+//! the next profile entry, as does `E-LLM-REFUSED` without being retryable; anything else
+//! (other 4xx) goes back to the caller.
 
 use std::{
 	collections::{BTreeMap, VecDeque},
@@ -12,23 +13,29 @@ use std::{
 
 use mintworks_core::{ClResult, Error, error::StatusCode, http};
 
+use serde_json::Value;
+
 use crate::{
+	anthropic::Anthropic,
 	fake::{self, FakeQueue},
 	sse::SseParser,
-	wire::{ChatEvent, ChatRequest, Chunk, ToolCall},
+	wire::{ChatEvent, ChatRequest, Chunk, ToolCall, Usage},
 };
 
 /// A 429 or 5xx from the provider, or a broken stream: the next profile entry may answer.
 pub const E_UPSTREAM: &str = "E-LLM-UPSTREAM";
 /// A 4xx other than 429: the request itself is wrong, and every provider will say so.
 pub const E_REJECTED: &str = "E-LLM-REJECTED";
+/// Claude declined the request: the next profile entry may answer, a retry of the same will not.
+pub const E_REFUSED: &str = "E-LLM-REFUSED";
 /// A `fake` provider called with nothing queued.
 pub const E_FAKE_EMPTY: &str = "E-LLM-FAKE-EMPTY";
 
-// No `Debug`: `OpenAi` holds the API key.
+// No `Debug`: `OpenAi` and `Anthropic` hold the API key.
 #[derive(Clone)]
 pub enum Provider {
 	OpenAi(OpenAi),
+	Anthropic(Anthropic),
 	Fake(FakeQueue),
 }
 
@@ -46,6 +53,8 @@ pub struct OpenAi {
 	pub idle: Duration,
 	/// Let `base_url` be a loopback or private address (a self-hosted model, a test server).
 	pub allow_internal: bool,
+	/// Write a request's `reasoning_effort` (`llm.effort.<provider> == send`).
+	pub send_effort: bool,
 }
 
 impl OpenAi {
@@ -57,6 +66,7 @@ impl OpenAi {
 			deadline: Duration::from_mins(2),
 			idle: Duration::from_mins(1),
 			allow_internal: false,
+			send_effort: true,
 		}
 	}
 }
@@ -65,59 +75,67 @@ impl Provider {
 	/// Start one streamed completion of `req` on `model`. A non-2xx status fails here, before
 	/// any event, so the caller can still fall back.
 	pub async fn stream(&self, model: &str, req: &ChatRequest) -> ClResult<ChatStream> {
+		self.stream_with_schema(model, req, None).await
+	}
+
+	/// [`Provider::stream`] with the JSON schema the reply must match. Only `Anthropic` sends
+	/// it; every kind still gets the schema instruction `Llm::complete` adds as a system turn.
+	pub async fn stream_with_schema(
+		&self,
+		model: &str,
+		req: &ChatRequest,
+		schema: Option<&Value>,
+	) -> ClResult<ChatStream> {
+		self.start(model, req, schema).await.map_err(|(e, _)| e)
+	}
+
+	/// [`Provider::stream_with_schema`], with the usage a failed call was still billed for:
+	/// only an `Anthropic` reply refused or cut after its 200 carries one.
+	pub(crate) async fn start(
+		&self,
+		model: &str,
+		req: &ChatRequest,
+		schema: Option<&Value>,
+	) -> Result<ChatStream, (Error, Option<Usage>)> {
 		match self {
 			Self::Fake(queue) => {
 				let canned = queue.pop(req).ok_or_else(|| {
-					Error::coded(
-						StatusCode::INTERNAL_SERVER_ERROR,
-						E_FAKE_EMPTY,
-						"the fake LLM provider has no scripted completion left",
+					(
+						Error::coded(
+							StatusCode::INTERNAL_SERVER_ERROR,
+							E_FAKE_EMPTY,
+							"the fake LLM provider has no scripted completion left",
+						),
+						None,
 					)
 				})?;
 				Ok(ChatStream { http: None, pending: fake::events(req, canned).into() })
 			}
-			Self::OpenAi(p) => p.stream(model, req).await,
+			Self::OpenAi(p) => p.stream(model, req).await.map_err(|e| (e, None)),
+			Self::Anthropic(p) => {
+				Ok(ChatStream { http: None, pending: p.complete(model, req, schema).await? })
+			}
 		}
 	}
 }
 
 impl OpenAi {
 	async fn stream(&self, model: &str, req: &ChatRequest) -> ClResult<ChatStream> {
-		let uri = format!(
-			"{}/{}",
-			self.base_url.trim_end_matches('/'),
-			self.path.trim_start_matches('/')
-		);
 		let auth = self.api_key.as_ref().map(|k| format!("Bearer {k}"));
-		let mut headers =
-			vec![("content-type", "application/json"), ("accept", "text/event-stream")];
-		if let Some(auth) = &auth {
-			headers.push(("authorization", auth.as_str()));
-		}
-		let body = serde_json::to_vec(&req.body(model))
-			.map_err(|e| Error::internal(format!("llm request body: {e}")))?;
-		let (status, retry_after, mut stream) = http::post_external_stream(
-			&uri,
+		let headers: Vec<_> = auth.iter().map(|a| ("authorization", a.as_str())).collect();
+		let body = post_sse(
+			&self.base_url,
+			&self.path,
 			&headers,
-			body,
+			&req.body(model, self.send_effort),
 			self.deadline,
 			self.idle,
 			self.allow_internal,
 		)
 		.await?;
-		if !status.is_success() {
-			let detail = error_detail(&mut stream).await;
-			tracing::warn!(%uri, %status, ?retry_after, %detail, "llm provider refused");
-			let msg = format!("LLM provider answered {status}");
-			return Err(if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-				Error::coded_retry(StatusCode::BAD_GATEWAY, E_UPSTREAM, msg)
-			} else {
-				Error::coded(StatusCode::BAD_GATEWAY, E_REJECTED, msg)
-			});
-		}
 		Ok(ChatStream {
 			http: Some(HttpStream {
-				body: stream,
+				body,
 				sse: SseParser::default(),
 				calls: BTreeMap::new(),
 				finished: false,
@@ -125,6 +143,47 @@ impl OpenAi {
 			}),
 			pending: VecDeque::new(),
 		})
+	}
+}
+
+/// POST `body` to `base_url` + `path` for an event stream; a non-2xx status fails here.
+pub(crate) async fn post_sse(
+	base_url: &str,
+	path: &str,
+	headers: &[(&str, &str)],
+	body: &Value,
+	deadline: Duration,
+	idle: Duration,
+	allow_internal: bool,
+) -> ClResult<http::BodyStream> {
+	let uri = format!("{}/{}", base_url.trim_end_matches('/'), path.trim_start_matches('/'));
+	let mut all = vec![("content-type", "application/json"), ("accept", "text/event-stream")];
+	all.extend_from_slice(headers);
+	let body =
+		serde_json::to_vec(body).map_err(|e| Error::internal(format!("llm request body: {e}")))?;
+	let (status, retry_after, mut stream) =
+		http::post_external_stream(&uri, &all, body, deadline, idle, allow_internal).await?;
+	if !status.is_success() {
+		return Err(refused(&uri, status, retry_after, &mut stream).await);
+	}
+	Ok(stream)
+}
+
+/// A non-2xx answer: 429 and 5xx (Anthropic's 529 too) may fall back, any other is the
+/// request's own fault.
+async fn refused(
+	uri: &str,
+	status: StatusCode,
+	retry_after: Option<u64>,
+	stream: &mut http::BodyStream,
+) -> Error {
+	let detail = error_detail(stream).await;
+	tracing::warn!(%uri, %status, ?retry_after, %detail, "llm provider refused");
+	let msg = format!("LLM provider answered {status}");
+	if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+		Error::coded_retry(StatusCode::BAD_GATEWAY, E_UPSTREAM, msg)
+	} else {
+		Error::coded(StatusCode::BAD_GATEWAY, E_REJECTED, msg)
 	}
 }
 
@@ -239,7 +298,7 @@ impl HttpStream {
 	}
 }
 
-fn broken(msg: &str) -> Error {
+pub(crate) fn broken(msg: &str) -> Error {
 	tracing::warn!(%msg, "llm stream broken");
 	Error::coded_retry(StatusCode::BAD_GATEWAY, E_UPSTREAM, "LLM provider stream broke off")
 }

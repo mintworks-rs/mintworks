@@ -128,6 +128,7 @@ pub async fn llm_tuned(ctx, req) {
 		step: `${req.body.step}`,
 		temperatureMilli: req.body.temperatureMilli,
 		maxTokens: 64,
+		reasoningEffort: match req.body.get("reasoningEffort") { Some(e) => e, None => () },
 	}).await?;
 	Ok(#{ text: r.text })
 }

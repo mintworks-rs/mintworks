@@ -149,6 +149,22 @@ pub async fn llm_answers_from_the_fake_script() {
 }
 
 #[test]
+pub async fn llm_reasoning_effort_reaches_the_provider_and_is_validated() {
+	let s = test::session()?;
+	test::llm_script(["ok"])?;
+	let r = test::request("POST", "/api/app/llm/tuned", Some(`${s.token}`), #{
+		text: "hi", step: "effort", temperatureMilli: 700, reasoningEffort: "medium",
+	}).await?;
+	assert_eq!(r.status, 200);
+	assert_eq!(test::llm_requests()?[0].reasoningEffort, "medium");
+	let r = test::request("POST", "/api/app/llm/tuned", Some(`${s.token}`), #{
+		text: "hi", step: "effort", temperatureMilli: 700, reasoningEffort: "extreme",
+	}).await?;
+	assert_eq!(r.status, 400);
+	assert_eq!(r.body.error.errCode, "E-CORE-VALIDATION");
+}
+
+#[test]
 pub async fn llm_tool_calls_round_trip_through_the_script() {
 	let s = test::session()?;
 	test::llm_script([

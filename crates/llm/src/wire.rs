@@ -141,11 +141,23 @@ pub struct ChatRequest {
 	pub max_tokens: Option<u32>,
 	/// Sampling temperature in thousandths (0–2000); a JSON number only in `body`.
 	pub temperature_milli: Option<u16>,
+	/// Sent only when set and the provider's `llm.effort.<provider>` is `send`, on both kinds.
+	pub reasoning_effort: Option<Effort>,
+}
+
+/// A per-call reasoning effort, `low` | `medium` | `high` on the wire and in script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+	Low,
+	Medium,
+	High,
 }
 
 impl ChatRequest {
 	/// The streamed request body. `include_usage` makes the provider send a final usage chunk.
-	pub(crate) fn body(&self, model: &str) -> Value {
+	/// `send_effort` is the provider's `llm.effort.<provider> == send`.
+	pub(crate) fn body(&self, model: &str, send_effort: bool) -> Value {
 		let mut body = serde_json::json!({
 			"model": model,
 			"messages": self.messages,
@@ -163,6 +175,9 @@ impl ChatRequest {
 			if let Ok(n) = format!("{}.{:03}", t / 1000, t % 1000).parse::<serde_json::Number>() {
 				body["temperature"] = Value::Number(n);
 			}
+		}
+		if let Some(e) = self.reasoning_effort.filter(|_| send_effort) {
+			body["reasoning_effort"] = serde_json::json!(e);
 		}
 		body
 	}
@@ -327,8 +342,8 @@ mod tests {
 	#[test]
 	fn body_writes_temperature_milli_as_a_decimal() {
 		let req = ChatRequest { temperature_milli: Some(700), ..ChatRequest::default() };
-		assert_eq!(req.body("m")["temperature"].to_string(), "0.7");
-		let none = ChatRequest::default().body("m");
+		assert_eq!(req.body("m", true)["temperature"].to_string(), "0.7");
+		let none = ChatRequest::default().body("m", true);
 		assert!(none.get("temperature").is_none());
 	}
 
