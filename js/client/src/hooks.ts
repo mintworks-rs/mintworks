@@ -90,6 +90,8 @@ export const urls = {
 	invoiceIssue: (uid: string) => `/api/invoices/${uid}/issue`,
 	invoiceStorno: (uid: string) => `/api/invoices/${uid}/storno`,
 	invoiceCorrect: (uid: string) => `/api/invoices/${uid}/correct`,
+	invoiceLines: (uid: string) => `/api/invoices/${uid}/lines`,
+	invoiceLine: (uid: string, lineNo: number) => `/api/invoices/${uid}/lines/${lineNo}`,
 	invoicePaymentManual: '/api/payments/manual',
 	invoiceTimeline: (uid: string) => `/api/invoices/${uid}/timeline`,
 	invoiceCounts: '/api/invoices/counts',
