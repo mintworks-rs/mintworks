@@ -278,7 +278,7 @@ async fn setup(db: &TmpDb, sql: &SqliteStore) -> App {
 					name: "Consulting".to_owned(),
 					description: None,
 					unit: "hour".to_owned(),
-					unit_price: Money(1_500_000),
+					unit_price: Some(Money(1_500_000)),
 					vat_code: VatCode::Std27,
 					name_en: None,
 					prices: None,
@@ -289,7 +289,7 @@ async fn setup(db: &TmpDb, sql: &SqliteStore) -> App {
 					name: "Site visit".to_owned(),
 					description: None,
 					unit: "occasion".to_owned(),
-					unit_price: Money(2_500_000),
+					unit_price: Some(Money(2_500_000)),
 					vat_code: VatCode::Std27,
 					name_en: None,
 					prices: None,
@@ -554,6 +554,45 @@ async fn a_note_is_measured_with_the_date_the_line_will_carry() {
 		.await
 		.unwrap()
 		.expect("the exact-fit note must reach the draft");
+}
+
+/// A priceless service is refused at `book`: `checkout` commits its claim before `draft` would.
+#[tokio::test]
+async fn a_service_without_a_price_cannot_be_booked() {
+	let db = TmpDb::new("priceless");
+	let sql = SqliteStore::open(&db.config()).await.unwrap();
+	sql.migrate(&[FRAMEWORK, EXAMPLE]).await.unwrap();
+	let app = setup(&db, &sql).await;
+	let ctx = Ctx::system("test").with_org(1);
+	let invoices = Invoices::from_app(&app).unwrap();
+	let svc = invoices.service_by_code(&ctx, "CONSULT").await.unwrap();
+	// An EUR price does not count: checkout bills in the base currency.
+	sql.currency_enable("EUR").await.unwrap();
+	invoices.set_org_currency(&ctx, "EUR", false, None).await.unwrap();
+	let eur = mintworks_invoice::store::ServicePrice {
+		currency: mintworks_core::money::CurrencyCode::parse("EUR").unwrap(),
+		unit_price: Money(4_000),
+	};
+	let cleared = mintworks_invoice::store::ServicePatch {
+		unit_price: Patch::Null,
+		prices: Some(vec![eur]),
+		..Default::default()
+	};
+	invoices.update_service(&ctx, svc.uid.as_str(), &cleared).await.unwrap();
+
+	let req = BookRequest {
+		service_code: "CONSULT".to_owned(),
+		occurred_on: "2026-09-10".to_owned(),
+		qty_e6: 1_000_000,
+		note: None,
+	};
+	let err = Bookings::new(app).book(&ctx, &req).await.expect_err("no price");
+	assert_eq!(err.parts().1, "E-CORE-VALIDATION", "{err:?}");
+	let made: i64 = sqlx::query_scalar("SELECT count(*) FROM bookings")
+		.fetch_one(sql.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(made, 0);
 }
 
 /// `by_checkout`, `settle` and `release` filtered on `invoice_uid` alone. The claim is a fresh

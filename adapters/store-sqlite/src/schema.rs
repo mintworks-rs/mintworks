@@ -19,7 +19,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`] — or, for a change the `create` pass has no DDL for, a one-time
 /// data migration there. No block below [`OLDEST_UPGRADABLE`] survives.
-pub const VERSION: i64 = 64;
+pub const VERSION: i64 = 65;
 
 /// The oldest version this build upgrades from. Every database in the wild is v12 or newer, so
 /// the blocks below it are deleted, not kept as history. Raise this and delete the blocks below
@@ -619,7 +619,7 @@ CREATE TABLE services (
 	name		TEXT NOT NULL,
 	description	TEXT,
 	unit		TEXT NOT NULL DEFAULT 'db',	-- NAV unitOfMeasure=OWN + unitOfMeasureOwn
-	unit_price	INTEGER NOT NULL,		-- Money, base-currency minor units
+	unit_price	INTEGER,		-- Money, base-currency minor units; NULL = no catalogue price
 	vat_code	TEXT NOT NULL
 			CHECK (vat_code IN ('STD27','RED18','RED05','AAM','TAM','EUFAD37','HO','ATK')),
 	active		INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
@@ -822,7 +822,7 @@ CREATE TABLE invoice_lines (
 	invoice_id		INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
 	line_no			INTEGER NOT NULL,		-- 1-based; NAV lineNumber
 	service_id		INTEGER REFERENCES services(id) ON DELETE SET NULL,
-	-- A backed ad-hoc line: `service_id` names its service, the price and VAT code are the caller's.
+	-- The line's own price: a currency change converts it rather than repricing from `services`.
 	caller_priced		INTEGER NOT NULL DEFAULT 0 CHECK (caller_priced IN (0,1)),
 	description		TEXT NOT NULL,
 	unit			TEXT NOT NULL,

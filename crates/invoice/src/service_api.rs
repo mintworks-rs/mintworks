@@ -420,17 +420,17 @@ fn check_service_def(def: &ServiceDef) -> ClResult<()> {
 		def.name_en.as_deref(),
 		def.description.as_deref(),
 		Some(&def.unit),
-		Some(def.unit_price),
+		def.unit_price,
 	)
 }
 
 /// What to change on one line of a draft. Absent fields are left alone; `discount` is
-/// `Some(None)` to clear it.
+/// `Some(None)` to clear it, and `unit_price` `Null` returns a service line to its catalogue price.
 #[derive(Clone, Debug, Default)]
 pub struct LinePatch {
 	pub description: Option<String>,
 	pub qty: Option<Qty>,
-	pub unit_price: Option<Money>,
+	pub unit_price: Patch<Money>,
 	pub vat_code: Option<VatCode>,
 	pub discount: Option<Option<Discount>>,
 	pub discount_description: Option<Option<String>>,
@@ -459,8 +459,8 @@ pub struct FullInvoice {
 	pub nav_state: Option<NavState>,
 	/// On a [`Invoices::list_page`] filtered by `mail_problem` only: the newest matching row.
 	pub mail_problem: Option<MailProblem>,
-	/// `services.code` by `service_id` for the loaded lines' coded services; empty without lines.
-	pub service_codes: HashMap<i64, String>,
+	/// `(services.uid, services.code)` by `service_id` for the loaded lines' services.
+	pub service_refs: HashMap<i64, (String, Option<String>)>,
 	/// On a single read only ([`Invoices::hydrate`]): the storno gate's verdict.
 	pub can_storno: Option<storno::StornoCheck>,
 }
@@ -846,6 +846,9 @@ impl Invoices {
 	pub async fn sync_services(&self, ctx: &Ctx, catalogue: &[ServiceDef]) -> ClResult<()> {
 		let seller = self.seller_admin(ctx).await?;
 		for def in catalogue {
+			if def.code.trim().is_empty() {
+				return Err(Error::validation("a synced service needs a code"));
+			}
 			check_service_def(def)?;
 			self.check_service_prices(def.prices.as_deref()).await?;
 		}
@@ -900,7 +903,7 @@ impl Invoices {
 			patch.name_en.value().map(String::as_str),
 			patch.description.value().map(String::as_str),
 			patch.unit.as_deref(),
-			patch.unit_price,
+			patch.unit_price.value().copied(),
 		)?;
 		self.check_service_prices(patch.prices.as_deref()).await?;
 		let svc = self
@@ -2022,12 +2025,12 @@ impl Invoices {
 		};
 		let ids: Vec<i64> = lines.iter().flatten().filter_map(|l| l.service_id).collect();
 		// The services are the seller's, which need not be the caller's org (a buyer reads it).
-		let service_codes = match store.seller_by_id(invoice.seller_id).await? {
+		let service_refs = match store.seller_by_id(invoice.seller_id).await? {
 			Some(seller) if !ids.is_empty() => store
 				.services_by_ids(seller.org_id, &ids)
 				.await?
 				.into_iter()
-				.filter_map(|s| s.code.map(|c| (s.id, c)))
+				.map(|s| (s.id, (s.uid.as_str().to_owned(), s.code)))
 				.collect(),
 			_ => HashMap::new(),
 		};
@@ -2042,7 +2045,7 @@ impl Invoices {
 			document,
 			nav_state: None,
 			mail_problem: None,
-			service_codes,
+			service_refs,
 			can_storno: Some(can_storno),
 		})
 	}
@@ -2115,7 +2118,7 @@ impl Invoices {
 				document: None,
 				nav_state: r.nav_state,
 				mail_problem: None,
-				service_codes: HashMap::new(),
+				service_refs: HashMap::new(),
 				can_storno: None,
 			})
 			.collect())
@@ -2184,7 +2187,7 @@ impl Invoices {
 			document: None,
 			nav_state: None,
 			mail_problem: None,
-			service_codes: HashMap::new(),
+			service_refs: HashMap::new(),
 			can_storno: None,
 		};
 		Ok(OperatorInvoice { full, buyer_org, nav_filing })
@@ -2605,6 +2608,39 @@ impl Invoices {
 		let seller = self.seller_of_invoice(&invoice).await?;
 		self.require_document_role(ctx, &seller, Role::Admin).await?;
 		issue::seller_open(&seller)?;
+		let line_err = |msg| Error::coded(StatusCode::BAD_REQUEST, "E-INV-LINE", msg);
+		// Priced here, not in the closure: `rewrite` runs it synchronously.
+		let reset_price = if patch.unit_price.is_null() {
+			let store = self.store();
+			let stored = store
+				.invoice_lines(invoice.id)
+				.await?
+				.into_iter()
+				.find(|l| l.line_no == i64::from(line_no))
+				.ok_or(Error::NotFound)?;
+			let Some(id) = stored.service_id else {
+				return Err(line_err("a line without a service has no catalogue price"));
+			};
+			// A pricing hook ran at draft and cannot be re-applied, so hook apps cannot reset;
+			// storing the hook's adjustment per line would lift this.
+			if self.app.extensions.get::<Arc<dyn pricing::PricingHook>>().is_some() {
+				return Err(line_err("a pricing hook prices this line: give it a unit price"));
+			}
+			let svc = store
+				.services_by_ids(seller.org_id, &[id])
+				.await?
+				.into_iter()
+				.next()
+				.ok_or(Error::NotFound)?;
+			let cur = currency::get(store.as_ref(), &invoice.currency).await?;
+			let base = currency::base(&self.app).await?.code;
+			let (conv, may_convert) =
+				draft::org_conversion(store.as_ref(), seller.org_id, &cur, &base).await?;
+			let price = draft::catalogue_price(&svc, &conv, may_convert, invoice.rate_e6)?;
+			Some((id, price))
+		} else {
+			None
+		};
 		self.rewrite(ctx, invoice, None, move |lines| {
 			let index = usize::try_from(line_no)
 				.ok()
@@ -2612,21 +2648,8 @@ impl Invoices {
 				.filter(|n| *n < lines.len())
 				.ok_or(Error::NotFound)?;
 			let line = &mut lines[index];
-			// `LineBody::into_line` refuses this pair on create, so PATCH was the way around it:
-			// an operator's catalogue item at your own price and tax code. Same refusal, same
-			// wording; the checks differ because a stored line carries `service_id`, a body
-			// `serviceCode`.
-			if line.service_id.is_some()
-				&& !line.caller_priced
-				&& (patch.unit_price.is_some()
-					|| patch.vat_code.is_some()
-					|| patch.product.is_some())
-			{
-				return Err(Error::coded(
-					StatusCode::BAD_REQUEST,
-					"E-INV-LINE",
-					draft::CATALOGUE_LINE_MSG,
-				));
+			if line.service_id.is_some() && (patch.vat_code.is_some() || patch.product.is_some()) {
+				return Err(line_err(draft::SERVICE_LINE_MSG));
 			}
 			if let Some(v) = patch.description {
 				line.description = v;
@@ -2634,8 +2657,17 @@ impl Invoices {
 			if let Some(v) = patch.qty {
 				line.qty = v;
 			}
-			if let Some(v) = patch.unit_price {
+			if let Patch::Value(v) = patch.unit_price {
+				line.caller_priced |= line.service_id.is_some() && v != line.unit_price;
 				line.unit_price = v;
+			}
+			if let Some((id, p)) = reset_price {
+				// The line was read before `rewrite`: a concurrent edit may have moved it.
+				if line.service_id != Some(id) {
+					return Err(stale());
+				}
+				line.unit_price = p;
+				line.caller_priced = false;
 			}
 			if let Some(v) = patch.vat_code {
 				line.vat_code = v;
@@ -2913,8 +2945,10 @@ impl Invoices {
 		}
 		self.rewrite(ctx, invoice, Some(&patch), move |lines| {
 			for line in lines.iter_mut() {
-				line.unit_price = reprice
-					.convert(line.unit_price, line.service_id.filter(|_| !line.caller_priced))?;
+				line.unit_price = match line.service_id {
+					Some(id) if line.caller_priced => reprice.convert_own(line.unit_price, id)?,
+					id => reprice.convert(line.unit_price, id)?,
+				};
 				if let Some(Discount::Amount(m)) = line.discount {
 					line.discount = Some(Discount::Amount(reprice.convert(m, None)?));
 				}
@@ -3656,15 +3690,16 @@ impl LineBody {
 	/// by `draft::resolve`; an ad-hoc line must carry its own.
 	pub(crate) fn into_line(self, cur: &Currency) -> ClResult<Line> {
 		let bad = |msg: &'static str| Error::coded(StatusCode::BAD_REQUEST, "E-INV-LINE", msg);
-		// `serviceCode` with `unitPrice`/`vatCode` is refused by `draft::resolve`, the trust
-		// boundary: a copy of the rule here would let `Invoices::draft` bypass it.
+		// `serviceCode` with `vatCode` is refused by `draft::resolve`, the trust boundary (a copy
+		// here would let `Invoices::draft` bypass it); its `unitPrice` overrides the catalogue's.
 		let unit_price = self.unit_price.as_ref().map(|w| catalog::money_in(w, cur)).transpose()?;
 		let discount = discount_of(self.discount_kind, self.discount_value)?;
 		// Blank is not absent: NAV's `lineDescription` is `SimpleText512NotBlankType`, so an
 		// empty string is filed, rejected, and retried eight times, then hourly by
 		// `NAV_SWEEP` forever.
 		let blank = |s: &Option<String>| s.as_ref().is_none_or(|v| v.trim().is_empty());
-		if self.service_code.is_none() {
+		let catalogue = self.service_code.is_some() || self.service_uid.is_some();
+		if !catalogue {
 			if blank(&self.description) || blank(&self.unit) {
 				return Err(bad("an ad-hoc line needs a description and a unit"));
 			}
@@ -3676,21 +3711,19 @@ impl LineBody {
 		}
 		// `vatCode` is optional on the wire for an ad-hoc line and defaults to `STD27`; on a
 		// catalogue line it stays `None`, which is what `resolve` refuses.
-		let vat_code = match &self.service_code {
-			Some(_) => self.vat_code,
-			None => Some(self.vat_code.unwrap_or(VatCode::Std27)),
-		};
+		let vat_code =
+			if catalogue { self.vat_code } else { Some(self.vat_code.unwrap_or(VatCode::Std27)) };
 		Ok(Line {
 			unit_price,
 			discount,
 			vat_code,
 			code: self.service_code,
+			service_uid: self.service_uid,
 			description: self.description.unwrap_or_default(),
 			unit: self.unit.unwrap_or_default(),
 			qty: self.qty,
 			discount_description: self.discount_description,
 			note: self.note,
-			backing_code: None,
 			product: self.product,
 		})
 	}
@@ -3744,8 +3777,9 @@ impl LinePatchBody {
 			)?),
 		};
 		let unit_price = match &self.unit_price {
-			Some(w) => Some(catalog::money_in(w, cur)?),
-			None => None,
+			Patch::Value(w) => Patch::Value(catalog::money_in(w, cur)?),
+			Patch::Null => Patch::Null,
+			Patch::Undefined => Patch::Undefined,
 		};
 		Ok(LinePatch {
 			unit_price,

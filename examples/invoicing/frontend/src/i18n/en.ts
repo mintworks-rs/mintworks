@@ -233,7 +233,7 @@ export const en = {
 
 	'services.title': 'Services',
 	'services.intro':
-		'What you sell. A catalogue line on an invoice takes its price, unit and VAT code from here.',
+		'What you sell. A catalogue line on an invoice takes its unit and VAT code from here; the price is a default the line may override, and may be left blank.',
 	'services.new': 'New service',
 	'services.edit': 'Edit service',
 	'services.saved': 'Service saved.',
@@ -321,6 +321,7 @@ export const en = {
 	'composer.kind.catalogue': 'From the catalogue',
 	'composer.kind.adhoc': 'Ad-hoc',
 	'composer.unitFixed': 'Fixed once the line exists.',
+	'composer.priceDefault': 'Blank takes the catalogue price.',
 	'composer.totals': 'Totals',
 	'composer.total': 'Total',
 	'composer.payable': 'Payable (rounded)',

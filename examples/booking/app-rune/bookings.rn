@@ -28,6 +28,11 @@ pub async fn book(ctx, req) {
 	if !known_service(`${code}`) {
 		return Err(err::validation("unknown service code"));
 	}
+	// Refused here: checkout claims the booking before `draft` would raise `E-INV-PRICE-REQUIRED`.
+	let svc = invoice::service(ctx, `${code}`).await?;
+	if !(svc.unitPrice is Object) {
+		return Err(err::validation("this service has no price"));
+	}
 	let on = `${required(b, "occurredOn")?}`;
 	if !is_iso_date(`${on}`) {
 		return Err(err::validation("occurredOn must be YYYY-MM-DD"));

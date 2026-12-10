@@ -158,7 +158,8 @@ impl SellerView {
 	}
 }
 
-/// A `services` row. `unitPrice` is in the base currency, which is where all master data is priced.
+/// A `services` row. `unitPrice` is in the base currency, which is where all master data is priced;
+/// `null` = no catalogue price, so each line supplies its own.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceView {
@@ -167,7 +168,9 @@ pub struct ServiceView {
 	pub name: String,
 	pub description: Option<String>,
 	pub unit: String,
-	pub unit_price: MoneyWire,
+	pub unit_price: Option<MoneyWire>,
+	/// The base currency every `unitPrice` is in.
+	pub currency: CurrencyCode,
 	pub vat_code: VatCode,
 	pub active: bool,
 	pub created_at: Timestamp,
@@ -212,7 +215,8 @@ impl ServiceView {
 			name: s.name,
 			description: s.description,
 			unit: s.unit,
-			unit_price: s.unit_price.to_wire(&base.code),
+			unit_price: s.unit_price.map(|m| m.to_wire(&base.code)),
+			currency: base.code.clone(),
 			vat_code: s.vat_code,
 			active: s.active,
 			created_at: s.created_at,
@@ -244,12 +248,15 @@ pub fn money_in(wire: &MoneyWire, cur: &Currency) -> ClResult<Money> {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewServiceBody {
+	/// Absent or blank creates a service without a code ([`ServiceDef::code`]).
+	#[serde(default)]
 	pub code: String,
 	pub name: String,
 	#[serde(default)]
 	pub description: Option<String>,
 	pub unit: String,
-	pub unit_price: MoneyWire,
+	#[serde(default)]
+	pub unit_price: Option<MoneyWire>,
 	pub vat_code: VatCode,
 	#[serde(default)]
 	pub name_en: Option<String>,
@@ -262,7 +269,7 @@ pub struct NewServiceBody {
 impl NewServiceBody {
 	fn into_def(self, base: &Currency) -> ClResult<ServiceDef> {
 		Ok(ServiceDef {
-			unit_price: money_in(&self.unit_price, base)?,
+			unit_price: self.unit_price.as_ref().map(|w| money_in(w, base)).transpose()?,
 			code: self.code,
 			name: self.name,
 			description: self.description,
@@ -275,8 +282,9 @@ impl NewServiceBody {
 	}
 }
 
-/// Three-state on `code` and `description`, which are nullable columns; plain `Option` on the
-/// rest, where absent and null mean the same thing because the column is `NOT NULL`.
+/// Three-state on `code`, `description`, `unitPrice` and `nameEn`, which are nullable columns;
+/// plain `Option` on the rest, where absent and null mean the same thing because the column is
+/// `NOT NULL`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServicePatchBody {
@@ -289,7 +297,7 @@ pub struct ServicePatchBody {
 	#[serde(default)]
 	pub unit: Option<String>,
 	#[serde(default)]
-	pub unit_price: Option<MoneyWire>,
+	pub unit_price: Patch<MoneyWire>,
 	#[serde(default)]
 	pub vat_code: Option<VatCode>,
 	#[serde(default)]
@@ -307,8 +315,9 @@ impl ServicePatchBody {
 	fn into_patch(self, base: &Currency) -> ClResult<ServicePatch> {
 		Ok(ServicePatch {
 			unit_price: match &self.unit_price {
-				Some(w) => Some(money_in(w, base)?),
-				None => None,
+				Patch::Undefined => Patch::Undefined,
+				Patch::Null => Patch::Null,
+				Patch::Value(w) => Patch::Value(money_in(w, base)?),
 			},
 			code: self.code,
 			name: self.name,

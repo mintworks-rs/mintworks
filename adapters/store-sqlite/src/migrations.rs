@@ -1134,6 +1134,40 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	// A service may have no catalogue price: `unit_price` loses NOT NULL, so a rebuild.
+	if from < 65 {
+		sqlx::raw_sql(
+			"
+			CREATE TABLE services_new (
+				id		INTEGER NOT NULL PRIMARY KEY,
+				uid		TEXT NOT NULL UNIQUE,
+				org_id		INTEGER NOT NULL REFERENCES orgs(id),
+				code		TEXT,
+				name		TEXT NOT NULL,
+				description	TEXT,
+				unit		TEXT NOT NULL DEFAULT 'db',
+				unit_price	INTEGER,
+				vat_code	TEXT NOT NULL
+						CHECK (vat_code IN ('STD27','RED18','RED05','AAM','TAM','EUFAD37','HO','ATK')),
+				active		INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+				created_at	INTEGER NOT NULL,
+				updated_at	INTEGER NOT NULL,
+				name_en		TEXT,
+				product		INTEGER NOT NULL DEFAULT 0 CHECK (product IN (0,1))
+			);
+			INSERT INTO services_new (id, uid, org_id, code, name, description, unit, unit_price,
+					vat_code, active, created_at, updated_at, name_en, product)
+				SELECT id, uid, org_id, code, name, description, unit, unit_price,
+					vat_code, active, created_at, updated_at, name_en, product FROM services;
+			DROP TABLE services;
+			ALTER TABLE services_new RENAME TO services;
+			CREATE UNIQUE INDEX idx_service_code   ON services(org_id, code);
+			CREATE INDEX        idx_service_active ON services(org_id, active, name);",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
 	Ok(())
 }
 

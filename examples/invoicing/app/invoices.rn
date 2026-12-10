@@ -110,18 +110,24 @@ fn line_patch(b) {
 		None => {}
 	}
 	match b.get("unitPrice") {
+		// `null` returns a catalogue line to its catalogue price.
+		Some(()) => { p.insert("unitPrice", ()); }
 		Some(_) => { p.insert("unitPrice", price(b)?); }
 		None => {}
 	}
 	Ok(p)
 }
 
-/// A catalogue line carries `serviceCode` and takes its price, unit, description and VAT code
-/// from the `services` row; giving it a `unitPrice` as well is refused. An ad-hoc line needs
-/// `description`, `unit`, `unitPrice` and `vatCode`.
+/// A catalogue line carries `serviceCode` or `serviceUid` and takes its unit, description and VAT code from the
+/// `services` row (a `vatCode` is dropped); a `unitPrice` overrides its catalogue price, which
+/// a priceless service requires. An ad-hoc line needs `description`, `unit`, `unitPrice` and
+/// `vatCode`.
 fn to_line(l) {
 	let line = #{ qty: qty(required(l, "qty")?)? };
-	copy_present(line, l, ["serviceCode", "description", "unit", "vatCode"]);
+	copy_present(line, l, ["serviceCode", "serviceUid", "description", "unit"]);
+	if l.get("serviceCode").is_none() && l.get("serviceUid").is_none() {
+		copy_present(line, l, ["vatCode"]);
+	}
 	match l.get("unitPrice") {
 		Some(_) => { line.insert("unitPrice", price(l)?); }
 		None => {}

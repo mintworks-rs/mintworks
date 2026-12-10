@@ -1186,6 +1186,7 @@ async fn a_storno_files_no_discount_rate_that_contradicts_its_discount_value() {
 					billing_party: Party::OrgDefault,
 					lines: vec![Line {
 						code: None,
+						service_uid: None,
 						description: "Tanacsadas".into(),
 						unit: "ora".into(),
 						qty: Qty(1_000_000),
@@ -1194,7 +1195,6 @@ async fn a_storno_files_no_discount_rate_that_contradicts_its_discount_value() {
 						discount: Some(Discount::Percent(1000)),
 						discount_description: None,
 						note: None,
-						backing_code: None,
 						product: None,
 					}],
 					discount: invoice_discount,

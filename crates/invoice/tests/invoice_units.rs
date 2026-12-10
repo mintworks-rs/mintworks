@@ -322,6 +322,7 @@ async fn a_currency_change_prices_on_the_fulfilment_date() {
 				billing_party: Party::OrgDefault,
 				lines: vec![Line {
 					code: None,
+					service_uid: None,
 					description: "Tanacsadas".into(),
 					unit: "ora".into(),
 					qty: Qty(1_000_000),
@@ -330,7 +331,6 @@ async fn a_currency_change_prices_on_the_fulfilment_date() {
 					discount: None,
 					discount_description: None,
 					note: None,
-					backing_code: None,
 					product: None,
 				}],
 				discount: None,
@@ -403,6 +403,7 @@ async fn issuing_keeps_the_rate_the_lines_were_priced_at() {
 				billing_party: Party::OrgDefault,
 				lines: vec![Line {
 					code: None,
+					service_uid: None,
 					description: "Tanacsadas".into(),
 					unit: "ora".into(),
 					qty: Qty(1_000_000),
@@ -411,7 +412,6 @@ async fn issuing_keeps_the_rate_the_lines_were_priced_at() {
 					discount: None,
 					discount_description: None,
 					note: None,
-					backing_code: None,
 					product: None,
 				}],
 				discount: None,
@@ -462,6 +462,7 @@ async fn a_draft_past_the_line_cap_is_refused() {
 		(0..n)
 			.map(|i| Line {
 				code: None,
+				service_uid: None,
 				description: format!("Tanacsadas {i}"),
 				unit: "ora".into(),
 				qty: Qty(1_000_000),
@@ -470,7 +471,6 @@ async fn a_draft_past_the_line_cap_is_refused() {
 				discount: None,
 				discount_description: None,
 				note: None,
-				backing_code: None,
 				product: None,
 			})
 			.collect::<Vec<_>>()
@@ -565,12 +565,9 @@ async fn a_group_tax_number_with_an_unfilable_vat_code_is_refused() {
 	assert_eq!(ok.group_tax_no.as_deref(), Some("123456781012"));
 }
 
-/// `draft::resolve` discards a catalogue line's price and tax code, and `Line` used to carry
-/// `Money::ZERO`/`Std27` sentinels that were indistinguishable from a caller's assertion — so
-/// the router refused the combination and `Invoices::draft`, the actual trust boundary,
-/// billed at the catalogue price with no diagnostic.
+/// A catalogue line's tax code is the service's: `Invoices::draft` refuses a caller's.
 #[tokio::test]
-async fn a_catalogue_line_cannot_assert_its_own_price_or_tax() {
+async fn a_catalogue_line_cannot_assert_its_own_tax() {
 	let (db, sql) = fresh("catalogue-line-assert").await;
 	let app = app_for(&db, &sql).await;
 	let ctx = Ctx::system("test").with_org(1);
@@ -588,22 +585,20 @@ async fn a_catalogue_line_cannot_assert_its_own_price_or_tax() {
 		notes: None,
 		..NewDraft::default()
 	};
-	for req in [
-		with(Some(Money(100)), None),
-		with(None, Some(VatCode::Aam)),
-		with(Some(Money(100)), Some(VatCode::Aam)),
-	] {
+	for req in [with(None, Some(VatCode::Aam)), with(Some(Money(100)), Some(VatCode::Aam))] {
 		let err = invoices.draft(&ctx, &req).await.unwrap_err();
 		assert_eq!(err.parts().1, "E-INV-LINE");
 	}
-	// Unset still resolves — the refusal is about the assertion, not about catalogue lines.
-	// No `services` row exists, so this gets as far as the lookup and no further.
-	let err = invoices.draft(&ctx, &with(None, None)).await.unwrap_err();
-	assert_eq!(err.parts().1, "E-CORE-NOTFOUND");
+	// Unset still resolves, and a price alone is a default override, not refused: no `services`
+	// row exists, so both get as far as the lookup and no further.
+	for req in [with(None, None), with(Some(Money(100)), None)] {
+		let err = invoices.draft(&ctx, &req).await.unwrap_err();
+		assert_eq!(err.parts().1, "E-CORE-NOTFOUND");
+	}
 }
 
 /// `product` is a snapshot: a catalogue line takes the service's flag, an ad-hoc line keeps
-/// its own, and a catalogue line asserting it is refused like a price or a tax code.
+/// its own, and a catalogue line asserting it is refused like a tax code.
 #[tokio::test]
 async fn a_goods_flag_is_snapshotted_onto_lines_and_refused_on_catalogue_lines() {
 	let (db, sql) = fresh("goods-flag").await;
@@ -616,7 +611,7 @@ async fn a_goods_flag_is_snapshotted_onto_lines_and_refused_on_catalogue_lines()
 		name: "Kutyu".to_owned(),
 		description: None,
 		unit: "db".to_owned(),
-		unit_price: Money(100_000),
+		unit_price: Some(Money(100_000)),
 		vat_code: VatCode::Std27,
 		name_en: None,
 		prices: None,
@@ -648,6 +643,57 @@ async fn a_goods_flag_is_snapshotted_onto_lines_and_refused_on_catalogue_lines()
 		.await
 		.unwrap_err();
 	assert_eq!(err.parts().1, "E-INV-LINE");
+}
+
+/// A line can name its service by uid, which a service created without a code still has.
+/// Naming it by code and uid at once is refused; a malformed uid is a 404 like an unknown one.
+#[tokio::test]
+async fn a_line_resolves_a_codeless_service_by_uid() {
+	let (db, sql) = fresh("line-by-uid").await;
+	let app = app_for(&db, &sql).await;
+	let ctx = Ctx::system("test").with_org(1);
+	let invoices = Invoices::from_app(&app).unwrap();
+
+	let def = ServiceDef {
+		code: String::new(),
+		name: "Kód nélkül".to_owned(),
+		description: None,
+		unit: "db".to_owned(),
+		unit_price: Some(Money(100_000)),
+		vat_code: VatCode::Std27,
+		name_en: None,
+		prices: None,
+		product: None,
+	};
+	let svc = invoices.create_service(&ctx, &def).await.unwrap();
+	assert_eq!(svc.code, None);
+	// A blank code is no code, so a second one does not collide.
+	invoices.create_service(&ctx, &def).await.unwrap();
+
+	let by_uid = |uid: &str| Line {
+		code: None,
+		service_uid: Some(uid.to_owned()),
+		..Line::code("", Qty(1_000_000))
+	};
+	let draft = invoices
+		.draft(&ctx, &NewDraft { lines: vec![by_uid(svc.uid.as_str())], ..one_line_draft() })
+		.await
+		.unwrap();
+	let lines = sql.invoice_lines(draft.id).await.unwrap();
+	assert_eq!((lines[0].service_id, lines[0].description.as_str()), (Some(svc.id), "Kód nélkül"));
+
+	let both = Line { code: Some("HOUR".to_owned()), ..by_uid(svc.uid.as_str()) };
+	let err = invoices
+		.draft(&ctx, &NewDraft { lines: vec![both], ..one_line_draft() })
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-INV-LINE");
+
+	let err = invoices
+		.draft(&ctx, &NewDraft { lines: vec![by_uid("nope")], ..one_line_draft() })
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-CORE-NOTFOUND");
 }
 
 /// `vies_checks` is keyed by EU VAT id and upserted on every refresh, so it cannot be the
@@ -1108,7 +1154,7 @@ async fn a_service_price_past_the_envelope_is_refused_not_stored() {
 		name: "Elofizetes".to_owned(),
 		description: None,
 		unit: "ho".to_owned(),
-		unit_price: Money(mintworks_core::money::MAX_MINOR + 1),
+		unit_price: Some(Money(mintworks_core::money::MAX_MINOR + 1)),
 		vat_code: VatCode::Std27,
 		name_en: None,
 		prices: None,
@@ -1189,7 +1235,7 @@ async fn every_list_is_clamped_to_the_page_ceiling() {
 				name: "Elofizetes".to_owned(),
 				description: None,
 				unit: "ho".to_owned(),
-				unit_price: Money(100_000),
+				unit_price: Some(Money(100_000)),
 				vat_code: VatCode::Std27,
 				name_en: None,
 				prices: None,
@@ -1817,7 +1863,7 @@ fn a_blank_name_en_falls_back_to_name() {
 		name: "Ora".to_owned(),
 		description: None,
 		unit: "ora".to_owned(),
-		unit_price: Money(100),
+		unit_price: Some(Money(100)),
 		vat_code: VatCode::Std27,
 		active: true,
 		created_at: Timestamp(0),
@@ -1845,7 +1891,7 @@ fn a_hu_en_join_past_the_description_limit_keeps_the_hungarian_name() {
 		name: name.to_owned(),
 		description: None,
 		unit: "ora".to_owned(),
-		unit_price: Money(100),
+		unit_price: Some(Money(100)),
 		vat_code: VatCode::Std27,
 		active: true,
 		created_at: Timestamp(0),

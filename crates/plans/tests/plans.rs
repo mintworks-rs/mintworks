@@ -127,7 +127,7 @@ async fn setup(db: &TmpDb) -> (App, SqliteStore) {
 		 VALUES (1, 'prt_01JCZ5X8K9N7QW3M6R2T4V8Y0B', 1, 'C', 'Vevo Zrt.', 'HU', '87654321242',
 		  '1052', 'Budapest', 'Deak ter 2.', 'vevo@e.st', 1, 0, 0)",
 		"INSERT INTO services (uid, org_id, code, name, unit, unit_price, vat_code, created_at,
-		 updated_at) VALUES ('svc_t', 1, 'CREDITS', 'Kredit csomag', 'db', 0, 'STD27', 0, 0)",
+		 updated_at) VALUES ('svc_01JCZ5X8K9N7QW3M6R2T4V8Y0S', 1, 'CREDITS', 'Kredit csomag', 'db', 0, 'STD27', 0, 0)",
 		"INSERT INTO currencies (code, price_round_step, mode, fee_bp, enabled)
 		 VALUES ('EUR', 1, 'OFFICIAL', 0, 1) ON CONFLICT (code) DO UPDATE SET price_round_step = excluded.price_round_step, mode = excluded.mode, fee_bp = excluded.fee_bp, enabled = excluded.enabled",
 	] {
@@ -344,7 +344,7 @@ async fn an_offer_in_a_disabled_currency_fails_the_reconcile() {
 	let (_, store) = setup(&db).await;
 	sqlx::query(
 		"INSERT INTO services (uid, org_id, code, name, unit, unit_price, vat_code, created_at,
-		 updated_at) VALUES ('svc_root', 0, 'CREDITS', 'Kredit', 'db', 0, 'STD27', 0, 0)",
+		 updated_at) VALUES ('svc_01JCZ5X8K9N7QW3M6R2T4V8Y0R', 0, 'CREDITS', 'Kredit', 'db', 0, 'STD27', 0, 0)",
 	)
 	.execute(store.write_pool())
 	.await

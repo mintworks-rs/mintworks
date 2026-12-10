@@ -511,6 +511,13 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	if from < 37 {
+		// A service may have no catalogue price: each line supplies its own.
+		sqlx::raw_sql("ALTER TABLE services ALTER COLUMN unit_price DROP NOT NULL;")
+			.execute(&mut *conn)
+			.await
+			.db()?;
+	}
 	Ok(())
 }
 

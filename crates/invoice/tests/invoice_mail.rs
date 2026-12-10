@@ -102,6 +102,7 @@ impl Fx {
 					billing_party: Party::OrgDefault,
 					lines: vec![Line {
 						code: None,
+						service_uid: None,
 						description: "Tanacsadas".into(),
 						unit: "ora".into(),
 						qty: Qty(1_000_000),
@@ -110,7 +111,6 @@ impl Fx {
 						discount: None,
 						discount_description: None,
 						note: None,
-						backing_code: None,
 						product: None,
 					}],
 					..NewDraft::default()

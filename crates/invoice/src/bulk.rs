@@ -264,9 +264,10 @@ fn party_fields(raw: &Value) -> Result<PartyPatch, String> {
 
 // ------------------------------------------------------------ services
 
-/// A duplicate is the same `code`. A new row needs `name`, `unit`, `unitPrice` and `vatCode`;
-/// an update patches only the fields the row carries, of `name`, `description`, `unit`,
-/// `unitPrice` and `vatCode`. `currency` defaults to the base currency and must be it.
+/// A duplicate is the same `code`. A new row needs `name`, `unit` and `vatCode`, and one without
+/// `unitPrice` is created priceless with a `warning`; an update patches only the fields the row
+/// carries, of `name`, `description`, `unit`, `unitPrice` and `vatCode`. `currency` defaults to
+/// the base currency and must be it.
 pub(crate) async fn services(inv: &Invoices, ctx: &Ctx, v: &Value) -> ClResult<Value> {
 	let b = body(v)?;
 	if b.dot.is_none() {
@@ -333,7 +334,7 @@ async fn service_row(
 				name: s.name,
 				description: s.description.map_or(Patch::Undefined, Patch::Value),
 				unit: s.unit,
-				unit_price: s.unit_price,
+				unit_price: s.unit_price.map_or(Patch::Undefined, Patch::Value),
 				vat_code: s.vat_code,
 				..ServicePatch::default()
 			};
@@ -344,22 +345,20 @@ async fn service_row(
 			}
 		}
 		None => {
-			let (name, unit, unit_price, vat_code) =
-				match (s.name, s.unit, s.unit_price, s.vat_code) {
-					(Some(name), Some(unit), Some(price), Some(vat)) => (name, unit, price, vat),
-					(name, unit, price, _) => {
-						let missing = if name.is_none() {
-							"name"
-						} else if unit.is_none() {
-							"unit"
-						} else if price.is_none() {
-							"unitPrice"
-						} else {
-							"vatCode"
-						};
-						return error(i, format!("{missing} is required for a new item"));
-					}
-				};
+			let (name, unit, vat_code) = match (s.name, s.unit, s.vat_code) {
+				(Some(name), Some(unit), Some(vat)) => (name, unit, vat),
+				(name, unit, _) => {
+					let missing = if name.is_none() {
+						"name"
+					} else if unit.is_none() {
+						"unit"
+					} else {
+						"vatCode"
+					};
+					return error(i, format!("{missing} is required for a new item"));
+				}
+			};
+			let priceless = s.unit_price.is_none();
 			let mut uid = None;
 			if !b.dry {
 				let def = ServiceDef {
@@ -367,7 +366,7 @@ async fn service_row(
 					name,
 					description: s.description,
 					unit,
-					unit_price,
+					unit_price: s.unit_price,
 					vat_code,
 					name_en: None,
 					product: Some(false),
@@ -379,7 +378,11 @@ async fn service_row(
 				}
 			}
 			seen.insert(s.code, uid.clone());
-			done(i, "create", uid.as_deref())
+			let mut row = done(i, "create", uid.as_deref());
+			if priceless {
+				row["warning"] = "no unitPrice: the item has no catalogue price".into();
+			}
+			row
 		}
 	}
 }

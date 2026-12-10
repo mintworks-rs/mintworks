@@ -151,8 +151,8 @@ pub async fn discard(ctx, req) {
 }
 
 /// A catalogue line: `draft::resolve` fills description, unit, price and VAT from the `services`
-/// row and rejects a coded line that carries its own price. The booking's date and free text
-/// compose into `note`, the one field `resolve` never overwrites.
+/// row; this line carries no price of its own, so the customer cannot set one. The booking's
+/// date and free text compose into `note`, the one field `resolve` never overwrites.
 fn line_for(b) {
 	Ok(#{
 		serviceCode: `${b.serviceCode}`,

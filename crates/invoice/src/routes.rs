@@ -143,15 +143,29 @@ pub struct LineView {
 	pub gross: MoneyWire,
 	pub note: Option<String>,
 	pub product: bool,
+	/// A catalogue line whose price is the seller's override, not the catalogue's.
+	pub caller_priced: bool,
+	/// A catalogue line (it has a service, coded or not); `false` is an ad-hoc line.
+	pub has_service: bool,
 	/// The catalogue service's code; absent on a free-text line or a service without one.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub service_code: Option<String>,
+	/// The catalogue service's uid; absent on a free-text line.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub service_uid: Option<String>,
 }
 
 impl LineView {
-	fn of(l: InvoiceLine, cur: &CurrencyCode, codes: &HashMap<i64, String>) -> Self {
+	fn of(
+		l: InvoiceLine,
+		cur: &CurrencyCode,
+		refs: &HashMap<i64, (String, Option<String>)>,
+	) -> Self {
+		let svc = l.service_id.and_then(|id| refs.get(&id));
 		Self {
-			service_code: l.service_id.and_then(|id| codes.get(&id).cloned()),
+			service_code: svc.and_then(|(_, code)| code.clone()),
+			service_uid: svc.map(|(uid, _)| uid.clone()),
+			has_service: l.service_id.is_some(),
 			line_no: l.line_no,
 			description: l.description,
 			unit: l.unit,
@@ -168,6 +182,7 @@ impl LineView {
 			gross: l.gross.to_wire(cur),
 			note: l.note,
 			product: l.product,
+			caller_priced: l.caller_priced,
 		}
 	}
 }
@@ -310,7 +325,7 @@ impl InvoiceView {
 			document,
 			nav_state,
 			mail_problem,
-			service_codes,
+			service_refs,
 			can_storno,
 		} = full;
 		let cur = i.currency.clone();
@@ -367,7 +382,7 @@ impl InvoiceView {
 			buyer,
 			lines: lines.map(|ls| {
 				let mut views: Vec<LineView> =
-					ls.into_iter().map(|l| LineView::of(l, &cur, &service_codes)).collect();
+					ls.into_iter().map(|l| LineView::of(l, &cur, &service_refs)).collect();
 				// `draft.rs` stores each draft line's *product* code so a buyer change can
 				// re-derive the verdict — but `vatCode` is the join key to `vatSummary`.
 				// `Verdict::Override` collapses every line onto one code, which is exactly the
@@ -394,14 +409,15 @@ impl InvoiceView {
 
 /// One line of a draft.
 ///
-/// `serviceCode` and not `serviceUid`: a catalogue line is resolved through `services.code`,
-/// which is the identity `sync_services` upserts on, and no store method resolves a line by
-/// service uid.
+/// A catalogue line names its service by `serviceCode` (the identity `sync_services` upserts
+/// on) or by `serviceUid` (which a service without a code still has), never both.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineBody {
 	#[serde(default)]
 	pub service_code: Option<String>,
+	#[serde(default)]
+	pub service_uid: Option<String>,
 	#[serde(default)]
 	pub description: Option<String>,
 	#[serde(default)]
@@ -503,7 +519,7 @@ pub struct LinePatchBody {
 	#[serde(default)]
 	pub qty: Option<Qty>,
 	#[serde(default)]
-	pub unit_price: Option<MoneyWire>,
+	pub unit_price: Patch<MoneyWire>,
 	#[serde(default)]
 	pub vat_code: Option<VatCode>,
 	#[serde(default)]
@@ -1382,6 +1398,16 @@ mod tests {
 		.unwrap();
 		assert_eq!(asserted.unit_price, Some(Money(100)));
 		assert_eq!(asserted.vat_code, Some(VatCode::Aam));
+	}
+
+	/// A uid line is a catalogue line like a coded one: no description, unit or price needed.
+	/// Both set is refused later, by `draft::resolve` (see `invoice_units.rs`).
+	#[test]
+	fn a_uid_line_is_a_catalogue_line() {
+		let ok = body(serde_json::json!({ "qty": "1", "serviceUid": "svc_X" })).unwrap();
+		assert_eq!(ok.service_uid.as_deref(), Some("svc_X"));
+		assert!(ok.is_catalogue());
+		assert_eq!(ok.vat_code, None);
 	}
 }
 

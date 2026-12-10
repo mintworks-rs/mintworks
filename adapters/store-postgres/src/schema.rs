@@ -18,7 +18,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`]. Independent of the SQLite adapter's numbering: no PostgreSQL
 /// database was ever upgraded from those versions.
-pub const VERSION: i64 = 36;
+pub const VERSION: i64 = 37;
 
 /// The oldest version this build upgrades from.
 pub const OLDEST_UPGRADABLE: i64 = 1;
@@ -548,7 +548,7 @@ CREATE TABLE services (
 	name		TEXT NOT NULL,
 	description	TEXT,
 	unit		TEXT NOT NULL DEFAULT 'db',	-- NAV unitOfMeasure=OWN + unitOfMeasureOwn
-	unit_price	BIGINT NOT NULL,		-- Money, base-currency minor units
+	unit_price	BIGINT,			-- Money, base-currency minor units; NULL = no catalogue price
 	vat_code	TEXT NOT NULL
 			CHECK (vat_code IN ('STD27','RED18','RED05','AAM','TAM','EUFAD37','HO','ATK')),
 	active		BOOLEAN NOT NULL DEFAULT TRUE,
@@ -711,7 +711,7 @@ CREATE TABLE invoice_lines (
 	invoice_id		BIGINT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
 	line_no			BIGINT NOT NULL,		-- 1-based; NAV lineNumber
 	service_id		BIGINT REFERENCES services(id) ON DELETE SET NULL,
-	-- A backed ad-hoc line: `service_id` names its service, the price and VAT code are the caller's.
+	-- The line's own price: a currency change converts it rather than repricing from `services`.
 	caller_priced		BOOLEAN NOT NULL DEFAULT FALSE,
 	description		TEXT NOT NULL,
 	unit			TEXT NOT NULL,

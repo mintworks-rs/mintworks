@@ -46,6 +46,55 @@ pub async fn services_crud() {
 	assert_eq!(missing.status, 404);
 }
 
+/// A catalogue price is optional: `update_service` with `unitPrice: ()` clears it, and
+/// `sync_services` without one keeps the stored price.
+#[test]
+pub async fn a_service_price_is_optional_through_the_bindings() {
+	let s = seller_session().await?;
+	let ctx = sys::in_org(test::system().await?, `${s.orgUid}`).await?;
+	let free = invoice::create_service(ctx, #{
+		code: "FREE", name: "Ingyen", unit: "db", vatCode: "STD27",
+	}).await?;
+	assert_eq!(free.unitPrice, ());
+
+	let cleared = invoice::update_service(ctx, "RENTAL", #{ unitPrice: () }).await?;
+	assert_eq!(cleared.unitPrice, ());
+
+	invoice::sync_services(ctx, [#{
+		code: "ONSITE", name: "Helyszíni kiszállás", unit: "nap", vatCode: "STD27",
+	}]).await?;
+	assert_eq!(invoice::service(ctx, "ONSITE").await?.unitPrice.amount, "85000.00");
+}
+
+/// A catalogue line's `unitPrice` bills as given, on a priceless and on a priced service alike.
+#[test]
+pub async fn a_catalogue_line_bills_its_own_unit_price() {
+	let s = seller_session().await?;
+	let p = new_partner(`${s.token}`).await?;
+	let ctx = sys::in_org(test::system().await?, `${s.orgUid}`).await?;
+	invoice::create_service(ctx, #{
+		code: "FREE", name: "Ingyen", unit: "db", vatCode: "STD27",
+	}).await?;
+	let unit_price = #{ amount: "500.00", currency: "HUF" };
+	let draft = test::request("POST", "/api/app/invoices", Some(`${s.token}`), #{
+		partyUid: p.body.uid,
+		lines: [
+			#{ serviceCode: "FREE", qty: "1", unitPrice: unit_price },
+			#{ serviceCode: "RENTAL", qty: "1", unitPrice: unit_price },
+		],
+	}).await?;
+	assert_eq!(draft.status, 201);
+	assert_eq!(draft.body.lines[0].unitPrice.amount, "500.00");
+	assert_eq!(draft.body.lines[1].unitPrice.amount, "500.00");
+	assert_eq!(draft.body.lines[1].callerPriced, true);
+
+	let reset = test::request("PATCH", `/api/app/invoices/${draft.body.uid}/lines/2`,
+		Some(`${s.token}`), #{ unitPrice: () }).await?;
+	assert_eq!(reset.status, 200);
+	assert_eq!(reset.body.lines[1].callerPriced, false);
+	assert!(reset.body.lines[1].unitPrice.amount != "500.00");
+}
+
 #[test]
 pub async fn partners_crud() {
 	let s = test::session()?;
@@ -95,6 +144,22 @@ pub async fn draft_add_line_issue_storno() {
 	assert_eq!(stornoed.status, 201);
 }
 
+/// The composer names a service by uid, so a service without a code is still pickable.
+#[test]
+pub async fn a_line_names_its_service_by_uid() {
+	let s = seller_session().await?;
+	let p = new_partner(`${s.token}`).await?;
+	let ctx = sys::in_org(test::system().await?, `${s.orgUid}`).await?;
+	let svc = invoice::service(ctx, "RENTAL").await?;
+	let draft = test::request("POST", "/api/app/invoices", Some(`${s.token}`), #{
+		partyUid: p.body.uid,
+		lines: [#{ serviceUid: svc.uid, qty: "1" }],
+	}).await?;
+	assert_eq!(draft.status, 201);
+	assert_eq!(draft.body.lines[0].unitPrice.amount, svc.unitPrice.amount);
+	assert_eq!(draft.body.lines[0].callerPriced, false);
+}
+
 #[test]
 pub async fn quick_invoice_drafts_and_issues() {
 	let s = seller_session().await?;
@@ -124,8 +189,8 @@ pub async fn another_orgs_invoice_is_not_found() {
 }
 
 /// `lineNo` arrives from the path as a string and has to reach the binding as an integer.
-/// A catalogue line refuses `unitPrice` and `vatCode` in a patch the same way it refuses them
-/// on create (`E-INV-LINE`), so this one edits what a catalogue line may carry.
+/// A catalogue line refuses `vatCode` in a patch the same way it refuses it on create
+/// (`E-INV-LINE`), so this one edits what a catalogue line may carry.
 #[test]
 pub async fn a_draft_line_is_editable_and_removable() {
 	let s = seller_session().await?;

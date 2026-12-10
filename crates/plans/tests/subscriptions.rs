@@ -157,7 +157,7 @@ async fn setup_with(
 		 VALUES (1, 'prt_01JCZ5X8K9N7QW3M6R2T4V8Y0B', 1, 'C', 'Vevo Zrt.', 'HU', '87654321242',
 		  '1052', 'Budapest', 'Deak ter 2.', 'vevo@e.st', 1, 0, 0)",
 		"INSERT INTO services (uid, org_id, code, name, unit, unit_price, vat_code, created_at,
-		 updated_at) VALUES ('svc_t', 1, 'CREDITS', 'Kredit csomag', 'db', 0, 'STD27', 0, 0)",
+		 updated_at) VALUES ('svc_01JCZ5X8K9N7QW3M6R2T4V8Y0S', 1, 'CREDITS', 'Kredit csomag', 'db', 0, 'STD27', 0, 0)",
 	] {
 		sqlx::query(sql).execute(store.write_pool()).await.unwrap();
 	}
@@ -728,7 +728,14 @@ async fn seats_go_up_now_and_down_at_the_boundary() {
 
 	let q = plans.quote(&ctx(), &change_req("basic", 3, &s)).await.unwrap();
 	assert_eq!((q.effective, q.net.amount.as_str()), ("now", "5000.00"));
-	checkout_transfer(&plans, q.quote_token).await.unwrap();
+	let out = checkout_transfer(&plans, q.quote_token).await.unwrap();
+	// One line of the prorated amount, not seats × it.
+	let inv = store.invoice_by_uid(None, &out.invoice_uid.unwrap()).await.unwrap().unwrap();
+	let lines = store.invoice_lines(inv.id).await.unwrap();
+	assert_eq!(lines.len(), 1);
+	assert_eq!((lines[0].qty, lines[0].unit_price), (Qty(1_000_000), Money(500_000)));
+	assert_eq!(lines[0].net, Money(500_000));
+	assert!(lines[0].note.as_deref().is_some_and(|n| n.starts_with("×3, ")), "{:?}", lines[0].note);
 	let s = sub(&store, &s.uid).await;
 	assert_eq!(s.qty, 3);
 

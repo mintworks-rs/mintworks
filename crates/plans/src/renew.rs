@@ -493,7 +493,7 @@ async fn renewal_invoice(
 	let sys = Ctx::system("plans").with_org(sub.org_id);
 	let service = quote::service_of(plans, &sys, offer).await?;
 	let line =
-		quote::invoice_line(&quote::offer_line(&service, qty, price, coupon), service.code.clone());
+		quote::invoice_line(service.uid.as_str(), &quote::offer_line(&service, qty, price, coupon));
 	let base = period_ref(&sub.uid, start);
 	let store = invoice_store(&plans.app)?;
 	let mut request_id = base.clone();

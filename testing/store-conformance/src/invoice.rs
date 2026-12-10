@@ -1937,7 +1937,7 @@ where
 			name: name.into(),
 			description: None,
 			unit: "db".into(),
-			unit_price: Money(100),
+			unit_price: Some(Money(100)),
 			vat_code: VatCode::Std27,
 			name_en: None,
 			prices: None,
@@ -3601,6 +3601,51 @@ where
 	assert!(store.open_receivables(ORG, &[]).await.unwrap().is_empty());
 }
 
+/// `services.unit_price` is nullable: create stores `None`, a patch sets, keeps or clears it,
+/// and `sync_services` without one keeps the stored price.
+pub async fn a_service_price_is_optional<H: Harness>()
+where
+	H::Store: InvoiceStore,
+{
+	use mintworks_invoice::store::{ServiceDef, ServicePatch};
+	let h = fresh!(H, "invoice-service-optional-price");
+	setup(&h).await;
+	let store = h.store();
+
+	let def = ServiceDef {
+		code: "FREE".into(),
+		name: "Termek".into(),
+		description: None,
+		unit: "db".into(),
+		unit_price: None,
+		vat_code: VatCode::Std27,
+		name_en: None,
+		prices: None,
+		product: Some(false),
+	};
+	let svc = store.create_service(ORG, &def).await.unwrap();
+	assert_eq!(svc.unit_price, None);
+	let read = async || store.service_by_code(ORG, "FREE").await.unwrap().unwrap().unit_price;
+	assert_eq!(read().await, None);
+
+	let patch = async |unit_price| {
+		let p = ServicePatch { unit_price, ..Default::default() };
+		store.update_service(ORG, &svc.uid, &p).await.unwrap().unwrap().unit_price
+	};
+	assert_eq!(patch(Patch::Value(Money(5_000))).await, Some(Money(5_000)));
+	assert_eq!(patch(Patch::Undefined).await, Some(Money(5_000)), "absent leaves it");
+	assert_eq!(read().await, Some(Money(5_000)));
+	assert_eq!(patch(Patch::Null).await, None, "null clears it");
+	assert_eq!(read().await, None);
+
+	store
+		.sync_services(ORG, &[ServiceDef { unit_price: Some(Money(7_000)), ..def.clone() }])
+		.await
+		.unwrap();
+	store.sync_services(ORG, std::slice::from_ref(&def)).await.unwrap();
+	assert_eq!(read().await, Some(Money(7_000)), "sync keeps a price it is not given");
+}
+
 pub async fn service_prices_and_name_en_round_trip<H: Harness>()
 where
 	H::Store: InvoiceStore,
@@ -3625,7 +3670,7 @@ where
 		name: "Óra".into(),
 		description: None,
 		unit: "ora".into(),
-		unit_price: Money(1_000_000),
+		unit_price: Some(Money(1_000_000)),
 		vat_code: VatCode::Std27,
 		name_en: Some("Hour".into()),
 		prices: Some(vec![at("USD", 3_300), at("EUR", 3_000)]),

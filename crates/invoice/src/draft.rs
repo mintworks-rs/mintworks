@@ -15,7 +15,7 @@ use mintworks_core::prelude::*;
 use mintworks_core::store::CoreStore;
 
 use crate::currency::{self, Currency};
-use crate::ids::PartyId;
+use crate::ids::{PartyId, ServiceId};
 use crate::money::{Discount, DraftLine};
 use crate::store::{
 	self, InvoiceLine, InvoiceStore, InvoiceVatGroup, NewInvoiceLine, PaymentMethod, Service,
@@ -23,13 +23,10 @@ use crate::store::{
 use crate::taxrule::Verdict;
 use crate::vat::{self, VatCode};
 
-/// The one `E-INV-LINE` message the two guards for this rule give: a catalogue line takes its
-/// price and tax code from the `services` row, so carrying either is an error rather than an
-/// override. [`resolve`] owns the rule for a new line — the router used to hold a copy, and
-/// `Invoices::draft` bypassed it — while [`crate::service_api::Invoices::edit_line`] tests a
-/// *stored* line's `service_id`, a different shape that cannot share the check.
-pub(crate) const CATALOGUE_LINE_MSG: &str =
-	"a catalogue line takes its price and vat code from the service";
+/// The `E-INV-LINE` message for a `vatCode`/`product` on a line with a service: both come from
+/// the `services` row, while a price is an override.
+pub(crate) const SERVICE_LINE_MSG: &str =
+	"a line with a service takes its vat code and product from it";
 
 /// Which billing party an invoice is for.
 #[derive(Clone, Debug, Default)]
@@ -40,30 +37,30 @@ pub enum Party {
 	Uid(PartyId),
 }
 
-/// One line as a caller names it, before the `services` row is read.
+/// One line as a caller names it, before the `services` row is read. There are two kinds:
 ///
-/// `code` set is a catalogue line: description, unit, price and default VAT code come from the
-/// `services` row and the price is converted into the invoice currency. `code` unset is ad hoc —
-/// the consumer owns what the line costs and why.
+/// - A **catalogue line** (`code` or `service_uid` set, never both) names a service: description, unit, VAT code and product
+///   come from the `services` row; the price comes from the catalogue unless the seller
+///   overrides it with `unit_price` (stored `caller_priced` when it differs from the catalogue).
+///   The document gate is the only gate: a ctx that may draft may price.
+/// - An **ad-hoc line** (neither set) has no service at all: the consumer owns its text, unit,
+///   price, VAT code and product.
 #[derive(Clone, Debug)]
 pub struct Line {
 	pub code: Option<String>,
+	/// The service's `svc_` uid: the same catalogue line as `code`, for a service without one.
+	pub service_uid: Option<String>,
 	pub description: String,
 	pub unit: String,
 	pub qty: Qty,
-	/// `None` means "unset", which is the only thing a catalogue line may say. They used to
-	/// be `Money::ZERO`/`Std27` sentinels, indistinguishable from a caller's assertion, so
-	/// [`resolve`] could only discard a catalogue line's price silently.
+	/// `None` means "unset": a catalogue line then takes the `services` price; `Some` on one is
+	/// an override in the invoice currency, stored `caller_priced` when it differs from the catalogue.
 	pub unit_price: Option<Money>,
 	pub vat_code: Option<VatCode>,
 	pub discount: Option<Discount>,
 	pub discount_description: Option<String>,
 	/// Caller free text. [`resolve`] overwrites a catalogue line's description, never this.
 	pub note: Option<String>,
-	/// An ad-hoc line's backing `services.code`: stored as its `service_id` (so the line view
-	/// shows `serviceCode`), while text, unit, price and VAT stay the caller's. Refused on a
-	/// catalogue line; an unknown code is 404.
-	pub backing_code: Option<String>,
 	/// An ad-hoc line's goods flag (`None` = service). Refused on a catalogue line, which
 	/// takes `services.product`.
 	pub product: Option<bool>,
@@ -74,6 +71,7 @@ impl Line {
 	pub fn code(code: impl Into<String>, qty: Qty) -> Self {
 		Self {
 			code: Some(code.into()),
+			service_uid: None,
 			description: String::new(),
 			unit: String::new(),
 			qty,
@@ -82,7 +80,6 @@ impl Line {
 			discount: None,
 			discount_description: None,
 			note: None,
-			backing_code: None,
 			product: None,
 		}
 	}
@@ -98,6 +95,7 @@ impl Line {
 	) -> Self {
 		Self {
 			code: None,
+			service_uid: None,
 			description: description.into(),
 			unit: unit.into(),
 			qty,
@@ -106,9 +104,13 @@ impl Line {
 			discount: None,
 			discount_description: None,
 			note: None,
-			backing_code: None,
 			product: None,
 		}
+	}
+
+	/// Names a service, by `code` or `service_uid`.
+	pub fn is_catalogue(&self) -> bool {
+		self.code.is_some() || self.service_uid.is_some()
 	}
 }
 
@@ -200,11 +202,7 @@ pub async fn resolve(
 
 	// One query for the whole line set: a 500-line draft made 500 reader round-trips.
 	let codes: Vec<&str> = {
-		let mut c: Vec<&str> = lines
-			.iter()
-			.flat_map(|l| [l.code.as_deref(), l.backing_code.as_deref()])
-			.flatten()
-			.collect();
+		let mut c: Vec<&str> = lines.iter().filter_map(|l| l.code.as_deref()).collect();
 		c.sort_unstable();
 		c.dedup();
 		c
@@ -215,7 +213,20 @@ pub async fn resolve(
 		.into_iter()
 		.filter_map(|s| s.code.clone().map(|c| (c, s)))
 		.collect();
-	let (conv, may_convert) = if lines.iter().any(|l| l.code.is_some()) {
+	// One query per distinct uid; add services_by_uids to InvoiceStore if big drafts get slow
+	let mut by_uid: HashMap<&str, Service> = HashMap::new();
+	for l in lines {
+		let Some(uid) = l.service_uid.as_deref() else { continue };
+		if by_uid.contains_key(uid) {
+			continue;
+		}
+		// A malformed uid names no service: 404 like an unknown one, not 400.
+		let Ok(id) = ServiceId::parse(uid) else { continue };
+		if let Some(s) = store.service_by_uid(org_id, &id).await? {
+			by_uid.insert(uid, s);
+		}
+	}
+	let (conv, may_convert) = if lines.iter().any(Line::is_catalogue) {
 		org_conversion(store, org_id, cur, base).await?
 	} else {
 		(cur.clone(), false)
@@ -223,19 +234,46 @@ pub async fn resolve(
 
 	let mut out = Vec::with_capacity(lines.len());
 	for line in lines {
-		let (id, description, unit, unit_price, vat_code, product) = if let Some(code) = &line.code
+		if line.code.is_some() && line.service_uid.is_some() {
+			return Err(bad("give serviceCode or serviceUid, not both"));
+		}
+		let (id, description, unit, unit_price, vat_code, product, pinned) = if line.is_catalogue()
 		{
 			// The trust boundary is this service handle, not the router: `Invoices::draft`
-			// and `issue_now` reach here directly, and the price a catalogue line carried
-			// used to be discarded here with no diagnostic and billed at catalogue price.
-			if line.unit_price.is_some() || line.vat_code.is_some() || line.product.is_some() {
-				return Err(bad(CATALOGUE_LINE_MSG));
+			// and `issue_now` reach here directly.
+			if line.vat_code.is_some() || line.product.is_some() {
+				return Err(bad(SERVICE_LINE_MSG));
 			}
-			if line.backing_code.is_some() {
-				return Err(bad("a catalogue line is its own service: no backing code"));
-			}
-			let svc = by_code.get(code.as_str()).ok_or(Error::NotFound)?;
-			let price = catalogue_price(svc, &conv, may_convert, rate_e6)?;
+			// `services_by_codes` skips inactive rows; a seller's priced line still bills one
+			// (a plan renewal of a retired service), an unpriced one is a sale and 404s.
+			// `service_by_uid` returns inactive rows too, so the same rule is applied by hand.
+			let inactive;
+			let svc = if let Some(code) = &line.code {
+				match (by_code.get(code.as_str()), line.unit_price) {
+					(Some(s), _) => s,
+					(None, Some(_)) => {
+						inactive =
+							store.service_by_code(org_id, code).await?.ok_or(Error::NotFound)?;
+						&inactive
+					}
+					(None, None) => return Err(Error::NotFound),
+				}
+			} else {
+				match by_uid.get(line.service_uid.as_deref().unwrap_or_default()) {
+					Some(s) if s.active || line.unit_price.is_some() => s,
+					_ => return Err(Error::NotFound),
+				}
+			};
+			// The catalogue price is a default: the caller's is checked on the step like an
+			// ad-hoc line's, in the invoice currency (no conversion). It pins the line only when
+			// it differs, as in `edit_line`; a priceless service's `Err` always differs.
+			let (price, pinned) = match line.unit_price {
+				Some(p) => {
+					let p = currency::ensure_price_on_step(p, cur.price_round_step)?;
+					(p, catalogue_price(svc, &conv, may_convert, rate_e6).ok() != Some(p))
+				}
+				None => (catalogue_price(svc, &conv, may_convert, rate_e6)?, false),
+			};
 			(
 				Some(svc.id),
 				service_name(svc, lang),
@@ -243,6 +281,7 @@ pub async fn resolve(
 				price,
 				svc.vat_code,
 				svc.product,
+				pinned,
 			)
 		} else {
 			let (Some(price), Some(vat_code)) = (line.unit_price, line.vat_code) else {
@@ -252,26 +291,19 @@ pub async fn resolve(
 			// but *checked* rather than applied: this price is the caller's assertion, and
 			// rewriting it silently billed a different amount than the one posted.
 			let price = currency::ensure_price_on_step(price, cur.price_round_step)?;
-			let id = match &line.backing_code {
-				Some(c) => Some(match by_code.get(c.as_str()) {
-					Some(s) => s.id,
-					// A reference, not a sale: a deactivated service still backs renewals.
-					None => store.service_by_code(org_id, c).await?.ok_or(Error::NotFound)?.id,
-				}),
-				None => None,
-			};
 			(
-				id,
+				None,
 				line.description.clone(),
 				line.unit.clone(),
 				price,
 				vat_code,
 				line.product.unwrap_or(false),
+				false,
 			)
 		};
 		out.push(DraftLine {
 			service_id: id,
-			caller_priced: line.code.is_none() && line.backing_code.is_some(),
+			caller_priced: pinned,
 			description,
 			unit,
 			qty: line.qty,
@@ -322,8 +354,11 @@ pub fn catalogue_price(
 	match svc.prices.iter().find(|p| p.currency == cur.code) {
 		// Checked here too: a step raised after the price was saved would only refuse at `rewrite`.
 		Some(p) => currency::ensure_price_on_step(p.unit_price, cur.price_round_step),
-		None if may_convert => currency::price_in(svc.unit_price, cur, rate_e6),
-		None => Err(no_price(svc.code.as_deref().unwrap_or(&svc.name), &cur.code)),
+		None => match svc.unit_price {
+			Some(base) if may_convert => currency::price_in(base, cur, rate_e6),
+			Some(_) => Err(no_price(svc.code.as_deref().unwrap_or(&svc.name), &cur.code)),
+			None => Err(price_required()),
+		},
 	}
 }
 
@@ -396,9 +431,9 @@ impl LineReprice {
 			}
 			// An own price carries no fee, so there is none to take back out.
 			let own = svc.is_some_and(|s| s.prices.iter().any(|p| p.currency == old_cur.code));
-			// A removed service or a hook app's line drifts by a fee changed since
-			// drafting, and `priced` and `own` read today's catalogue, so an own price added since
-			// flips them; storing fee, adjustment and own-priced per line needs a schema change.
+			// A removed service or a hook app's line drifts by a fee changed since drafting, and
+			// `priced`/`own` read today's catalogue, so an own price added since flips them;
+			// storing fee, adjustment and own-priced per line needs a schema change.
 			let base = if own {
 				currency::to_base(m, *old_rate_e6)?
 			} else {
@@ -412,6 +447,28 @@ impl LineReprice {
 			currency::price_in_nofee(currency::to_base(m, *old_rate_e6)?, cur, *rate_e6)
 		}
 	}
+
+	/// A `caller_priced` service line's own figure: converted fee-free like an ad-hoc line's,
+	/// but a currency change still needs the org's conversion opt-in.
+	pub fn convert_own(&self, m: Money, service_id: i64) -> ClResult<Money> {
+		if !self.may_convert && self.cur.code != self.old_cur.code {
+			let name = self
+				.catalogue
+				.get(&service_id)
+				.map_or("(removed from the catalogue)", |s| s.code.as_deref().unwrap_or(&s.name));
+			return Err(no_price(name, &self.cur.code));
+		}
+		self.convert(m, None)
+	}
+}
+
+/// `E-INV-PRICE-REQUIRED` (422): the service has no catalogue price, so the line must carry one.
+pub(crate) fn price_required() -> Error {
+	Error::coded(
+		StatusCode::UNPROCESSABLE_ENTITY,
+		"E-INV-PRICE-REQUIRED",
+		"this service has no catalogue price: the line needs a unit price",
+	)
 }
 
 /// `E-INV-NO-PRICE` (422): a catalogue line in a currency the service has no price in and the
@@ -694,7 +751,6 @@ pub async fn seed(store: &Arc<dyn CoreStore>) -> ClResult<()> {
 mod tests {
 	use super::*;
 	use crate::currency::RateMode;
-	use crate::ids::ServiceId;
 	use crate::store::ServicePrice;
 
 	const SVC: i64 = 7;
@@ -725,7 +781,7 @@ mod tests {
 			name: "Service".into(),
 			description: None,
 			unit: "db".into(),
-			unit_price: Money(1000),
+			unit_price: Some(Money(1000)),
 			vat_code: VatCode::Std27,
 			active: true,
 			created_at: Timestamp(0),

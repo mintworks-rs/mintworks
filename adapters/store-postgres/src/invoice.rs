@@ -216,7 +216,11 @@ fn service_row(row: &PgRow) -> ClResult<Service> {
 		name: row.try_get("name").db()?,
 		description: row.try_get("description").db()?,
 		unit: row.try_get("unit").db()?,
-		unit_price: read_money(row.try_get("unit_price").db()?)?,
+		unit_price: row
+			.try_get::<Option<i64>, _>("unit_price")
+			.db()?
+			.map(read_money)
+			.transpose()?,
 		vat_code: row.try_get::<String, _>("vat_code").db()?.parse()?,
 		active: row.try_get("active").db()?,
 		created_at: Timestamp(row.try_get("created_at").db()?),
@@ -1029,7 +1033,8 @@ impl InvoiceStore for PgStore {
 				 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 				 ON CONFLICT (org_id, code) DO UPDATE SET
 					name = excluded.name, description = excluded.description,
-					unit = excluded.unit, unit_price = excluded.unit_price,
+					unit = excluded.unit,
+					unit_price = COALESCE(excluded.unit_price, services.unit_price),
 					vat_code = excluded.vat_code, updated_at = excluded.updated_at,
 					name_en = excluded.name_en,
 					product = COALESCE($13, services.product)
@@ -1041,7 +1046,7 @@ impl InvoiceStore for PgStore {
 			.bind(&d.name)
 			.bind(&d.description)
 			.bind(&d.unit)
-			.bind(d.unit_price.0)
+			.bind(d.unit_price.map(|m| m.0))
 			.bind(d.vat_code.as_str())
 			.bind(now.0)
 			.bind(now.0)
@@ -1118,11 +1123,11 @@ impl InvoiceStore for PgStore {
 		)
 		.bind(uid.as_str())
 		.bind(org_id)
-		.bind(&d.code)
+		.bind(Some(&d.code).filter(|c| !c.trim().is_empty()))
 		.bind(&d.name)
 		.bind(&d.description)
 		.bind(&d.unit)
-		.bind(d.unit_price.0)
+		.bind(d.unit_price.map(|m| m.0))
 		.bind(d.vat_code.as_str())
 		.bind(now.0)
 		.bind(now.0)
@@ -1153,7 +1158,7 @@ impl InvoiceStore for PgStore {
 				name        = COALESCE($3, name),
 				description = CASE WHEN $4 THEN $5 ELSE description END,
 				unit        = COALESCE($6, unit),
-				unit_price  = COALESCE($7, unit_price),
+				unit_price  = CASE WHEN $7 THEN $16 ELSE unit_price END,
 				vat_code    = COALESCE($8, vat_code),
 				active      = COALESCE($9, active),
 				updated_at  = $10,
@@ -1167,7 +1172,7 @@ impl InvoiceStore for PgStore {
 		.bind(!p.description.is_undefined())
 		.bind(p.description.value())
 		.bind(&p.unit)
-		.bind(p.unit_price.map(|m| m.0))
+		.bind(!p.unit_price.is_undefined())
 		.bind(p.vat_code.map(mintworks_invoice::VatCode::as_str))
 		.bind(p.active)
 		.bind(Timestamp::now().0)
@@ -1176,6 +1181,7 @@ impl InvoiceStore for PgStore {
 		.bind(!p.name_en.is_undefined())
 		.bind(p.name_en.value())
 		.bind(p.product)
+		.bind(p.unit_price.value().map(|m| m.0))
 		.fetch_optional(&mut *conn)
 		.await
 		.map_err(|e| unique_as_conflict(&e, "service code already exists"))?

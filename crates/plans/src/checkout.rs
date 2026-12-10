@@ -309,7 +309,7 @@ pub(crate) async fn draft(
 			"this quote was already checked out with another payment method",
 		));
 	}
-	let line = quote::invoice_line(&p.line, p.service_code.clone());
+	let line = quote::invoice_line(&p.service_uid, &p.line);
 	Invoices::from_app(&plans.app)?
 		.draft(
 			&ctx.clone().as_system("plans"),

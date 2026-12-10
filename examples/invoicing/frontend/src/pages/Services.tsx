@@ -59,10 +59,8 @@ export function Services() {
 	const [editing, setEditing] = useState<ServiceView | null>(null)
 	const [deactivating, setDeactivating] = useState<ServiceView | null>(null)
 
-	// Every `unitPrice` the server sends is quoted in the deployment's `currency.base`, so any
-	// row answers what a new price must be in. With no rows at all there is nothing to read it
-	// from and the org's billing currency is the closest guess.
-	const currency = list.data?.items[0]?.unitPrice.currency ?? me?.org?.billingCurrency ?? 'HUF'
+	// Every row names the base currency; with no rows the org's billing currency is the guess.
+	const currency = list.data?.items[0]?.currency ?? me?.org?.billingCurrency ?? 'HUF'
 
 	function edit(s: ServiceView | null) {
 		setEditing(s)
@@ -85,7 +83,7 @@ export function Services() {
 		{
 			key: 'price',
 			header: t('services.unitPrice'),
-			cell: (s) => <MoneyText value={s.unitPrice} />,
+			cell: (s) => (s.unitPrice ? <MoneyText value={s.unitPrice} /> : '—'),
 			numeric: true
 		},
 		{ key: 'vat', header: t('services.vatCode'), cell: (s) => s.vatCode },
@@ -220,7 +218,7 @@ function ServiceForm({
 					name: service.name,
 					description: service.description ?? '',
 					unit: service.unit,
-					unitPrice: service.unitPrice.amount,
+					unitPrice: service.unitPrice?.amount ?? '',
 					vatCode: service.vatCode
 				}
 	)
@@ -229,23 +227,26 @@ function ServiceForm({
 
 	const set = (k: keyof Form, v: string) => setF((p) => ({ ...p, [k]: v }) as Form)
 	const blur = (k: keyof Form) => () => setTouched((p) => ({ ...p, [k]: true }))
+	// Blank is valid: a priceless service takes its price on each invoice line.
+	const blankPrice = f.unitPrice.trim() === ''
 	const amount = parseAmount(f.unitPrice, currency)
 	const missing = (k: 'code' | 'name' | 'unit') =>
 		touched[k] && f[k].trim() === '' ? t('common.required') : undefined
 	const priceError =
-		touched.unitPrice && amount === null
-			? f.unitPrice.trim() === ''
-				? t('common.required')
-				: t('services.badAmount')
-			: undefined
+		touched.unitPrice && !blankPrice && amount === null ? t('services.badAmount') : undefined
 
 	const incomplete =
-		f.code.trim() === '' || f.name.trim() === '' || f.unit.trim() === '' || amount === null
+		f.code.trim() === '' || f.name.trim() === '' || f.unit.trim() === '' ||
+		(!blankPrice && amount === null)
 
 	async function submit(e: React.FormEvent) {
 		e.preventDefault()
 		setError(null)
-		if (amount === null) return
+		if (!blankPrice && amount === null) return
+		// null clears a price; an edit that was and stays priceless leaves it out.
+		let unitPrice: { amount: string; currency: string } | null | undefined = null
+		if (amount !== null) unitPrice = { amount, currency }
+		else if (service?.unitPrice === null) unitPrice = undefined
 		try {
 			await save.mutateAsync({
 				code: f.code.trim(),
@@ -253,7 +254,7 @@ function ServiceForm({
 				// Nullable server-side and three-state on a patch, so a cleared box travels as null.
 				description: f.description.trim() === '' ? null : f.description.trim(),
 				unit: f.unit.trim(),
-				unitPrice: { amount, currency },
+				unitPrice,
 				vatCode: f.vatCode
 			})
 			onSaved()

@@ -104,6 +104,7 @@ export const ERRORS_HU: ErrorDict = {
 	'E-INV-VATHUF': 'A forintban kifejezett áfaösszeg hiányzik.',
 	'E-INV-NO-RATE': 'Ehhez a dátumhoz nincs elérhető árfolyam.',
 	'E-INV-NO-PRICE': 'Ennek a szolgáltatásnak nincs ára ebben a pénznemben.',
+	'E-INV-PRICE-REQUIRED': 'Ennek a tételnek nincs katalógusára: adjon meg egységárat a sorhoz.',
 	'E-INV-RATE': 'Az árfolyam módosításához pénznem is kell.',
 	'E-INV-CURRENCY-DISABLED': 'Ez a pénznem nincs engedélyezve.',
 	'E-INV-VAT-CODE': 'Érvénytelen áfakód.',

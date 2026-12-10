@@ -436,6 +436,7 @@ macro_rules! invoice_tests {
 			doc_lang_round_trips,
 			party_emails_and_currency_round_trip,
 			service_prices_and_name_en_round_trip,
+			a_service_price_is_optional,
 			org_currency_upsert_round_trips,
 			org_currency_convert_off_keeps_the_fee,
 			org_currency_list_is_in_code_order,

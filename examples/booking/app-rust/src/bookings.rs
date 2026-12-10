@@ -89,6 +89,11 @@ impl Bookings {
 		if !SERVICE_CODES.contains(&req.service_code.as_str()) {
 			return Err(Error::validation("unknown service code"));
 		}
+		// Refused here: `checkout` commits the claim before `draft` would raise `E-INV-PRICE-REQUIRED`.
+		let svc = Invoices::from_app(&self.app)?.service_by_code(ctx, &req.service_code).await?;
+		if svc.unit_price.is_none() {
+			return Err(Error::validation("this service has no price"));
+		}
 		if !is_iso_date(&req.occurred_on) {
 			return Err(Error::validation("occurredOn must be YYYY-MM-DD"));
 		}
@@ -384,9 +389,9 @@ pub async fn alerts(app: App) -> ClResult<Vec<mintworks_core::alert::Alert>> {
 	}])
 }
 
-/// A catalogue line: `resolve` fills description, unit, price and VAT from the `services` row
-/// and rejects a coded line that carries its own price. The booking's date and free text go in
-/// `note`, the one field `resolve` never overwrites.
+/// A catalogue line: `resolve` fills description, unit, price and VAT from the `services` row;
+/// this line carries no price of its own, so the customer cannot set one. The booking's date
+/// and free text go in `note`, the one field `resolve` never overwrites.
 fn line_for(booking: &Booking) -> Line {
 	let mut line = Line::code(booking.service_code.as_str(), Qty(booking.qty_e6));
 	line.note = Some(note_for(&booking.occurred_on, booking.note.as_deref()));

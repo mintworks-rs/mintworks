@@ -109,8 +109,8 @@ pub(crate) struct Priced {
 	pub line: DraftLine,
 	pub computed: ComputedInvoice,
 	pub coupon: Option<Coupon>,
-	/// The line's `services.code`, its invoice line's `backing_code`.
-	pub service_code: Option<String>,
+	/// The line's `services.uid`: the invoice line is a catalogue line priced by the offer.
+	pub service_uid: String,
 }
 
 impl Priced {
@@ -185,12 +185,12 @@ pub(crate) async fn price(
 	let line = offer_line(&service, qty, unit_price, coupon.as_ref());
 	let computed =
 		mintworks_invoice::compute(std::slice::from_ref(&line), None, currency.price_round_step)?;
-	let service_code = service.code.clone();
-	Ok(Priced { offer, currency, qty, unit_price, line, computed, coupon, service_code })
+	let service_uid = service.uid.as_str().to_owned();
+	Ok(Priced { offer, currency, qty, unit_price, line, computed, coupon, service_uid })
 }
 
 /// An offer's one invoice line. A coupon edited out of shape since the sale stops discounting; it
-/// does not block renewal.
+/// does not block renewal. The invoice may show `name_en` instead, on an English document.
 pub(crate) fn offer_line(
 	service: &Service,
 	qty: i64,
@@ -212,14 +212,17 @@ pub(crate) fn offer_line(
 	}
 }
 
-/// `d` as a draft request line, backed by the service code.
-pub(crate) fn invoice_line(d: &DraftLine, backing_code: Option<String>) -> Line {
+/// The priced line as a catalogue line named by service uid: its price is the line's override;
+/// text, unit, VAT code and product come from the service.
+pub(crate) fn invoice_line(service_uid: &str, d: &DraftLine) -> Line {
 	Line {
+		code: None,
+		service_uid: Some(service_uid.to_owned()),
+		unit_price: Some(d.unit_price),
 		discount: d.discount,
 		discount_description: d.discount_description.clone(),
-		backing_code,
-		product: Some(d.product),
-		..Line::adhoc(d.description.clone(), d.unit.clone(), d.qty, d.unit_price, d.vat_code)
+		note: d.note.clone(),
+		..Line::code("", d.qty)
 	}
 }
 
@@ -393,8 +396,10 @@ pub(crate) async fn change(
 		let day = |t: Timestamp| {
 			t.to_rfc3339().and_then(|s| s.get(..10).map(str::to_owned)).unwrap_or_default()
 		};
-		p.line.description =
-			format!("{} ×{}, {} – {}", p.line.description, p.qty, day(at), day(sub.period_end));
+		let period = format!("×{}, {} – {}", p.qty, day(at), day(sub.period_end));
+		p.line.description = format!("{} {period}", p.line.description);
+		// `resolve` replaces a catalogue line's description, so the invoice carries this as note.
+		p.line.note = Some(period);
 		p.line.qty = Qty(1_000_000);
 		p.line.unit_price = Money(amount);
 		p.unit_price = Money(amount);

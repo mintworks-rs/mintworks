@@ -503,6 +503,7 @@ async fn draft(invoices: &Invoices) -> Invoice {
 				billing_party: Party::OrgDefault,
 				lines: vec![Line {
 					code: None,
+					service_uid: None,
 					description: "Tanacsadas".into(),
 					unit: "ora".into(),
 					qty: Qty(1_000_000),
@@ -511,7 +512,6 @@ async fn draft(invoices: &Invoices) -> Invoice {
 					discount: None,
 					discount_description: None,
 					note: None,
-					backing_code: None,
 					product: None,
 				}],
 				discount: None,
@@ -1347,6 +1347,7 @@ async fn overdue_draft(invoices: &Invoices) -> Invoice {
 				billing_party: Party::OrgDefault,
 				lines: vec![Line {
 					code: None,
+					service_uid: None,
 					description: "Tanacsadas".into(),
 					unit: "ora".into(),
 					qty: Qty(1_000_000),
@@ -1355,7 +1356,6 @@ async fn overdue_draft(invoices: &Invoices) -> Invoice {
 					discount: None,
 					discount_description: None,
 					note: None,
-					backing_code: None,
 					product: None,
 				}],
 				..Default::default()
@@ -1415,6 +1415,7 @@ async fn another_orgs_request_id_discloses_nothing() {
 				billing_party: Party::OrgDefault,
 				lines: vec![Line {
 					code: None,
+					service_uid: None,
 					description: "Tanacsadas".into(),
 					unit: "ora".into(),
 					qty: Qty(1_000_000),
@@ -1423,7 +1424,6 @@ async fn another_orgs_request_id_discloses_nothing() {
 					discount: None,
 					discount_description: None,
 					note: None,
-					backing_code: None,
 					product: None,
 				}],
 				..Default::default()
@@ -2339,6 +2339,7 @@ async fn a_huf_invoice_is_payable_in_whole_forints() {
 				billing_party: Party::OrgDefault,
 				lines: vec![Line {
 					code: None,
+					service_uid: None,
 					description: "Tanacsadas".into(),
 					unit: "ora".into(),
 					qty: Qty(1_000_000),
@@ -2347,7 +2348,6 @@ async fn a_huf_invoice_is_payable_in_whole_forints() {
 					discount: None,
 					discount_description: None,
 					note: None,
-					backing_code: None,
 					product: None,
 				}],
 				..Default::default()
@@ -3554,6 +3554,7 @@ async fn the_operator_lists_and_refreshes_every_orgs_payments() {
 	let other_ctx = Ctx::system("test").with_org(2);
 	let line = Line {
 		code: None,
+		service_uid: None,
 		description: "Tanacsadas".into(),
 		unit: "ora".into(),
 		qty: Qty(1_000_000),
@@ -3562,7 +3563,6 @@ async fn the_operator_lists_and_refreshes_every_orgs_payments() {
 		discount: None,
 		discount_description: None,
 		note: None,
-		backing_code: None,
 		product: None,
 	};
 	let draft =

@@ -409,6 +409,7 @@ impl PricingHook for Rewriting {
 fn adhoc(qty: i64, unit_price: i64, discount: Option<Discount>) -> Line {
 	Line {
 		code: None,
+		service_uid: None,
 		description: "Tanacsadas".into(),
 		unit: "ora".into(),
 		qty: Qty(qty),
@@ -417,7 +418,6 @@ fn adhoc(qty: i64, unit_price: i64, discount: Option<Discount>) -> Line {
 		discount,
 		discount_description: None,
 		note: None,
-		backing_code: None,
 		product: None,
 	}
 }
@@ -1361,7 +1361,7 @@ async fn a_pricing_hook_that_removes_a_line_does_not_shift_the_service_ids() {
 					name: name.to_owned(),
 					description: None,
 					unit: "db".to_owned(),
-					unit_price: Money(1_000_000),
+					unit_price: Some(Money(1_000_000)),
 					vat_code: VatCode::Std27,
 					name_en: None,
 					prices: None,
@@ -1394,51 +1394,45 @@ async fn a_pricing_hook_that_removes_a_line_does_not_shift_the_service_ids() {
 	assert_eq!(lines[0].net.0, draft.net.0);
 }
 
-/// A backing code references a service, it does not sell it: a deactivated one still backs a line.
+/// A seller's priced line still bills a deactivated service (a plan renewal); an unpriced one is
+/// a sale, and a retired service sells nothing.
 #[tokio::test]
-async fn a_backing_code_resolves_a_deactivated_service() {
-	let db = TmpDb::new("backing-inactive");
+async fn a_priced_catalogue_line_resolves_a_deactivated_service() {
+	let db = TmpDb::new("priced-inactive");
 	let (_app, invoices, store) = service(&db).await;
 	let ctx = Ctx::system("test").with_org(ORG);
-	let def = mintworks_invoice::store::ServiceDef {
-		code: "PLAN".to_owned(),
-		name: "Csomag".to_owned(),
-		description: None,
-		unit: "db".to_owned(),
-		unit_price: Money(1_000_000),
-		vat_code: VatCode::Std27,
-		name_en: None,
-		prices: None,
-		product: Some(false),
-	};
-	invoices.create_service(&ctx, &def).await.unwrap();
-	let svc = invoices.service_by_code(&ctx, "PLAN").await.unwrap();
+	invoices.create_service(&ctx, &hour(None)).await.unwrap();
+	let svc = invoices.service_by_code(&ctx, "HOUR").await.unwrap();
 	sqlx::query("UPDATE services SET active = 0 WHERE id = ?")
 		.bind(svc.id)
 		.execute(store.write_pool())
 		.await
 		.unwrap();
-	let backed = |code: &str| Line {
-		backing_code: Some(code.to_owned()),
-		..adhoc(1_000_000, 100_000, None)
-	};
-	let draft = invoices.draft(&ctx, &new_draft(None, vec![backed("PLAN")])).await.unwrap();
-	assert_eq!(store.invoice_lines(draft.id).await.unwrap()[0].service_id, Some(svc.id));
-	let unknown = invoices.draft(&ctx, &new_draft(None, vec![backed("NOPE")])).await;
+	let priced =
+		|code: &str| Line { unit_price: Some(Money(100_000)), ..Line::code(code, Qty(1_000_000)) };
+	let draft = invoices.draft(&ctx, &new_draft(None, vec![priced("HOUR")])).await.unwrap();
+	let line = &store.invoice_lines(draft.id).await.unwrap()[0];
+	assert_eq!(line.service_id, Some(svc.id));
+	assert!(line.caller_priced);
+	let unknown = invoices.draft(&ctx, &new_draft(None, vec![priced("NOPE")])).await;
 	assert!(matches!(unknown, Err(Error::NotFound)), "{unknown:?}");
+	let unpriced = invoices
+		.draft(&ctx, &new_draft(None, vec![Line::code("HOUR", Qty(1_000_000))]))
+		.await;
+	assert!(matches!(unpriced, Err(Error::NotFound)), "{unpriced:?}");
 }
 
-/// A backed line at 8 000 HUF against a 10 000 HUF / 30 EUR catalogue row, as plans bills a
+/// An 8 000 HUF override against a 10 000 HUF / 30 EUR catalogue row, as plans bills a
 /// grandfathered price.
-async fn backed_draft(invoices: &Invoices, ctx: &Ctx) -> Invoice {
+async fn overridden_draft(invoices: &Invoices, ctx: &Ctx) -> Invoice {
 	invoices
 		.create_service(ctx, &hour(Some(vec![price_at("EUR", 3_000)])))
 		.await
 		.unwrap();
 	let req = NewDraft {
 		lines: vec![Line {
-			backing_code: Some("HOUR".to_owned()),
-			..adhoc(1_000_000, 800_000, None)
+			unit_price: Some(Money(800_000)),
+			..Line::code("HOUR", Qty(1_000_000))
 		}],
 		currency: Some(CurrencyCode::huf()),
 		..NewDraft::default()
@@ -1447,11 +1441,11 @@ async fn backed_draft(invoices: &Invoices, ctx: &Ctx) -> Invoice {
 }
 
 #[tokio::test]
-async fn a_backed_line_keeps_its_price_through_a_currency_change() {
-	let db = TmpDb::new("backed-currency");
+async fn an_overridden_line_keeps_its_price_through_a_currency_change() {
+	let db = TmpDb::new("override-currency");
 	let (_app, invoices, store) = service(&db).await;
 	let ctx = Ctx::system("test").with_org(ORG);
-	let draft = backed_draft(&invoices, &ctx).await;
+	let draft = overridden_draft(&invoices, &ctx).await;
 	assert!(store.invoice_lines(draft.id).await.unwrap()[0].caller_priced);
 
 	let eur = CurrencyCode::parse("EUR").unwrap();
@@ -1466,19 +1460,251 @@ async fn a_backed_line_keeps_its_price_through_a_currency_change() {
 }
 
 #[tokio::test]
-async fn a_backed_line_price_is_patchable() {
-	let db = TmpDb::new("backed-patch");
+async fn an_own_priced_service_line_needs_the_conversion_opt_in() {
+	let db = TmpDb::new("override-currency-opt-in");
+	let (_app, invoices, _store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let draft = overridden_draft(&invoices, &ctx).await;
+	// The fixture opts every org in; the service's own EUR price does not stand in for it.
+	invoices.set_org_currency(&ctx, "EUR", false, None).await.unwrap();
+	let eur = CurrencyCode::parse("EUR").unwrap();
+	let err = invoices
+		.patch_by_uid(&ctx, draft.uid.as_str(), None, Some(&eur), &InvoicePatch::default())
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-INV-NO-PRICE");
+}
+
+/// Org 3, a child of the seller's org with its own default party; returns its escalated
+/// checkout ctx.
+async fn child_buyer(store: &SqliteStore) -> Ctx {
+	use mintworks_core::ctx::Actor;
+	for sql in [
+		"INSERT INTO orgs (id, uid, parent_id, kind, name, owner_account_id, created_at)
+		 VALUES (3, 'org_child', 1, 'SHARED', 'Egyseg', 1, 0)",
+		"INSERT INTO billing_parties
+		 (id, uid, org_id, kind, name, country, tax_number, postcode, city, street,
+		  is_default, created_at, updated_at)
+		 VALUES (2, 'prt_01JCZ5X8K9N7QW3M6R2T4V8Y0C', 3, 'C', 'Vevo Kft.', 'HU', '87654321242',
+		  '1052', 'Budapest', 'Deak ter 2.', 1, 0, 0)",
+	] {
+		sqlx::query(sql).execute(store.write_pool()).await.unwrap();
+	}
+	Ctx {
+		actor: Actor::User { account_id: 3 },
+		auth_at: Some(Timestamp::now().0),
+		..Ctx::system("test").with_org(3)
+	}
+	.as_system("checkout")
+}
+
+/// Escalation grants pricing: a buyer org's escalated checkout (what Rune's `sys::escalate`
+/// builds) may set, override and reset a catalogue line's price.
+#[tokio::test]
+async fn an_escalated_checkout_prices_a_catalogue_line() {
+	let db = TmpDb::new("escalated-prices");
+	let (_app, invoices, store) = service(&db).await;
+	invoices
+		.create_service(&Ctx::system("test").with_org(ORG), &hour(None))
+		.await
+		.unwrap();
+	let checkout = child_buyer(&store).await;
+	let priced = Line { unit_price: Some(Money(700_000)), ..Line::code("HOUR", Qty(1_000_000)) };
+	let pinned = |id| {
+		let store = &store;
+		async move {
+			store
+				.invoice_lines(id)
+				.await
+				.unwrap()
+				.iter()
+				.map(|l| l.caller_priced)
+				.collect::<Vec<_>>()
+		}
+	};
+
+	let draft = invoices.draft(&checkout, &new_draft(None, vec![priced.clone()])).await.unwrap();
+	assert_eq!(pinned(draft.id).await, [true]);
+	let draft = invoices
+		.draft(&checkout, &new_draft(None, vec![Line::code("HOUR", Qty(1_000_000))]))
+		.await
+		.unwrap();
+	let uid = draft.uid.as_str();
+	assert_eq!(pinned(draft.id).await, [false]);
+	invoices.add_line(&checkout, uid, priced).await.unwrap();
+	assert_eq!(pinned(draft.id).await, [false, true]);
+	let edit =
+		|unit_price| mintworks_invoice::service_api::LinePatch { unit_price, ..Default::default() };
+	invoices
+		.edit_line(&checkout, uid, 1, edit(Patch::Value(Money(800_000))))
+		.await
+		.unwrap();
+	assert_eq!(pinned(draft.id).await, [true, true]);
+	invoices.edit_line(&checkout, uid, 1, edit(Patch::Null)).await.unwrap();
+	assert_eq!(pinned(draft.id).await, [false, true]);
+}
+
+/// Naming the service by uid is the same catalogue line: a price pins it, an echo does not.
+#[tokio::test]
+async fn a_service_uid_line_takes_a_price_and_an_echo_does_not_pin() {
+	let db = TmpDb::new("service-uid-price");
+	let (_app, invoices, store) = service(&db).await;
+	let svc = invoices
+		.create_service(&Ctx::system("test").with_org(ORG), &hour(None))
+		.await
+		.unwrap();
+	let checkout = child_buyer(&store).await;
+	let by_uid = Line {
+		code: None,
+		service_uid: Some(svc.uid.as_str().to_owned()),
+		unit_price: Some(Money(700_000)),
+		..Line::code("", Qty(1_000_000))
+	};
+	let priced = invoices.draft(&checkout, &new_draft(None, vec![by_uid])).await.unwrap();
+	let line = &store.invoice_lines(priced.id).await.unwrap()[0];
+	assert_eq!(line.unit_price, Money(700_000));
+	assert!(line.caller_priced);
+
+	let draft = invoices
+		.draft(&checkout, &new_draft(None, vec![Line::code("HOUR", Qty(1_000_000))]))
+		.await
+		.unwrap();
+	// Echoing the stored price back is no price change.
+	let stored = store.invoice_lines(draft.id).await.unwrap()[0].unit_price;
+	let echo = mintworks_invoice::service_api::LinePatch {
+		unit_price: Patch::Value(stored),
+		..Default::default()
+	};
+	invoices.edit_line(&checkout, draft.uid.as_str(), 1, echo).await.unwrap();
+	assert!(!store.invoice_lines(draft.id).await.unwrap()[0].caller_priced);
+}
+
+#[tokio::test]
+async fn a_null_price_patch_returns_a_catalogue_line_to_the_catalogue_price() {
+	let db = TmpDb::new("null-price-reset");
 	let (_app, invoices, store) = service(&db).await;
 	let ctx = Ctx::system("test").with_org(ORG);
-	let draft = backed_draft(&invoices, &ctx).await;
+	invoices.create_service(&ctx, &hour(None)).await.unwrap();
+	let draft = invoices
+		.draft(&ctx, &new_draft(None, vec![Line::code("HOUR", Qty(1_000_000))]))
+		.await
+		.unwrap();
+	let edit =
+		|unit_price| mintworks_invoice::service_api::LinePatch { unit_price, ..Default::default() };
+	invoices
+		.edit_line(&ctx, draft.uid.as_str(), 1, edit(Patch::Value(Money(700_000))))
+		.await
+		.unwrap();
+	assert!(store.invoice_lines(draft.id).await.unwrap()[0].caller_priced);
+	invoices
+		.edit_line(&ctx, draft.uid.as_str(), 1, edit(Patch::Null))
+		.await
+		.unwrap();
+	let line = &store.invoice_lines(draft.id).await.unwrap()[0];
+	assert_eq!(line.unit_price, Money(1_000_000));
+	assert!(!line.caller_priced);
+}
+
+#[tokio::test]
+async fn a_null_price_patch_needs_a_priced_service() {
+	let db = TmpDb::new("null-price-refused");
+	let (_app, invoices, _store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	invoices
+		.create_service(
+			&ctx,
+			&mintworks_invoice::store::ServiceDef { unit_price: None, ..hour(None) },
+		)
+		.await
+		.unwrap();
+	let lines = vec![
+		adhoc(1_000_000, 100_000, None),
+		Line { unit_price: Some(Money(500_000)), ..Line::code("HOUR", Qty(1_000_000)) },
+	];
+	let draft = invoices.draft(&ctx, &new_draft(None, lines)).await.unwrap();
+	let reset =
+		mintworks_invoice::service_api::LinePatch { unit_price: Patch::Null, ..Default::default() };
+	let err = invoices
+		.edit_line(&ctx, draft.uid.as_str(), 1, reset.clone())
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-INV-LINE", "a free-text line has no catalogue price");
+	let err = invoices.edit_line(&ctx, draft.uid.as_str(), 2, reset).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-INV-PRICE-REQUIRED");
+}
+
+/// The override is gated by the seller-org admin role on `draft`, nothing else.
+#[tokio::test]
+async fn a_member_cannot_draft_a_catalogue_line_with_its_own_price() {
+	use mintworks_core::ctx::Actor;
+
+	let db = TmpDb::new("member-override");
+	let (_app, invoices, store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	invoices.create_service(&ctx, &hour(None)).await.unwrap();
+	sqlx::query(
+		"INSERT INTO accounts (id, uid, email, created_at) VALUES (2, 'acc_2', 'a2@e.st', 0)",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
+		 VALUES (?, 2, 'MEMBER', 0, 0)",
+	)
+	.bind(ORG)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	let member = Ctx {
+		actor: Actor::User { account_id: 2 },
+		auth_at: Some(Timestamp::now().0),
+		..Ctx::system("test").with_org(ORG)
+	};
+	let line = Line { unit_price: Some(Money(1)), ..Line::code("HOUR", Qty(1_000_000)) };
+	let err = invoices.draft(&member, &new_draft(None, vec![line])).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+}
+
+#[tokio::test]
+async fn an_overridden_lines_price_patches_but_its_vat_code_does_not() {
+	let db = TmpDb::new("override-patch");
+	let (_app, invoices, store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let draft = overridden_draft(&invoices, &ctx).await;
 	let patch = mintworks_invoice::service_api::LinePatch {
-		unit_price: Some(Money(700_000)),
+		unit_price: Patch::Value(Money(700_000)),
+		..Default::default()
+	};
+	invoices.edit_line(&ctx, draft.uid.as_str(), 1, patch).await.unwrap();
+	assert_eq!(store.invoice_lines(draft.id).await.unwrap()[0].unit_price, Money(700_000));
+	let patch = mintworks_invoice::service_api::LinePatch {
+		vat_code: Some(VatCode::Aam),
+		..Default::default()
+	};
+	let err = invoices.edit_line(&ctx, draft.uid.as_str(), 1, patch).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-INV-LINE");
+}
+
+/// Only a line with a service is refused a VAT code PATCH; a free-text line keeps its own.
+#[tokio::test]
+async fn a_free_text_lines_vat_code_patches() {
+	let db = TmpDb::new("free-text-vat-patch");
+	let (_app, invoices, store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let draft = invoices
+		.draft(
+			&ctx,
+			&NewDraft { lines: vec![adhoc(1_000_000, 100_000, None)], ..NewDraft::default() },
+		)
+		.await
+		.unwrap();
+	let patch = mintworks_invoice::service_api::LinePatch {
 		vat_code: Some(VatCode::Aam),
 		..Default::default()
 	};
 	invoices.edit_line(&ctx, draft.uid.as_str(), 1, patch).await.unwrap();
-	let line = &store.invoice_lines(draft.id).await.unwrap()[0];
-	assert_eq!((line.unit_price, line.vat_code), (Money(700_000), VatCode::Aam));
+	assert_eq!(store.invoice_lines(draft.id).await.unwrap()[0].vat_code, VatCode::Aam);
 }
 
 /// `note` is the caller's text on both branches of `draft::resolve`, and the catalogue
@@ -1497,7 +1723,7 @@ async fn a_catalogue_line_keeps_its_note_while_its_description_is_overwritten() 
 				name: "Tanacsadas".to_owned(),
 				description: None,
 				unit: "ora".to_owned(),
-				unit_price: Money(1_000_000),
+				unit_price: Some(Money(1_000_000)),
 				vat_code: VatCode::Std27,
 				name_en: None,
 				prices: None,
@@ -1718,12 +1944,10 @@ async fn a_buyer_nav_would_reject_is_refused_before_a_number_is_allocated() {
 	}
 }
 
-/// `LineBody::into_line` refuses `serviceCode` together with `unitPrice`/`vatCode` because
-/// the catalogue is operator-owned — but `edit_line` applied both unconditionally, so PATCH
-/// was the way around it: issue an operator's catalogue item at your own price and your own
-/// tax code, with `invoice_lines.service_id` still pointing at the catalogue row.
+/// A catalogue line's VAT code and product are the service's, so a PATCH cannot change them;
+/// its price is only a default, so a PATCHed one is the line's own (`caller_priced`).
 #[tokio::test]
-async fn a_catalogue_lines_price_and_vat_code_cannot_be_patched() {
+async fn a_catalogue_lines_price_patches_but_its_vat_code_does_not() {
 	let db = TmpDb::new("catalogue-line-patch");
 	let (_app, invoices, store) = service(&db).await;
 	let ctx = Ctx::system("test").with_org(ORG);
@@ -1736,7 +1960,7 @@ async fn a_catalogue_lines_price_and_vat_code_cannot_be_patched() {
 				name: "Pro csomag".to_owned(),
 				description: None,
 				unit: "db".to_owned(),
-				unit_price: Money(100_000),
+				unit_price: Some(Money(100_000)),
 				vat_code: VatCode::Std27,
 				name_en: None,
 				prices: None,
@@ -1755,18 +1979,95 @@ async fn a_catalogue_lines_price_and_vat_code_cannot_be_patched() {
 		)
 		.await
 		.unwrap();
+	assert!(!store.invoice_lines(draft.id).await.unwrap()[0].caller_priced);
 
 	let patch = async |p: mintworks_invoice::service_api::LinePatch| {
 		invoices.edit_line(&ctx, draft.uid.as_str(), 1, p).await
 	};
-	let err = patch(mintworks_invoice::service_api::LinePatch {
-		unit_price: Some(Money(100)),
+	for p in [
+		mintworks_invoice::service_api::LinePatch {
+			vat_code: Some(VatCode::Aam),
+			..Default::default()
+		},
+		mintworks_invoice::service_api::LinePatch { product: Some(true), ..Default::default() },
+	] {
+		assert_eq!(patch(p).await.unwrap_err().parts().1, "E-INV-LINE");
+	}
+
+	patch(mintworks_invoice::service_api::LinePatch {
+		qty: Some(Qty(2_000_000)),
+		unit_price: Patch::Value(Money(80_000)),
 		..Default::default()
 	})
 	.await
-	.unwrap_err();
-	assert_eq!(err.parts().1, "E-INV-LINE");
-	let err = patch(mintworks_invoice::service_api::LinePatch {
+	.unwrap();
+	let lines = store.invoice_lines(draft.id).await.unwrap();
+	assert_eq!(lines[0].qty, Qty(2_000_000));
+	assert_eq!(lines[0].unit_price, Money(80_000));
+	assert!(lines[0].caller_priced, "a PATCHed price is the line's own");
+	assert_eq!(lines[0].vat_code, VatCode::Std27);
+}
+
+fn product_def(code: &str, unit_price: Option<Money>) -> mintworks_invoice::store::ServiceDef {
+	mintworks_invoice::store::ServiceDef {
+		code: code.to_owned(),
+		name: "Termek".to_owned(),
+		description: None,
+		unit: "db".to_owned(),
+		unit_price,
+		vat_code: VatCode::Std27,
+		name_en: None,
+		prices: None,
+		product: Some(true),
+	}
+}
+
+fn priced_at(code: &str, minor: i64) -> Line {
+	Line { unit_price: Some(Money(minor)), ..Line::code(code, Qty(1_000_000)) }
+}
+
+/// A service may have no catalogue price. A catalogue line on it carries the caller's own price
+/// (`E-INV-PRICE-REQUIRED` without one); on a priced service the caller's price overrides the
+/// default. Either way the VAT code stays the service's.
+#[tokio::test]
+async fn a_priceless_services_catalogue_line_requires_a_price() {
+	let db = TmpDb::new("priceless-service");
+	let (_app, invoices, store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let svc = invoices.create_service(&ctx, &product_def("FREE", None)).await.unwrap();
+	assert_eq!(svc.unit_price, None);
+	assert_eq!(invoices.service_by_code(&ctx, "FREE").await.unwrap().unit_price, None);
+	invoices
+		.create_service(&ctx, &product_def("PRICED", Some(Money(100_000))))
+		.await
+		.unwrap();
+
+	let draft = async |line: Line| {
+		invoices
+			.draft(&ctx, &NewDraft { lines: vec![line], ..NewDraft::default() })
+			.await
+	};
+
+	let err = draft(Line::code("FREE", Qty(1_000_000))).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-INV-PRICE-REQUIRED");
+
+	let ok = draft(priced_at("FREE", 50_000)).await.unwrap();
+	let lines = store.invoice_lines(ok.id).await.unwrap();
+	assert_eq!(lines[0].unit_price, Money(50_000));
+	assert_eq!(lines[0].service_id, Some(svc.id));
+	assert!(lines[0].caller_priced, "the caller's price, not the catalogue's");
+	let edit = async |p: mintworks_invoice::service_api::LinePatch| {
+		invoices.edit_line(&ctx, ok.uid.as_str(), 1, p).await
+	};
+	edit(mintworks_invoice::service_api::LinePatch {
+		unit_price: Patch::Value(Money(60_000)),
+		..Default::default()
+	})
+	.await
+	.unwrap();
+	assert_eq!(store.invoice_lines(ok.id).await.unwrap()[0].unit_price, Money(60_000));
+	// The caller priced it, but the VAT code is still the service's.
+	let err = edit(mintworks_invoice::service_api::LinePatch {
 		vat_code: Some(VatCode::Aam),
 		..Default::default()
 	})
@@ -1774,16 +2075,111 @@ async fn a_catalogue_lines_price_and_vat_code_cannot_be_patched() {
 	.unwrap_err();
 	assert_eq!(err.parts().1, "E-INV-LINE");
 
-	// Everything else on a catalogue line still patches.
-	patch(mintworks_invoice::service_api::LinePatch {
-		qty: Some(Qty(2_000_000)),
-		..Default::default()
-	})
-	.await
-	.unwrap();
-	let lines = store.invoice_lines(draft.id).await.unwrap();
-	assert_eq!(lines[0].qty, Qty(2_000_000));
-	assert_eq!(lines[0].unit_price, Money(100_000), "the catalogue price stands");
+	let over = draft(priced_at("PRICED", 50_000)).await.unwrap();
+	let line = &store.invoice_lines(over.id).await.unwrap()[0];
+	assert_eq!(line.unit_price, Money(50_000), "the caller's price overrides the default");
+	assert!(line.caller_priced);
+}
+
+/// A line drafted at its own price on a priceless service keeps it once the service gains one.
+#[tokio::test]
+async fn a_caller_priced_line_keeps_its_price_after_the_service_gains_one() {
+	use mintworks_invoice::numbering::date_of;
+	use mintworks_invoice::store::ServicePatch;
+
+	let db = TmpDb::new("priceless-then-priced");
+	let (_app, invoices, store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let svc = invoices.create_service(&ctx, &product_def("FREE", None)).await.unwrap();
+	let draft = invoices
+		.draft(&ctx, &NewDraft { lines: vec![priced_at("FREE", 50_000)], ..NewDraft::default() })
+		.await
+		.unwrap();
+	let priced =
+		ServicePatch { unit_price: Patch::Value(Money(100_000)), ..ServicePatch::default() };
+	invoices.update_service(&ctx, svc.uid.as_str(), &priced).await.unwrap();
+
+	invoices
+		.edit_line(
+			&ctx,
+			draft.uid.as_str(),
+			1,
+			mintworks_invoice::service_api::LinePatch {
+				qty: Some(Qty(2_000_000)),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(store.invoice_lines(draft.id).await.unwrap()[0].unit_price, Money(50_000));
+
+	let earlier = date_of(Timestamp(Timestamp::now().0 - 3 * 86_400)).unwrap();
+	invoices
+		.patch(
+			&ctx,
+			draft.uid.as_str(),
+			&InvoicePatch { fulfilment_date: Patch::Value(earlier), ..InvoicePatch::default() },
+		)
+		.await
+		.unwrap();
+	let line = &store.invoice_lines(draft.id).await.unwrap()[0];
+	assert_eq!(line.unit_price, Money(50_000), "not the catalogue's new 1000.00");
+	assert!(line.caller_priced);
+}
+
+/// A currency change on a catalogue line whose service lost its price is `E-INV-PRICE-REQUIRED`,
+/// and a price PATCHed onto the line unblocks it.
+#[tokio::test]
+async fn a_currency_change_after_the_service_price_is_cleared_requires_a_line_price() {
+	use mintworks_invoice::store::ServicePatch;
+
+	let db = TmpDb::new("cleared-service-price");
+	let (_app, invoices, store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let svc = invoices
+		.create_service(&ctx, &product_def("PRICED", Some(Money(100_000))))
+		.await
+		.unwrap();
+	let draft = invoices
+		.draft(
+			&ctx,
+			&NewDraft {
+				lines: vec![Line::code("PRICED", Qty(1_000_000))],
+				currency: Some(CurrencyCode::huf()),
+				..NewDraft::default()
+			},
+		)
+		.await
+		.unwrap();
+	let cleared = ServicePatch { unit_price: Patch::Null, ..ServicePatch::default() };
+	invoices.update_service(&ctx, svc.uid.as_str(), &cleared).await.unwrap();
+
+	let eur = CurrencyCode::parse("EUR").unwrap();
+	let none = InvoicePatch::default();
+	let err = invoices
+		.patch_by_uid(&ctx, draft.uid.as_str(), None, Some(&eur), &none)
+		.await
+		.unwrap_err();
+	assert_eq!(err.parts().1, "E-INV-PRICE-REQUIRED");
+
+	invoices
+		.edit_line(
+			&ctx,
+			draft.uid.as_str(),
+			1,
+			mintworks_invoice::service_api::LinePatch {
+				unit_price: Patch::Value(Money(80_000)),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap();
+	invoices
+		.patch_by_uid(&ctx, draft.uid.as_str(), None, Some(&eur), &none)
+		.await
+		.unwrap();
+	let line = &store.invoice_lines(draft.id).await.unwrap()[0];
+	assert_eq!(line.unit_price, Money(200), "800 HUF at 400, converted rather than repriced");
 }
 
 /// `currencies.price_round_step` is how a currency that displays no decimals is
@@ -1811,7 +2207,7 @@ async fn an_adhoc_line_gets_the_same_price_round_step_as_a_catalogue_one() {
 				name: "Tanacsadas".to_owned(),
 				description: None,
 				unit: "ora".to_owned(),
-				unit_price: raw,
+				unit_price: Some(raw),
 				vat_code: VatCode::Std27,
 				name_en: None,
 				prices: None,
@@ -1868,7 +2264,7 @@ async fn an_adhoc_line_gets_the_same_price_round_step_as_a_catalogue_one() {
 				draft.uid.as_str(),
 				2,
 				mintworks_invoice::service_api::LinePatch {
-					unit_price: Some(raw),
+					unit_price: Patch::Value(raw),
 					..Default::default()
 				},
 			)
@@ -1910,7 +2306,7 @@ async fn an_adhoc_line_gets_the_same_price_round_step_as_a_catalogue_one() {
 				name: "Tanacsadas".to_owned(),
 				description: None,
 				unit: "ora".to_owned(),
-				unit_price: Money(150),
+				unit_price: Some(Money(150)),
 				vat_code: VatCode::Std27,
 				name_en: None,
 				prices: None,
@@ -2651,7 +3047,7 @@ async fn a_moved_fulfilment_date_keeps_what_an_own_price_line_bills() {
 				name: "Tanacsadas".to_owned(),
 				description: None,
 				unit: "ora".to_owned(),
-				unit_price: Money(1_000_000),
+				unit_price: Some(Money(1_000_000)),
 				vat_code: VatCode::Std27,
 				name_en: None,
 				prices: Some(vec![price(3_000)]),
@@ -2734,7 +3130,7 @@ async fn a_moved_fulfilment_date_reprices_catalogue_lines_and_does_not_compound(
 				description: None,
 				unit: "ora".to_owned(),
 				// Catalogue prices are base-currency (HUF): 10 000.00 HUF an hour.
-				unit_price: Money(1_000_000),
+				unit_price: Some(Money(1_000_000)),
 				vat_code: VatCode::Std27,
 				name_en: None,
 				prices: None,
@@ -5088,7 +5484,7 @@ async fn a_minted_seller_owns_its_catalogue() {
 		name: "Berles".into(),
 		description: None,
 		unit: "nap".into(),
-		unit_price: Money(10_000),
+		unit_price: Some(Money(10_000)),
 		vat_code: VatCode::Std27,
 		name_en: None,
 		prices: None,
@@ -5562,7 +5958,7 @@ fn hour(
 		name: "Óra".to_owned(),
 		description: None,
 		unit: "ora".to_owned(),
-		unit_price: Money(1_000_000),
+		unit_price: Some(Money(1_000_000)),
 		vat_code: VatCode::Std27,
 		name_en: Some("Hour".to_owned()),
 		prices,
@@ -5683,6 +6079,96 @@ async fn a_currency_change_picks_up_the_catalogue_price_in_the_new_currency() {
 	assert_eq!(price(draft.id).await, Money(3_000), "the EUR price, not 10 000 HUF converted");
 	invoices.patch_by_uid(&ctx, uid, None, Some(&huf), &none).await.unwrap();
 	assert_eq!(price(draft.id).await, Money(1_000_000), "back to the base price, not 30 EUR unfed");
+}
+
+/// A price equal to the catalogue's is not an override, matching `edit_line`.
+#[tokio::test]
+async fn a_line_drafted_at_its_catalogue_price_reprices_on_currency_change() {
+	let db = TmpDb::new("catalogue-price-no-pin");
+	let (_app, invoices, store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	invoices
+		.create_service(&ctx, &hour(Some(vec![price_at("EUR", 3_000)])))
+		.await
+		.unwrap();
+	let req = NewDraft {
+		lines: vec![Line {
+			unit_price: Some(Money(1_000_000)),
+			..Line::code("HOUR", Qty(1_000_000))
+		}],
+		currency: Some(CurrencyCode::huf()),
+		..NewDraft::default()
+	};
+	let draft = invoices.draft(&ctx, &req).await.unwrap();
+	assert!(!store.invoice_lines(draft.id).await.unwrap()[0].caller_priced);
+	let eur = CurrencyCode::parse("EUR").unwrap();
+	invoices
+		.patch_by_uid(&ctx, draft.uid.as_str(), None, Some(&eur), &InvoicePatch::default())
+		.await
+		.unwrap();
+	let line = &store.invoice_lines(draft.id).await.unwrap()[0];
+	assert_eq!(line.unit_price, Money(3_000), "the EUR catalogue price, not 10 000 HUF converted");
+}
+
+#[tokio::test]
+async fn sync_services_refuses_a_blank_code() {
+	let db = TmpDb::new("sync-blank-code");
+	let (_app, invoices, _store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let def = mintworks_invoice::store::ServiceDef { code: " ".to_owned(), ..hour(None) };
+	let err = invoices.sync_services(&ctx, &[def]).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-CORE-VALIDATION");
+}
+
+#[tokio::test]
+async fn an_off_step_override_price_is_refused() {
+	let db = TmpDb::new("override-step");
+	let (_app, invoices, _store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	invoices.create_service(&ctx, &hour(None)).await.unwrap();
+	// HUF steps to whole forints, so 1234.56 is off it.
+	let req = NewDraft {
+		lines: vec![Line {
+			unit_price: Some(Money(123_456)),
+			..Line::code("HOUR", Qty(1_000_000))
+		}],
+		currency: Some(CurrencyCode::huf()),
+		..NewDraft::default()
+	};
+	assert_eq!(invoices.draft(&ctx, &req).await.unwrap_err().parts().1, "E-INV-LINE");
+}
+
+/// A client that echoes the line's current price on a qty edit must not pin it.
+#[tokio::test]
+async fn a_qty_only_patch_does_not_pin_a_catalogue_line() {
+	let db = TmpDb::new("qty-patch-no-pin");
+	let (_app, invoices, store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	invoices
+		.create_service(&ctx, &hour(Some(vec![price_at("EUR", 3_000)])))
+		.await
+		.unwrap();
+	let req = NewDraft {
+		lines: vec![Line::code("HOUR", Qty(1_000_000))],
+		currency: Some(CurrencyCode::huf()),
+		..NewDraft::default()
+	};
+	let draft = invoices.draft(&ctx, &req).await.unwrap();
+	let echo = mintworks_invoice::service_api::LinePatch {
+		qty: Some(Qty(2_000_000)),
+		unit_price: Patch::Value(Money(1_000_000)),
+		..Default::default()
+	};
+	invoices.edit_line(&ctx, draft.uid.as_str(), 1, echo).await.unwrap();
+	assert!(!store.invoice_lines(draft.id).await.unwrap()[0].caller_priced);
+
+	let eur = CurrencyCode::parse("EUR").unwrap();
+	invoices
+		.patch_by_uid(&ctx, draft.uid.as_str(), None, Some(&eur), &InvoicePatch::default())
+		.await
+		.unwrap();
+	let line = &store.invoice_lines(draft.id).await.unwrap()[0];
+	assert_eq!(line.unit_price, Money(3_000), "repriced from the catalogue");
 }
 
 struct Scale;
@@ -6812,11 +7298,14 @@ async fn bulk_services_refuse_an_ambiguous_decimal_and_match_by_code() {
 		"decimalDot": "thousands",
 	});
 	let r = invoices.bulk_services(&ctx, &body).await.unwrap();
-	assert_eq!(statuses(&r), ["create", "skip", "error", "error", "error"], "{r}");
+	assert_eq!(statuses(&r), ["create", "skip", "create", "error", "error"], "{r}");
 	assert_eq!(r["results"][1]["uid"], r["results"][0]["uid"]);
-	assert_eq!(r["results"][2]["error"], "unitPrice is required for a new item");
+	assert!(r["results"][2]["warning"].is_string(), "{r}");
+	assert!(r["results"][0].get("warning").is_none(), "{r}");
+	let priceless = invoices.service_by_code(&ctx, "NEW").await.unwrap();
+	assert_eq!(priceless.unit_price, None, "a row without unitPrice creates a priceless item");
 	let amb = invoices.service_by_code(&ctx, "AMB").await.unwrap();
-	assert_eq!((amb.name.as_str(), amb.unit_price), ("Ketes", Money(1_250_000)));
+	assert_eq!((amb.name.as_str(), amb.unit_price), ("Ketes", Some(Money(1_250_000))));
 
 	let body = serde_json::json!({
 		"rows": [{ "code": "AMB", "unitPrice": "99,5" }],
@@ -6825,7 +7314,7 @@ async fn bulk_services_refuse_an_ambiguous_decimal_and_match_by_code() {
 	let r = invoices.bulk_services(&ctx, &body).await.unwrap();
 	assert_eq!(statuses(&r), ["update"], "{r}");
 	let amb = invoices.service_by_code(&ctx, "AMB").await.unwrap();
-	assert_eq!((amb.name.as_str(), amb.unit_price), ("Ketes", Money(9_950)));
+	assert_eq!((amb.name.as_str(), amb.unit_price), ("Ketes", Some(Money(9_950))));
 }
 
 /// The operator's cross-org list and detail reach every org's invoice with its buyer; an org

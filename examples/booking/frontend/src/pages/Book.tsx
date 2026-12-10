@@ -34,7 +34,8 @@ export function Book() {
 	const loadError = services.error ?? bookings.error ?? parties.error
 	if (loadError) return <ErrorBanner message={errMsg(loadError)} />
 
-	const catalogue = services.data?.items ?? []
+	// A service with no base price cannot be checked out, so the server refuses to book it.
+	const catalogue = (services.data?.items ?? []).filter((s) => s.unitPrice)
 	const rows = bookings.data?.items ?? []
 	// Display only: `claim_unbilled` claims *every* unbilled row server-side, so a truncated
 	// page still checks out the whole set.
@@ -232,9 +233,11 @@ function ServiceCard({
 			}`}
 		>
 			<div className="font-medium text-slate-900">{service.name}</div>
-			<div className="mt-1 text-sm text-slate-600">
-				{formatMoney(service.unitPrice, LOCALE)} / {service.unit}
-			</div>
+			{service.unitPrice && (
+				<div className="mt-1 text-sm text-slate-600">
+					{formatMoney(service.unitPrice, LOCALE)} / {service.unit}
+				</div>
+			)}
 		</button>
 	)
 }

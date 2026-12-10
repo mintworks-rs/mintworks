@@ -236,7 +236,7 @@ export const hu: Record<Key, string> = {
 
 	'services.title': 'Szolgáltatások',
 	'services.intro':
-		'Amit értékesít. A számla katalógustétele innen veszi az árat, a mennyiségi egységet és az áfakódot.',
+		'Amit értékesít. A számla katalógustétele innen veszi a mennyiségi egységet és az áfakódot; az ár csak alapérték, amelyet a tétel felülírhat, és üresen is hagyható.',
 	'services.new': 'Új szolgáltatás',
 	'services.edit': 'Szolgáltatás szerkesztése',
 	'services.saved': 'A szolgáltatás mentve.',
@@ -325,6 +325,7 @@ export const hu: Record<Key, string> = {
 	'composer.kind.catalogue': 'Katalógusból',
 	'composer.kind.adhoc': 'Egyedi',
 	'composer.unitFixed': 'A tétel létrejötte után nem módosítható.',
+	'composer.priceDefault': 'Üresen a katalógusár érvényes.',
 	'composer.totals': 'Összesítés',
 	'composer.total': 'Összesen',
 	'composer.payable': 'Fizetendő (kerekítve)',

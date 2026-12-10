@@ -791,8 +791,9 @@ pub fn parse_emails(raw: &str) -> ClResult<Vec<String>> {
 	serde_json::from_str(raw).map_err(|e| Error::internal(format!("billing_parties.emails: {e}")))
 }
 
-/// A `services` row. `unit_price` is in the base currency; `vat_code` is only the default,
-/// because [`crate::taxrule::determine`] can override it for the buyer's zone.
+/// A `services` row. `unit_price` is in the base currency, `None` = no catalogue price (each
+/// line supplies its own); `vat_code` is only the default, because [`crate::taxrule::determine`]
+/// can override it for the buyer's zone.
 #[derive(Clone, Debug)]
 pub struct Service {
 	pub id: i64,
@@ -802,7 +803,7 @@ pub struct Service {
 	pub name: String,
 	pub description: Option<String>,
 	pub unit: String,
-	pub unit_price: Money,
+	pub unit_price: Option<Money>,
 	pub vat_code: VatCode,
 	pub active: bool,
 	pub created_at: Timestamp,
@@ -838,11 +839,15 @@ pub struct OrgCurrency {
 /// `code` is the identity, so renaming a plan is an update and never a second row.
 #[derive(Clone, Debug)]
 pub struct ServiceDef {
+	/// Blank on `create_service` stores no code (`NULL`, so the per-org uniqueness ignores it);
+	/// `sync_services` keys on it and needs one.
 	pub code: String,
 	pub name: String,
 	pub description: Option<String>,
 	pub unit: String,
-	pub unit_price: Money,
+	/// `None` = no catalogue price on create; `sync_services` keeps the stored one, so an absent
+	/// price never clears it and only `update_service` with null makes an item priceless.
+	pub unit_price: Option<Money>,
 	pub vat_code: VatCode,
 	pub name_en: Option<String>,
 	/// See [`Service::product`]. `None` keeps the stored flag (`sync_services`) or sets `false`,
@@ -859,7 +864,8 @@ pub struct ServicePatch {
 	pub name: Option<String>,
 	pub description: Patch<String>,
 	pub unit: Option<String>,
-	pub unit_price: Option<Money>,
+	/// `Null` clears the catalogue price.
+	pub unit_price: Patch<Money>,
 	pub vat_code: Option<VatCode>,
 	pub active: Option<bool>,
 	pub name_en: Patch<String>,

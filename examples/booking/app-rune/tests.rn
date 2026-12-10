@@ -171,6 +171,19 @@ pub async fn a_bad_booking_is_refused_before_a_row() {
 	assert_eq!(listed.body.items.len(), 0);
 }
 
+/// A priceless service is refused at `book`, before a row a checkout could never draft.
+#[test]
+pub async fn a_service_without_a_price_cannot_be_booked() {
+	let s = test::session()?;
+	invoice::update_service(test::system().await?, "CONSULT", #{ unitPrice: () }).await?;
+	let r = test::request("POST", "/api/bookings", Some(`${s.token}`),
+		#{ serviceCode: "CONSULT", occurredOn: "2026-09-10", qtyE6: 1000000 }).await?;
+	assert_eq!(r.status, 400);
+	assert_eq!(r.body.error.errCode, "E-CORE-VALIDATION");
+	let listed = test::request("GET", "/api/bookings", Some(`${s.token}`), ()).await?;
+	assert_eq!(listed.body.items.len(), 0);
+}
+
 /// **This is the case that proves the one-transaction design.** The Rust twin needs a pre-check
 /// in `book` plus a release-on-validation-failure path in `checkout` to reach the same end
 /// state; here the transaction rolls the whole thing back and there is nothing to release.

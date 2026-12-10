@@ -321,7 +321,7 @@ async fn service(store: &SqliteStore, org_id: i64) -> mintworks_invoice::Service
 				name: "Matrix".into(),
 				description: None,
 				unit: "db".into(),
-				unit_price: Money(100_000),
+				unit_price: Some(Money(100_000)),
 				vat_code: VatCode::Std27,
 				name_en: None,
 				prices: None,

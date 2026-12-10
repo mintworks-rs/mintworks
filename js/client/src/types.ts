@@ -150,7 +150,10 @@ export interface ServiceView {
 	name: string
 	description: string | null
 	unit: string
-	unitPrice: MoneyWire
+	/** `null` = no catalogue price: each line supplies its own. */
+	unitPrice: MoneyWire | null
+	/** The base currency every `unitPrice` is in. */
+	currency: string
 	vatCode: string
 	active: boolean
 	/** Goods, reported to NAV as `PRODUCT`; false is a service. */
@@ -183,8 +186,14 @@ export interface LineView {
 	note: string | null
 	/** Goods (`lineNatureIndicator = PRODUCT`); a snapshot taken at drafting. */
 	product: boolean
+	/** A catalogue line whose price is the seller's override, not the catalogue's. */
+	callerPriced: boolean
+	/** A catalogue line (it has a service, coded or not); `false` is an ad-hoc line. */
+	hasService: boolean
 	/** The catalogue service's code; absent on a free-text line or a service without one. */
 	serviceCode?: string
+	/** The catalogue service's uid; absent on a free-text line. */
+	serviceUid?: string
 }
 
 export interface VatGroupView {

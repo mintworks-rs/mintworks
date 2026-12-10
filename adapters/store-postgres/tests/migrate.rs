@@ -63,7 +63,7 @@ async fn a_fresh_database_gets_the_framework_schema_and_a_rerun_is_a_no_op() {
 
 static SEEN: AtomicI64 = AtomicI64::new(-1);
 
-/// Undoes blocks 12–36 of `migrations.rs` and stamps v11. A new block needs its undo added here.
+/// Undoes blocks 12–37 of `migrations.rs` and stamps v11. A new block needs its undo added here.
 /// Block 19 rebuilds the filing tables, so the stubs carry only what blocks 13 and 17 touch.
 async fn rewind_to_v11(store: &PgStore) {
 	sqlx::raw_sql(
@@ -88,6 +88,7 @@ async fn rewind_to_v11(store: &PgStore) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v37(store).await;
 	undo_v36(store).await;
 	undo_v35(store).await;
 	undo_v34(store).await;
@@ -144,6 +145,14 @@ async fn undo_v32_to_v30(store: &PgStore) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+}
+
+/// Undoes block 37: a service without a catalogue price.
+async fn undo_v37(store: &PgStore) {
+	sqlx::raw_sql("ALTER TABLE services ALTER COLUMN unit_price SET NOT NULL;")
+		.execute(store.write_pool())
+		.await
+		.unwrap();
 }
 
 /// Undoes block 36: blob ownership.
@@ -331,6 +340,7 @@ async fn a_v32_membership_inherits_after_the_upgrade() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v37(&store).await;
 	undo_v36(&store).await;
 	undo_v35(&store).await;
 	undo_v34(&store).await;
@@ -363,6 +373,7 @@ async fn a_v35_blob_keeps_its_rows_and_gains_the_owner_check() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v37(&store).await;
 	undo_v36(&store).await;
 	let root: i64 = sqlx::query_scalar("SELECT id FROM orgs WHERE kind = 'ROOT'")
 		.fetch_one(store.read_pool())
@@ -423,11 +434,43 @@ async fn a_v35_blob_keeps_its_rows_and_gains_the_owner_check() {
 	}
 }
 
+/// Block 37 drops `NOT NULL` from `services.unit_price`; a v36 service comes through.
+#[tokio::test]
+async fn a_v36_service_keeps_its_row_and_loses_not_null() {
+	let db = test_db!();
+	let store = db.open().await;
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v37(&store).await;
+	sqlx::raw_sql(
+		"INSERT INTO services (id, uid, org_id, code, name, unit_price, vat_code, created_at,
+		   updated_at)
+		   VALUES (900, 'svc_m', (SELECT id FROM orgs WHERE kind = 'ROOT'), 'M', 'M', 100,
+		   'STD27', 0, 0);",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	sqlx::query("UPDATE schema_version SET version = 36 WHERE module = $1")
+		.bind(schema::MODULE_NAME)
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+
+	let cleared = sqlx::query("UPDATE services SET unit_price = NULL WHERE id = 900")
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	assert_eq!(cleared.rows_affected(), 1, "the v36 service did not survive the upgrade");
+}
+
 #[tokio::test]
 async fn a_v25_database_keeps_its_flag_values_as_booleans() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v37(&store).await;
 	undo_v36(&store).await;
 	undo_v35(&store).await;
 	undo_v34(&store).await;
@@ -478,6 +521,7 @@ async fn a_v19_database_gains_the_comparison_columns() {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v37(&store).await;
 	undo_v36(&store).await;
 	undo_v35(&store).await;
 	undo_v34(&store).await;

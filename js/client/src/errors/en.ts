@@ -106,6 +106,7 @@ export const ERRORS_EN: ErrorDict = {
 	'E-INV-VATHUF': 'The HUF VAT amount is missing.',
 	'E-INV-NO-RATE': 'No exchange rate is available for that date.',
 	'E-INV-NO-PRICE': 'This service has no price in that currency.',
+	'E-INV-PRICE-REQUIRED': 'This item has no catalogue price: give the line a unit price.',
 	'E-INV-RATE': 'Changing the rate needs a currency as well.',
 	'E-INV-CURRENCY-DISABLED': 'That currency is not enabled.',
 	'E-INV-VAT-CODE': 'Not a valid VAT code.',

@@ -40,6 +40,16 @@ fn tri<T>(o: &Object, k: &str, f: impl Fn(&Value) -> R<T>) -> R<Option<Option<T>
 	}
 }
 
+/// [`tri`] for the [`Patch`] fields, parsing a present value with `f`. `o.get`, not `get`: that
+/// one reads `()` as absent.
+fn patch_by<T>(o: &Object, k: &str, f: impl Fn(&Value) -> R<T>) -> R<Patch<T>> {
+	match o.get(k) {
+		None => Ok(Patch::Undefined),
+		Some(v) if is_unit(v) => Ok(Patch::Null),
+		Some(v) => Ok(Patch::Value(f(v)?)),
+	}
+}
+
 /// A script `Money` carries minor units and a currency already, so no scale-aware parse of a
 /// decimal string is needed on the way in — unlike the route layer's `*Body` types.
 fn money_of(v: &Value) -> R<(CoreMoney, CurrencyCode)> {
@@ -771,16 +781,23 @@ fn line_of(v: &Value, cur: &CurrencyCode) -> R<mintworks_invoice::draft::Line> {
 	use mintworks_invoice::draft::Line;
 	let o = object(v, "a line")?;
 	let qty = qty_of(need(&o, "qty")?)?;
+	let unit_price = get(&o, "unitPrice").map(|v| money_in(v, cur)).transpose()?;
+	let vat_code = get(&o, "vatCode").map(|v| de(v, "vatCode")).transpose()?;
+	let service_uid = str_of(&o, "serviceUid")?;
 	let mut line = match str_of(&o, "serviceCode")? {
-		// A catalogue line takes price, unit, description and VAT code from the `services` row;
-		// asserting them here is refused by `draft::resolve`, not silently discarded.
-		Some(code) => Line::code(code, qty),
+		// `unitPrice` overrides the catalogue price for any ctx that may draft, so an app forwarding
+		// customer lines strips it itself (script-api.md); `vatCode`/`product` are forwarded for
+		// `resolve` to refuse, and so is `serviceUid` beside a `serviceCode`.
+		Some(code) => Line { unit_price, vat_code, service_uid, ..Line::code(code, qty) },
+		None if service_uid.is_some() => {
+			Line { unit_price, vat_code, service_uid, code: None, ..Line::code("", qty) }
+		}
 		None => Line::adhoc(
 			req_str(&o, "description")?,
 			req_str(&o, "unit")?,
 			qty,
-			money_in(need(&o, "unitPrice")?, cur)?,
-			de(need(&o, "vatCode")?, "vatCode")?,
+			unit_price.ok_or_else(|| bad("unitPrice is required"))?,
+			vat_code.ok_or_else(|| bad("vatCode is required"))?,
 		),
 	};
 	line.discount = get(&o, "discount").map(|v| discount_of(v, cur)).transpose()?;
@@ -833,7 +850,10 @@ fn service_def_of(v: &Value, cur: &CurrencyCode) -> R<mintworks_invoice::store::
 		name: req_str(&o, "name")?,
 		description: str_of(&o, "description")?,
 		unit: req_str(&o, "unit")?,
-		unit_price: money_in(need(&o, "unitPrice")?, cur)?,
+		unit_price: get(&o, "unitPrice")
+			.filter(|v| !is_unit(v))
+			.map(|v| money_in(v, cur))
+			.transpose()?,
 		vat_code: de(need(&o, "vatCode")?, "vatCode")?,
 		name_en: str_of(&o, "nameEn")?,
 		prices: prices_of(&o)?,
@@ -865,7 +885,8 @@ fn service_patch_of(v: &Value, cur: &CurrencyCode) -> R<mintworks_invoice::store
 		name: str_of(&o, "name")?,
 		description: patch_of(&o, "description")?,
 		unit: str_of(&o, "unit")?,
-		unit_price: get(&o, "unitPrice").map(|v| money_in(v, cur)).transpose()?,
+		// Absent keeps the price, `()` clears it (a priceless item).
+		unit_price: patch_by(&o, "unitPrice", |v| money_in(v, cur))?,
 		vat_code: get(&o, "vatCode").map(|v| de(v, "vatCode")).transpose()?,
 		active: get(&o, "active").map(|v| de(v, "active")).transpose()?,
 		name_en: patch_of(&o, "nameEn")?,
@@ -879,7 +900,7 @@ fn line_patch_of(v: &Value, cur: &CurrencyCode) -> R<mintworks_invoice::service_
 	Ok(mintworks_invoice::service_api::LinePatch {
 		description: str_of(&o, "description")?,
 		qty: get(&o, "qty").map(qty_of).transpose()?,
-		unit_price: get(&o, "unitPrice").map(|v| money_in(v, cur)).transpose()?,
+		unit_price: patch_by(&o, "unitPrice", |v| money_in(v, cur))?,
 		vat_code: get(&o, "vatCode").map(|v| de(v, "vatCode")).transpose()?,
 		discount: tri(&o, "discount", |v| discount_of(v, cur))?,
 		discount_description: tri(&o, "discountDescription", string_of)?,
@@ -928,7 +949,8 @@ fn service_json(s: &mintworks_invoice::store::Service, cur: &CurrencyCode) -> Js
 		"name": s.name,
 		"description": s.description,
 		"unit": s.unit,
-		"unitPrice": s.unit_price.to_wire(cur),
+		"unitPrice": s.unit_price.map(|m| m.to_wire(cur)),
+		"currency": cur,
 		"vatCode": s.vat_code,
 		"active": s.active,
 		"product": s.product,
@@ -1136,6 +1158,14 @@ mod tests {
 		assert_eq!(tri(&o, "missing", string_of).unwrap(), None);
 		assert_eq!(tri(&o, "cleared", string_of).unwrap(), Some(None));
 		assert_eq!(tri(&o, "set", string_of).unwrap(), Some(Some("x".to_owned())));
+	}
+
+	#[test]
+	fn patch_by_tells_absent_null_and_value_apart() {
+		let o = obj(&[("cleared", unit()), ("set", text("x"))]);
+		assert_eq!(patch_by(&o, "missing", string_of).unwrap(), Patch::Undefined);
+		assert_eq!(patch_by(&o, "cleared", string_of).unwrap(), Patch::Null);
+		assert_eq!(patch_by(&o, "set", string_of).unwrap(), Patch::Value("x".to_owned()));
 	}
 
 	/// `money(…)` is the only door: a Rune float can never become an amount, and a currency that

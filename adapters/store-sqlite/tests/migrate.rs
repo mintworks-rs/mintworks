@@ -214,6 +214,7 @@ async fn a_v48_database_gains_the_comparison_columns() {
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
 	let before = shape(store.read_pool()).await;
+	sqlx::raw_sql(UNDO_V65).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V63_V62).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(
@@ -266,6 +267,7 @@ async fn a_v60_membership_inherits_after_the_upgrade() {
 	let db = TmpDb::new("v60-inherits");
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	sqlx::raw_sql(UNDO_V65).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V63_V62).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(
@@ -304,6 +306,7 @@ async fn a_v61_budget_windows_keep_their_rows() {
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
 	let before = shape(store.read_pool()).await;
+	sqlx::raw_sql(UNDO_V65).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V63_V62).execute(store.write_pool()).await.unwrap();
 	sqlx::query("INSERT INTO spend_budget_windows VALUES ('s', 3600, 5, 0)")
@@ -341,6 +344,7 @@ async fn a_v63_blob_keeps_its_rows_and_gains_the_owner_check() {
 		.unwrap();
 	// The referencing rows go in after the rebuild: the pool has FKs on, so `DROP TABLE blobs`
 	// would cascade into them.
+	sqlx::raw_sql(UNDO_V65).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
 	let seed = format!(
 		"INSERT INTO blobs (id, uid, org_id, sha256, mime, size, created_at)
@@ -399,6 +403,76 @@ async fn a_v63_blob_keeps_its_rows_and_gains_the_owner_check() {
 		.await;
 		assert!(refused.is_err(), "{uid} must fail the one-owner CHECK");
 	}
+	assert_eq!(shape(store.read_pool()).await, before);
+}
+
+/// Rewinds block 65: `services.unit_price` back to `NOT NULL`. Run before any older rewind.
+/// Needs an empty `services`: the pool has FKs on, so `DROP TABLE services` would cascade into
+/// `service_prices`.
+const UNDO_V65: &str = "CREATE TABLE services_v64 (
+		id INTEGER NOT NULL PRIMARY KEY, uid TEXT NOT NULL UNIQUE,
+		org_id INTEGER NOT NULL REFERENCES orgs(id), code TEXT, name TEXT NOT NULL,
+		description TEXT, unit TEXT NOT NULL DEFAULT 'db', unit_price INTEGER NOT NULL,
+		vat_code TEXT NOT NULL
+			CHECK (vat_code IN ('STD27','RED18','RED05','AAM','TAM','EUFAD37','HO','ATK')),
+		active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+		created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, name_en TEXT,
+		product INTEGER NOT NULL DEFAULT 0 CHECK (product IN (0,1)));
+	 DROP TABLE services;
+	 ALTER TABLE services_v64 RENAME TO services;
+	 CREATE UNIQUE INDEX idx_service_code   ON services(org_id, code);
+	 CREATE INDEX        idx_service_active ON services(org_id, active, name);";
+
+/// Block 65 rebuilds `services`; a v64 service and the rows pointing at it come through.
+#[tokio::test]
+async fn a_v64_service_keeps_its_rows_and_loses_not_null() {
+	let db = TmpDb::new("v64-services");
+	let store = open(&db).await;
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+	let before = shape(store.read_pool()).await;
+	let root: i64 = sqlx::query_scalar("SELECT id FROM orgs WHERE kind = 'ROOT'")
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	sqlx::raw_sql(UNDO_V65).execute(store.write_pool()).await.unwrap();
+	let seed = format!(
+		"INSERT INTO services (id, uid, org_id, code, name, unit_price, vat_code, created_at,
+		   updated_at) VALUES (900, 'svc_m', {root}, 'M', 'M', 100, 'STD27', 0, 0);
+		 INSERT INTO service_prices (service_id, currency, unit_price) VALUES (900, 'HUF', 100);
+		 INSERT INTO sellers (id, uid, org_id, nav_base_url, created_at)
+		   VALUES (900, 'sel_m', {root}, '', 0);
+		 INSERT INTO invoices (id, uid, org_id, seller_id, currency, created_at, updated_at)
+		   VALUES (900, 'inv_m', {root}, 900, 'HUF', 0, 0);
+		 INSERT INTO invoice_lines (invoice_id, line_no, service_id, description, unit, qty,
+		   unit_price, net, vat_code, vat_rate_bp)
+		   VALUES (900, 1, 900, 'M', 'db', 1000000, 100, 100, 'STD27', 2700);"
+	);
+	sqlx::raw_sql(sqlx::AssertSqlSafe(seed))
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	sqlx::query("UPDATE schema_version SET version = 64 WHERE module = ?")
+		.bind(schema::MODULE_NAME)
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+
+	store.migrate(&[FRAMEWORK]).await.unwrap();
+
+	for table in ["service_prices", "invoice_lines"] {
+		let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+			"SELECT COUNT(*) FROM {table} WHERE service_id = 900"
+		)))
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+		assert_eq!(n, 1, "{table} lost its row");
+	}
+	let cleared = sqlx::query("UPDATE services SET unit_price = NULL WHERE id = 900")
+		.execute(store.write_pool())
+		.await
+		.unwrap();
+	assert_eq!(cleared.rows_affected(), 1, "the v64 service did not survive the upgrade");
 	assert_eq!(shape(store.read_pool()).await, before);
 }
 

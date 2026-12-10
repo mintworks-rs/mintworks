@@ -215,7 +215,11 @@ fn service_row(row: &SqliteRow) -> ClResult<Service> {
 		name: row.try_get("name").db()?,
 		description: row.try_get("description").db()?,
 		unit: row.try_get("unit").db()?,
-		unit_price: read_money(row.try_get("unit_price").db()?)?,
+		unit_price: row
+			.try_get::<Option<i64>, _>("unit_price")
+			.db()?
+			.map(read_money)
+			.transpose()?,
 		vat_code: row.try_get::<String, _>("vat_code").db()?.parse()?,
 		active: row.try_get("active").db()?,
 		created_at: Timestamp(row.try_get("created_at").db()?),
@@ -1595,7 +1599,8 @@ impl InvoiceStore for SqliteStore {
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT (org_id, code) DO UPDATE SET
 					name = excluded.name, description = excluded.description,
-					unit = excluded.unit, unit_price = excluded.unit_price,
+					unit = excluded.unit,
+					unit_price = COALESCE(excluded.unit_price, services.unit_price),
 					vat_code = excluded.vat_code, updated_at = excluded.updated_at,
 					name_en = excluded.name_en,
 					product = COALESCE(?, services.product)
@@ -1607,7 +1612,7 @@ impl InvoiceStore for SqliteStore {
 			.bind(&d.name)
 			.bind(&d.description)
 			.bind(&d.unit)
-			.bind(d.unit_price.0)
+			.bind(d.unit_price.map(|m| m.0))
 			.bind(d.vat_code.as_str())
 			.bind(now.0)
 			.bind(now.0)
@@ -1696,11 +1701,11 @@ impl InvoiceStore for SqliteStore {
 		)
 		.bind(uid.as_str())
 		.bind(org_id)
-		.bind(&d.code)
+		.bind(Some(&d.code).filter(|c| !c.trim().is_empty()))
 		.bind(&d.name)
 		.bind(&d.description)
 		.bind(&d.unit)
-		.bind(d.unit_price.0)
+		.bind(d.unit_price.map(|m| m.0))
 		.bind(d.vat_code.as_str())
 		.bind(now.0)
 		.bind(now.0)
@@ -1731,7 +1736,7 @@ impl InvoiceStore for SqliteStore {
 				name        = COALESCE(?, name),
 				description = CASE ? WHEN 1 THEN ? ELSE description END,
 				unit        = COALESCE(?, unit),
-				unit_price  = COALESCE(?, unit_price),
+				unit_price  = CASE ? WHEN 1 THEN ? ELSE unit_price END,
 				vat_code    = COALESCE(?, vat_code),
 				active      = COALESCE(?, active),
 				name_en     = CASE ? WHEN 1 THEN ? ELSE name_en END,
@@ -1745,7 +1750,8 @@ impl InvoiceStore for SqliteStore {
 		.bind(!p.description.is_undefined())
 		.bind(p.description.value())
 		.bind(&p.unit)
-		.bind(p.unit_price.map(|m| m.0))
+		.bind(!p.unit_price.is_undefined())
+		.bind(p.unit_price.value().map(|m| m.0))
 		.bind(p.vat_code.map(mintworks_invoice::VatCode::as_str))
 		.bind(p.active)
 		.bind(!p.name_en.is_undefined())

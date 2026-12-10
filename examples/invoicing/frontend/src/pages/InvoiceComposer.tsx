@@ -682,7 +682,7 @@ export function Review({
 }
 
 interface LineDraft {
-	serviceCode: string
+	serviceUid: string
 	description: string
 	unit: string
 	qty: string
@@ -691,10 +691,11 @@ interface LineDraft {
 }
 
 /**
- * Two line kinds, as the API models them: a **catalogue** line carries `serviceCode` and takes
- * price, unit, description and VAT code from the `services` row — supplying a price as well is
- * refused — and an ad-hoc line needs all four. On an edit the kind is fixed and `unit` is not
- * patchable (`invoices.rn::line_patch`).
+ * Two line kinds, as the API models them: a **catalogue** line carries `serviceUid` and takes
+ * unit, description and VAT code from the `services` row, and its price too unless the line
+ * gives one (required on a priceless service); an ad-hoc line needs all four. On an edit the
+ * kind is fixed, `unit` is not patchable (`invoices.rn::line_patch`) and a serviced line's VAT
+ * code is not either.
  */
 function LineForm({
 	uid,
@@ -718,7 +719,7 @@ function LineForm({
 	const [picked, setCatalogue] = useState<boolean | null>(null)
 	const catalogue = picked ?? (line === null && services.data?.items.length !== 0)
 	const [f, setF] = useState<LineDraft>({
-		serviceCode: '',
+		serviceUid: '',
 		description: line?.description ?? '',
 		unit: line?.unit ?? 'db',
 		qty: line?.qty ?? '1',
@@ -728,9 +729,35 @@ function LineForm({
 	const [error, setError] = useState<string | null>(null)
 	const set = (k: keyof LineDraft, v: string) => setF((p) => ({ ...p, [k]: v }))
 
-	const incomplete = catalogue
-		? f.serviceCode === '' || f.qty.trim() === ''
-		: f.description.trim() === '' || f.unit.trim() === '' || f.qty.trim() === ''
+	const priceOf = (uid: string | undefined) =>
+		services.data?.items.find((s) => s.uid === uid)?.unitPrice
+	// An edited line of a priceless service cannot fall back to a catalogue price.
+	const editPriceless = !!line?.hasService && priceOf(line.serviceUid) === null
+	const priceless = (catalogue && priceOf(f.serviceUid) === null) || editPriceless
+	const incomplete =
+		(priceless && f.unitPrice.trim() === '') ||
+		(catalogue
+			? f.serviceUid === '' || f.qty.trim() === ''
+			: f.description.trim() === '' || f.unit.trim() === '' || f.qty.trim() === '')
+	const price = f.unitPrice.trim()
+	const priceField = (
+		<Field
+			label={t('services.unitPrice')}
+			htmlFor="line-price"
+			required={priceless}
+			hint={
+				catalogue && line === null && !priceless
+					? t('composer.priceDefault')
+					: t('services.priceHint', { currency })
+			}
+		>
+			<Input
+				inputMode="decimal"
+				value={f.unitPrice}
+				onChange={(e) => set('unitPrice', e.target.value)}
+			/>
+		</Field>
+	)
 
 	async function submit(e: React.FormEvent) {
 		e.preventDefault()
@@ -742,20 +769,29 @@ function LineForm({
 					patch: {
 						description: f.description.trim(),
 						qty: f.qty.trim(),
-						vatCode: f.vatCode,
-						...(f.unitPrice.trim() === ''
-							? {}
-							: { unitPrice: { amount: f.unitPrice.trim(), currency } })
+						// A serviced line's VAT code is the service's: sending it is refused.
+						...(line.hasService ? {} : { vatCode: f.vatCode }),
+						// Blank returns a serviced line to its catalogue price; the server ignores an
+						// unchanged one, so a qty edit does not pin the line.
+						...(price !== ''
+							? { unitPrice: { amount: price, currency } }
+							: line.hasService
+								? { unitPrice: null }
+								: {})
 					}
 				})
 			} else if (catalogue) {
-				await onCreate({ serviceCode: f.serviceCode, qty: f.qty.trim() })
+				await onCreate({
+					serviceUid: f.serviceUid,
+					qty: f.qty.trim(),
+					...(price === '' ? {} : { unitPrice: { amount: price, currency } })
+				})
 			} else {
 				await onCreate({
 					description: f.description.trim(),
 					unit: f.unit.trim(),
 					qty: f.qty.trim(),
-					unitPrice: { amount: f.unitPrice.trim(), currency },
+					unitPrice: { amount: price, currency },
 					vatCode: f.vatCode
 				})
 			}
@@ -793,19 +829,22 @@ function LineForm({
 			)}
 
 			{catalogue && line === null ? (
-				<Field label={t('nav.services')} htmlFor="line-service" required>
-					<Select
-						value={f.serviceCode}
-						onChange={(e) => set('serviceCode', e.target.value)}
-					>
-						<option value="">{t('composer.pickService')}</option>
-						{(services.data?.items ?? []).map((s) => (
-							<option key={s.uid} value={s.code ?? ''}>
-								{s.name}
-							</option>
-						))}
-					</Select>
-				</Field>
+				<>
+					<Field label={t('nav.services')} htmlFor="line-service" required>
+						<Select
+							value={f.serviceUid}
+							onChange={(e) => set('serviceUid', e.target.value)}
+						>
+							<option value="">{t('composer.pickService')}</option>
+							{(services.data?.items ?? []).map((s) => (
+								<option key={s.uid} value={s.uid}>
+									{s.name}
+								</option>
+							))}
+						</Select>
+					</Field>
+					{priceField}
+				</>
 			) : (
 				<>
 					<Field label={t('composer.lineDescription')} htmlFor="line-desc" required>
@@ -827,20 +866,14 @@ function LineForm({
 								onChange={(e) => set('unit', e.target.value)}
 							/>
 						</Field>
-						<Field
-							label={t('services.unitPrice')}
-							htmlFor="line-price"
-							hint={t('services.priceHint', { currency })}
-						>
-							<Input
-								inputMode="decimal"
-								value={f.unitPrice}
-								onChange={(e) => set('unitPrice', e.target.value)}
-							/>
-						</Field>
+						{priceField}
 					</div>
 					<Field label={t('services.vatCode')} htmlFor="line-vat" required>
-						<Select value={f.vatCode} onChange={(e) => set('vatCode', e.target.value)}>
+						<Select
+							value={f.vatCode}
+							disabled={!!line?.hasService}
+							onChange={(e) => set('vatCode', e.target.value)}
+						>
 							{VAT_CODES.map((c) => (
 								<option key={c} value={c}>
 									{c}
