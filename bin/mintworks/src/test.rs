@@ -266,7 +266,10 @@ struct CaseDb {
 }
 
 impl CaseDb {
-	#[cfg_attr(not(feature = "postgres"), allow(clippy::unused_async))]
+	#[cfg_attr(
+		not(feature = "postgres"),
+		allow(clippy::unused_async, clippy::unused_async_trait_impl)
+	)]
 	async fn new(name: &str, case: usize, pg: Option<&PgRun>) -> ClResult<Self> {
 		let _ = (&pg, case);
 		Ok(Self {

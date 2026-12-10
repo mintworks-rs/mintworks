@@ -28,10 +28,10 @@ struct SqliteHarness {
 impl AppDbHarness for SqliteHarness {
 	type Db = SqliteAppDb;
 
-	async fn fresh(name: &str) -> Option<Self> {
+	fn fresh(name: &str) -> impl Future<Output = Option<Self>> {
 		let dir = std::env::temp_dir().join(format!("appdb-{}-{name}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
-		Some(Self { db: SqliteAppDb::new(dir.join("app.db")), dir })
+		std::future::ready(Some(Self { db: SqliteAppDb::new(dir.join("app.db")), dir }))
 	}
 
 	fn db(&self) -> &SqliteAppDb {

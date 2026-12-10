@@ -54,8 +54,8 @@ pub fn decrypt_exchange_token(encoded: &str, exchange_key: &[u8]) -> ClResult<St
 		return Err(err("encodedExchangeToken is not a whole number of AES blocks"));
 	}
 	let cipher = Aes128::new(&key.into());
-	for block in buf.chunks_exact_mut(BLOCK) {
-		let block: &mut Block<Aes128> = block.try_into().map_err(|_| err("AES block size"))?;
+	for block in buf.as_chunks_mut::<BLOCK>().0 {
+		let block: &mut Block<Aes128> = block.into();
 		cipher.decrypt_block(block);
 	}
 	strip_padding(&mut buf);

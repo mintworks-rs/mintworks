@@ -1,5 +1,9 @@
 [profile.dev]
 debug = "line-tables-only"
+split-debuginfo = "unpacked"	# less debuginfo for the linker to process on Linux
+
+[profile.dev.package."*"]
+debug = false	# no debuginfo for dependencies; workspace crates keep line tables
 
 [profile.dev.build-override]
 opt-level = 3

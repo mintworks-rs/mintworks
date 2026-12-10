@@ -2017,7 +2017,7 @@ impl AuthStore for PgStore {
 					let is_it = |a: Option<&str>| {
 						a.is_some_and(|a| addresses.iter().any(|e| a.eq_ignore_ascii_case(e)))
 					};
-					serde_json::from_str::<Value>(payload).ok().is_some_and(|v| {
+					serde_json::from_str::<Value>(payload).is_ok_and(|v| {
 						is_it(v.get("to").and_then(Value::as_str))
 							|| v.get("cc")
 								.and_then(Value::as_array)

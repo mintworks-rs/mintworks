@@ -2134,7 +2134,9 @@ async fn a_raw_route_stores_a_body_past_two_mib() {
 	let res = router.clone().oneshot(req).await.unwrap();
 	assert_eq!(res.status(), StatusCode::OK);
 	assert_eq!(res.headers()["cache-control"], "private, max-age=60");
-	assert!(res.into_body().collect().await.unwrap().to_bytes() == bytes);
+	// Not assert_eq!: a failure would dump the multi-MB body.
+	let same = res.into_body().collect().await.unwrap().to_bytes() == bytes;
+	assert!(same, "downloaded body differs from the upload");
 }
 
 /// `blob::adopt` is for init/job handlers and confined to the ctx's org: a request handler is
@@ -2242,7 +2244,9 @@ async fn a_blob_is_put_from_an_upstream_stream() {
 		.unwrap();
 	let res = router.clone().oneshot(req).await.unwrap();
 	assert_eq!(res.status(), StatusCode::OK);
-	assert!(res.into_body().collect().await.unwrap().to_bytes() == bytes);
+	// Not assert_eq!: a failure would dump the multi-MB body.
+	let same = res.into_body().collect().await.unwrap().to_bytes() == bytes;
+	assert!(same, "downloaded body differs from the upload");
 
 	let (status, body) =
 		call(&router, "POST", "/api/blob-from", Some(&tok), Some(&put("/gone"))).await;

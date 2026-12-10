@@ -180,15 +180,18 @@ impl Ctx {
 impl<S: Send + Sync> FromRequestParts<S> for Ctx {
 	type Rejection = Error;
 
-	async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-		parts.extensions.get::<Ctx>().cloned().ok_or_else(|| {
+	fn from_request_parts(
+		parts: &mut Parts,
+		_state: &S,
+	) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+		std::future::ready(parts.extensions.get::<Ctx>().cloned().ok_or_else(|| {
 			// `auth_mw::auth` no longer short-circuits a suspended, pending or anonymized
 			// account — that 403 used to hit `/healthz` and `POST /api/auth/logout` too. It
 			// leaves the reason behind instead, and this is where it becomes the answer.
 			crate::auth_mw::AuthDenied::or(parts, || {
 				Error::coded(StatusCode::UNAUTHORIZED, "E-AUTH-TOKEN", "authentication required")
 			})
-		})
+		}))
 	}
 }
 
@@ -199,11 +202,11 @@ impl<S: Send + Sync> FromRequestParts<S> for Ctx {
 impl<S: Send + Sync> OptionalFromRequestParts<S> for Ctx {
 	type Rejection = Error;
 
-	async fn from_request_parts(
+	fn from_request_parts(
 		parts: &mut Parts,
 		_state: &S,
-	) -> Result<Option<Self>, Self::Rejection> {
-		Ok(parts.extensions.get::<Ctx>().cloned())
+	) -> impl Future<Output = Result<Option<Self>, Self::Rejection>> + Send {
+		std::future::ready(Ok(parts.extensions.get::<Ctx>().cloned()))
 	}
 }
 

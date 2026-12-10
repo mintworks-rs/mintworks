@@ -141,12 +141,17 @@ fn token_error(msg: &'static str) -> Error {
 impl<S: Send + Sync> FromRequestParts<S> for Claims {
 	type Rejection = Error;
 
-	async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-		parts
-			.extensions
-			.get::<Claims>()
-			.cloned()
-			.ok_or_else(|| AuthDenied::or(parts, || token_error("authentication required")))
+	fn from_request_parts(
+		parts: &mut Parts,
+		_state: &S,
+	) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+		std::future::ready(
+			parts
+				.extensions
+				.get::<Claims>()
+				.cloned()
+				.ok_or_else(|| AuthDenied::or(parts, || token_error("authentication required"))),
+		)
 	}
 }
 
@@ -162,12 +167,17 @@ pub struct ClientIp(pub IpAddr);
 impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
 	type Rejection = Error;
 
-	async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-		parts
-			.extensions
-			.get::<ClientIp>()
-			.copied()
-			.ok_or_else(|| Error::internal("client_ip middleware is not mounted"))
+	fn from_request_parts(
+		parts: &mut Parts,
+		_state: &S,
+	) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+		std::future::ready(
+			parts
+				.extensions
+				.get::<ClientIp>()
+				.copied()
+				.ok_or_else(|| Error::internal("client_ip middleware is not mounted")),
+		)
 	}
 }
 
