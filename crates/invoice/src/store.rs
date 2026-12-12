@@ -741,7 +741,8 @@ pub struct ListedParty {
 /// The writable half of a `billing_parties` row, and the one body both POST and PATCH take.
 /// `Patch` fields distinguish "absent" from "explicitly cleared", so a PATCH body can null a
 /// tax number without nulling the address. On POST the store rejects a row without `kind`,
-/// `name` and `country`, so nothing validates those twice.
+/// `name` and `country`, so nothing validates those twice. When the resulting `kind` is `P`,
+/// `taxNumber`, `euVatId` and `groupTaxNo` are stored as `null` whatever the body sends.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PartyPatch {
@@ -1990,7 +1991,8 @@ pub trait InvoiceStore: Send + Sync + 'static {
 	/// Setting `is_default` clears the previous default in the same transaction, because
 	/// `idx_billing_party_default` allows only one per org. `emails_were` is the list an
 	/// `email`-only patch's tail came from: a stored list differing from it is `E-CORE-CONFLICT`,
-	/// checked inside the write transaction, before any write.
+	/// checked inside the write transaction, before any write. Whenever the resulting kind is `P`
+	/// the store nulls `tax_number`, `eu_vat_id` and `group_tax_no`, atomically like that check.
 	async fn update_party(
 		&self,
 		org_id: i64,

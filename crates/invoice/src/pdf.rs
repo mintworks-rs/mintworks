@@ -325,8 +325,8 @@ pub const PDF_HOLDER_PREFIX: &str = "invoice:";
 pub(crate) const MAX_LOGO_BYTES: usize = 2 * 1024 * 1024;
 
 /// The series logo, else the seller version's, as a `Files` entry. A blob that is gone, over
-/// [`MAX_LOGO_BYTES`] or neither PNG nor JPEG (PDF/A embeds only those) renders without a logo
-/// rather than failing.
+/// [`MAX_LOGO_BYTES`] or not a PNG, JPEG or SVG renders without a logo rather than failing. An
+/// SVG is drawn as vector paths.
 async fn logo(
 	app: &App,
 	store: &dyn InvoiceStore,
@@ -360,15 +360,28 @@ async fn logo(
 	if bytes.len() > MAX_LOGO_BYTES {
 		return Ok(None);
 	}
-	Ok(sniff(&bytes).map(|name| (name, bytes)))
+	Ok(logo_name(&bytes, &blob.mime).map(|n| (n, bytes)))
+}
+
+/// The `Files` name for a claimed logo: a raster by its magic bytes, an SVG by the mime
+/// `hold_logo` verified (blobs are content-addressed, so the bytes cannot have changed since).
+fn logo_name(bytes: &[u8], mime: &str) -> Option<&'static str> {
+	sniff_raster(bytes).or_else(|| (mime == SVG_MIME).then_some("logo.svg"))
+}
+
+/// [`is_svg`] off the async runtime: the parse is CPU-bound.
+pub(crate) async fn svg_ok(bytes: axum::body::Bytes) -> ClResult<bool> {
+	tokio::task::spawn_blocking(move || is_svg(&bytes))
+		.await
+		.map_err(|e| Error::internal(format!("mintworks-invoice/pdf: logo check: {e}")))
 }
 
 /// A decompression bomb fits under [`MAX_LOGO_BYTES`]; typst would decode it in full.
 const MAX_LOGO_PIXELS: u64 = 4096 * 4096;
 
-/// The `Files` name for a PNG or JPEG by its magic bytes, `None` for anything else or for one
-/// whose header declares more than [`MAX_LOGO_PIXELS`].
-fn sniff(bytes: &[u8]) -> Option<&'static str> {
+/// The `Files` name for a PNG or JPEG by its magic bytes; `None` for anything else or for a
+/// raster whose header declares more than [`MAX_LOGO_PIXELS`].
+fn sniff_raster(bytes: &[u8]) -> Option<&'static str> {
 	let be32 =
 		|at: usize| Some(u64::from(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?)));
 	let be16 =
@@ -382,6 +395,146 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
 		return None;
 	};
 	(w * h <= MAX_LOGO_PIXELS).then_some(name)
+}
+
+/// usvg's own parse ceiling is 1 M nodes; this bounds what svg2pdf must lay out per render.
+const MAX_SVG_NODES: usize = 10_000;
+
+pub(crate) const SVG_MIME: &str = "image/svg+xml";
+
+/// Plain-text SVG (first byte after BOM/whitespace is `<`, so no `.svgz`) that usvg parses with
+/// no `<image>`/`feImage` load (the render-time resolver sees every one), no filter (svg2pdf
+/// rasterises those), no script, event handler or `javascript:` link, no DOCTYPE (unbounded entity
+/// expansion) and at most [`MAX_SVG_NODES`] nodes, counting each `<use>` expansion and drawn text
+/// glyph (typst outlines them) before usvg runs, since usvg copies `<use>` targets up to 1 M nodes.
+pub(crate) fn is_svg(bytes: &[u8]) -> bool {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+	if !text.trim_ascii_start().starts_with(b"<") {
+		return false;
+	}
+	if !std::str::from_utf8(text)
+		.is_ok_and(|t| expanded_nodes(t).is_some_and(|n| n <= MAX_SVG_NODES))
+	{
+		return false;
+	}
+	let saw_image = AtomicBool::new(false);
+	// typst's base_options bar fonts; text it outlines is bounded by expanded_nodes' glyph count.
+	let opt = usvg::Options {
+		font_family: String::new(),
+		resources_dir: None,
+		image_href_resolver: usvg::ImageHrefResolver {
+			resolve_data: Box::new(|_, _, _| {
+				saw_image.store(true, Ordering::Relaxed);
+				None
+			}),
+			resolve_string: Box::new(|_, _| {
+				saw_image.store(true, Ordering::Relaxed);
+				None
+			}),
+		},
+		..Default::default()
+	};
+	let Ok(tree) = usvg::Tree::from_data(bytes, &opt) else { return false };
+	!saw_image.load(Ordering::Relaxed)
+		&& tree.filters().is_empty()
+		// After usvg: markers are instantiated per vertex, which the XML count cannot see.
+		&& svg_nodes(tree.root()) <= MAX_SVG_NODES
+}
+
+/// The node count `svg` expands to, `<use>` targets copied in and drawn non-blank text characters
+/// one each; `None` on invalid XML or active content. A cycle or depth past 256 is over the cap.
+fn expanded_nodes(svg: &str) -> Option<usize> {
+	use std::collections::HashMap;
+	use usvg::roxmltree::{Document, Node, ParsingOptions};
+	const OVER: usize = MAX_SVG_NODES + 1;
+	const IN_PROGRESS: usize = usize::MAX;
+	fn walk<'a, 'i>(
+		node: Node<'a, 'i>,
+		ids: &HashMap<&'a str, Vec<Node<'a, 'i>>>,
+		memo: &mut [Option<usize>],
+		depth: usize,
+	) -> usize {
+		match memo[node.id().get_usize()] {
+			Some(IN_PROGRESS) => return OVER,
+			Some(n) => return n,
+			None => {}
+		}
+		if depth > 256 {
+			return OVER;
+		}
+		memo[node.id().get_usize()] = Some(IN_PROGRESS);
+		let mut n = if node.is_text() {
+			let drawn = node
+				.parent_element()
+				.is_some_and(|p| matches!(p.tag_name().name(), "text" | "tspan" | "textPath"));
+			if drawn {
+				node.text().map_or(0, |t| t.chars().filter(|c| !c.is_whitespace()).count())
+			} else {
+				0
+			}
+		} else {
+			1
+		};
+		let target = (node.tag_name().name() == "use")
+			.then(|| {
+				node.attribute(("http://www.w3.org/1999/xlink", "href"))
+					.or_else(|| node.attribute("href"))
+			})
+			.flatten()
+			.and_then(|h| ids.get(h.trim().strip_prefix('#')?));
+		// Every node sharing the id: usvg may pick any of them, so the sum bounds its choice.
+		for child in node.children().chain(target.into_iter().flatten().copied()) {
+			n = n.saturating_add(walk(child, ids, memo, depth + 1));
+			if n > MAX_SVG_NODES {
+				n = OVER;
+				break;
+			}
+		}
+		memo[node.id().get_usize()] = Some(n);
+		n
+	}
+	let doc = Document::parse_with_options(
+		svg,
+		ParsingOptions { allow_dtd: false, ..Default::default() },
+	)
+	.ok()?;
+	let active = |n: Node| {
+		matches!(n.tag_name().name(), "script" | "foreignObject")
+			|| n.attributes().any(|a| {
+				let name = a.name().as_bytes();
+				name.len() >= 2 && name[..2].eq_ignore_ascii_case(b"on")
+					|| a.name() == "href"
+						&& a.value().trim().to_ascii_lowercase().starts_with("javascript:")
+			})
+	};
+	if doc.descendants().any(active) {
+		return None;
+	}
+	let mut ids = HashMap::<&str, Vec<Node>>::new();
+	for n in doc.descendants() {
+		if let Some(id) = n.attribute("id") {
+			ids.entry(id).or_default().push(n);
+		}
+	}
+	let mut memo = vec![None; doc.descendants().count()];
+	Some(walk(doc.root(), &ids, &mut memo, 0))
+}
+
+/// Every node under `group`, clip paths, masks and patterns included.
+fn svg_nodes(group: &usvg::Group) -> usize {
+	group
+		.children()
+		.iter()
+		.map(|node| {
+			let mut n = 1;
+			if let usvg::Node::Group(g) = node {
+				n += svg_nodes(g);
+			}
+			node.subroots(|g| n += svg_nodes(g));
+			n
+		})
+		.sum()
 }
 
 /// The offset of the JPEG's start-of-frame marker (SOF0–SOF15 bar DHT/JPG/DAC), which carries
@@ -730,8 +883,7 @@ mod tests {
 	/// accent, both watermarks and an embedded logo, which is an image XObject in the PDF.
 	#[test]
 	fn renders_branded_bilingual_watermarked() {
-		assert_eq!(sniff(PNG), Some("logo.png"));
-		assert_eq!(sniff(b"<svg"), None);
+		assert_eq!(sniff_raster(PNG), Some("logo.png"));
 		let mut d: serde_json::Value = serde_json::from_str(&huf_doc()).unwrap();
 		d["lang"] = "hu-en".into();
 		d["testMode"] = true.into();
@@ -746,6 +898,139 @@ mod tests {
 		assert!(pdf.windows(14).any(|w| w == b"/Subtype/Image"), "logo not embedded");
 		let plain = render(&huf_doc(), None).unwrap();
 		assert!(!plain.windows(14).any(|w| w == b"/Subtype/Image"), "image without a logo");
+	}
+
+	const SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 40 20\"><rect width=\"20\" height=\"20\" fill=\"#1a7f5a\"/><path d=\"M22 0h18v20z\"/></svg>";
+
+	/// An SVG is plain text usvg parses with no image load, no filter and a bounded node count.
+	#[test]
+	fn is_svg_accepts_only_safe_bounded_svg() {
+		use std::io::Write;
+		assert!(is_svg(SVG));
+		let xml = [b"<?xml version=\"1.0\"?>\n".as_slice(), SVG].concat();
+		assert!(is_svg(&xml));
+		assert!(is_svg(&[b"\xef\xbb\xbf".as_slice(), &xml].concat()));
+		assert!(is_svg(&[b"\xef\xbb\xbf \n".as_slice(), SVG].concat()));
+		assert!(!is_svg(b"<svg"));
+		assert!(!is_svg(b"<html>"));
+		assert!(!is_svg(b"\x1f\x8b\x08\0\0\0\0\0"));
+		let svg = |body: &str| {
+			format!(
+				"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">{body}</svg>"
+			)
+		};
+		let png64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+		let data = svg(&format!(
+			"<image href=\"data:image/png;base64,{png64}\" width=\"10\" height=\"10\"/>"
+		));
+		assert!(!is_svg(data.as_bytes()), "embedded raster");
+		let file = svg("<image href=\"x.png\" width=\"10\" height=\"10\"/>");
+		assert!(!is_svg(file.as_bytes()), "linked file");
+		let filter = svg(
+			"<filter id=\"b\"><feGaussianBlur stdDeviation=\"2\"/></filter><rect width=\"10\" height=\"10\" filter=\"url(#b)\"/>",
+		);
+		assert!(!is_svg(filter.as_bytes()), "filter");
+		let mut big = Vec::new();
+		write!(big, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">")
+			.unwrap();
+		for i in 0..=MAX_SVG_NODES {
+			write!(big, "<rect x=\"{}\" width=\"1\" height=\"1\"/>", i % 10).unwrap();
+		}
+		big.extend_from_slice(b"</svg>");
+		assert!(!is_svg(&big), "over the node cap");
+		let mut half = String::new();
+		for _ in 0..MAX_SVG_NODES / 2 {
+			half.push_str("<rect width=\"1\" height=\"1\"/>");
+		}
+		let dup = svg(&format!(
+			"<defs><g id=\"dup\">{half}</g><rect id=\"dup\" width=\"1\" height=\"1\"/></defs><use href=\"#dup\"/><use href=\"#dup\"/>"
+		));
+		assert!(!is_svg(dup.as_bytes()), "duplicate id hides the heavy target");
+		let mut levels = String::new();
+		for i in 1..=20 {
+			let p = i - 1;
+			std::fmt::Write::write_fmt(
+				&mut levels,
+				format_args!("<g id=\"g{i}\"><use href=\"#g{p}\"/><use href=\"#g{p}\"/></g>"),
+			)
+			.unwrap();
+		}
+		let chain = format!(
+			"<defs><rect id=\"g0\" width=\"1\" height=\"1\"/>{levels}</defs><use href=\"#g20\"/>"
+		);
+		assert!(!is_svg(svg(&chain).as_bytes()), "use amplification");
+		let cycle = svg("<g id=\"a\"><use href=\"#b\"/></g><g id=\"b\"><use href=\"#a\"/></g>");
+		assert!(!is_svg(cycle.as_bytes()), "use cycle");
+		let long = svg(&format!("<text y=\"5\">{}</text>", "A".repeat(MAX_SVG_NODES + 1)));
+		assert!(!is_svg(long.as_bytes()), "text over the cap");
+		let style = svg(&format!("<style>/*{}*/</style>", "A".repeat(MAX_SVG_NODES + 1)));
+		assert!(is_svg(style.as_bytes()), "undrawn text is free");
+		let dtd = format!("<!DOCTYPE svg [<!ENTITY a \"x\">]>{}", svg("<text y=\"5\">&a;</text>"));
+		assert!(!is_svg(dtd.as_bytes()), "DOCTYPE");
+		let named = svg("<text y=\"5\">Acme</text>");
+		assert!(is_svg(named.as_bytes()));
+		for active in [
+			"<script>alert(1)</script>",
+			"<rect width=\"1\" height=\"1\" onclick=\"alert(1)\"/>",
+			"<rect width=\"1\" height=\"1\" ONload=\"alert(1)\"/>",
+			"<foreignObject width=\"1\" height=\"1\"/>",
+			"<a href=\" JavaScript:alert(1)\"><rect width=\"1\" height=\"1\"/></a>",
+		] {
+			assert!(!is_svg(svg(active).as_bytes()), "{active}");
+		}
+	}
+
+	/// An SVG logo is vector content in the PDF/A, not an image XObject.
+	#[test]
+	fn renders_an_svg_logo_as_vectors() {
+		let mut d: serde_json::Value = serde_json::from_str(&huf_doc()).unwrap();
+		d["brand"] = serde_json::json!({ "logo": "logo.svg" });
+		let pdf = render(&d.to_string(), Some(("logo.svg", SVG.to_vec()))).unwrap();
+		assert!(String::from_utf8_lossy(&pdf).contains("<pdfaid:part>3</pdfaid:part>"));
+		assert!(!pdf.windows(14).any(|w| w == b"/Subtype/Image"), "logo rasterised");
+		assert_ne!(pdf, render(&huf_doc(), None).unwrap());
+	}
+
+	#[test]
+	fn logo_name_picks_by_bytes_then_mime() {
+		assert_eq!(logo_name(PNG, "image/svg+xml"), Some("logo.png"));
+		assert_eq!(logo_name(PNG, "application/octet-stream"), Some("logo.png"));
+		assert_eq!(logo_name(SVG, SVG_MIME), Some("logo.svg"));
+		assert_eq!(logo_name(SVG, "image/png"), None);
+	}
+
+	/// The XML holds a marker's content once; usvg copies it in at every vertex.
+	#[test]
+	fn marker_amplification_is_over_the_cap() {
+		let rects = "<rect width=\"1\" height=\"1\"/>".repeat(100);
+		let path = " l1 0 l0 1".repeat(100);
+		let doc = format!(
+			"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><defs><marker id=\"m\" markerWidth=\"2\" markerHeight=\"2\">{rects}</marker></defs><path d=\"M0 0{path}\" stroke=\"black\" marker-mid=\"url(#m)\"/></svg>"
+		);
+		assert!(!is_svg(doc.as_bytes()));
+	}
+
+	/// A text SVG `is_svg` accepts also renders under typst's own font resolution.
+	#[test]
+	fn renders_an_svg_logo_with_text() {
+		let named = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><text y=\"10\">Acme</text></svg>";
+		assert!(is_svg(named));
+		let mut d: serde_json::Value = serde_json::from_str(&huf_doc()).unwrap();
+		d["brand"] = serde_json::json!({ "logo": "logo.svg" });
+		assert!(render(&d.to_string(), Some(("logo.svg", named.to_vec()))).is_ok());
+	}
+
+	/// An SVG that links a file fails the render; `is_svg` refuses it at upload, and `render_doc`
+	/// drops the logo instead of failing the issue should one reach it anyway.
+	#[test]
+	fn an_svg_that_does_not_render_is_dropped() {
+		let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><image href=\"invoice.typ\" width=\"10\" height=\"10\"/></svg>";
+		let mut doc: serde_json::Value = serde_json::from_str(&huf_doc()).unwrap();
+		doc["brand"] = serde_json::json!({ "logo": "logo.svg" });
+		assert!(!is_svg(svg));
+		assert!(render(&doc.to_string(), Some(("logo.svg", svg.to_vec()))).is_err());
+		let pdf = render_doc(doc, Some(("logo.svg", svg.to_vec()))).unwrap();
+		assert_eq!(pdf, render(&huf_doc(), None).unwrap());
 	}
 
 	/// Typst does not error on overflow: a logo too wide for the masthead is silently clipped or
@@ -838,9 +1123,9 @@ mod tests {
 			b.extend(h.to_be_bytes());
 			b
 		};
-		assert_eq!(sniff(&png(65535, 65535)), None);
-		assert_eq!(sniff(&png(100, 100)), Some("logo.png"));
-		assert_eq!(sniff(&png(100, 100)[..20]), None);
+		assert_eq!(sniff_raster(&png(65535, 65535)), None);
+		assert_eq!(sniff_raster(&png(100, 100)), Some("logo.png"));
+		assert_eq!(sniff_raster(&png(100, 100)[..20]), None);
 
 		// SOI, an APP0 segment to skip, then SOF0 with height then width.
 		let jpeg = |w: u16, h: u16| {
@@ -849,8 +1134,8 @@ mod tests {
 			b.extend(w.to_be_bytes());
 			b
 		};
-		assert_eq!(sniff(&jpeg(65535, 65535)), None);
-		assert_eq!(sniff(&jpeg(640, 480)), Some("logo.jpg"));
+		assert_eq!(sniff_raster(&jpeg(65535, 65535)), None);
+		assert_eq!(sniff_raster(&jpeg(640, 480)), Some("logo.jpg"));
 	}
 }
 

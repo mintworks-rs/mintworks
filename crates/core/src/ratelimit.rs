@@ -153,6 +153,8 @@ pub const SCOPES: &[(&str, &str)] = &[
 	("refs.preview", "30/min/ip"),
 	// Public offer listing; its own bucket so it cannot drain `legal`'s.
 	("plans.offers", "30/min/ip"),
+	// Unauthenticated settings read; its own bucket so it cannot drain `legal`'s.
+	("registration", "30/min/ip"),
 	// Fires on every login page view, not on a login: conditional UI asks for the challenge
 	// before the user acts, so sharing `login.ip`'s 10/5min would 429 an office NAT's login page.
 	("wa.challenge", "60/min/ip"),

@@ -2645,6 +2645,42 @@ async fn creating_a_billing_party_without_its_mandatory_fields_is_a_400() {
 	assert_eq!(invoices.create_party(&ctx, &full).await.unwrap().name, "Vevo Zrt.");
 }
 
+/// A private person carries no tax identifiers: create, a PATCH that names the kind and a
+/// PATCH that does not all store `NULL`; a company keeps them.
+#[tokio::test]
+async fn a_person_party_stores_no_tax_fields() {
+	let db = TmpDb::new("party-person-tax");
+	let (_app, invoices, _store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let tax = |kind| PartyPatch {
+		kind,
+		tax_number: Patch::Value("12345678-1-42".into()),
+		eu_vat_id: Patch::Value("HU12345678".into()),
+		group_tax_no: Patch::Value("17781774-5-44".into()),
+		..PartyPatch::default()
+	};
+	let create = |kind| PartyPatch {
+		name: Some("Vevo".into()),
+		country: Some("HU".into()),
+		..tax(Some(kind))
+	};
+
+	let p = invoices.create_party(&ctx, &create(PartyKind::Person)).await.unwrap();
+	assert_eq!((p.tax_number, p.eu_vat_id, p.group_tax_no), (None, None, None));
+	let p = invoices.update_party(&ctx, p.uid.as_str(), &tax(None)).await.unwrap();
+	assert_eq!((p.tax_number, p.eu_vat_id, p.group_tax_no), (None, None, None));
+
+	let c = invoices.create_party(&ctx, &create(PartyKind::Company)).await.unwrap();
+	assert_eq!(c.tax_number.as_deref(), Some("12345678-1-42"));
+	assert_eq!(c.eu_vat_id.as_deref(), Some("HU12345678"));
+	// Turning the company into a person clears what it held.
+	let p = invoices
+		.update_party(&ctx, c.uid.as_str(), &tax(Some(PartyKind::Person)))
+		.await
+		.unwrap();
+	assert_eq!((p.tax_number, p.eu_vat_id, p.group_tax_no), (None, None, None));
+}
+
 /// The PDF printed one statutory VAT note, taken by `find_map` from the *first* zero-rated
 /// group — so a domestic invoice with one `AAM` line and one `TAM` line rendered only
 /// `vat.aam` and the Áfa tv. 169. § m) reference for the other exempt supply was missing from
@@ -5173,6 +5209,8 @@ async fn put_blob(app: &App, ctx: &Ctx, bytes: &[u8], mime: &str) -> String {
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
+const SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>";
+
 #[tokio::test]
 async fn an_uppercase_accent_is_refused() {
 	let db = TmpDb::new("accent-case");
@@ -5241,6 +5279,8 @@ async fn an_oversized_or_non_image_logo_is_refused() {
 		logo_blob(&store, "blb_01JCZ5X8K9N7QW3M6R2T4V8Y0B", "text/plain", 1).await,
 		// Labelled PNG, but the bytes are not.
 		put_blob(&app, &ctx, b"GIF89a..", "image/png").await,
+		// Labelled SVG, but the bytes are a PNG.
+		put_blob(&app, &ctx, PNG, "image/svg+xml").await,
 	] {
 		let v = SellerVersionPatch { logo_blob: Patch::Value(uid.clone()), ..seller_version() };
 		let err = invoices.create_seller(&ctx, None, false, &v).await.unwrap_err();
@@ -5295,10 +5335,10 @@ async fn a_prior_revenue_past_the_money_envelope_is_refused() {
 	assert!(matches!(err, Error::Validation(_)), "{err:?}");
 }
 
-/// The logo route serves only a PNG/JPEG some seller version or series claimed: a claimed SVG
+/// The logo route serves only a PNG/JPEG/SVG some seller version or series claimed: a claimed GIF
 /// and an unclaimed PNG of the same org are NotFound.
 #[tokio::test]
-async fn the_logo_read_serves_only_a_claimed_png_or_jpeg() {
+async fn the_logo_read_serves_only_a_claimed_png_jpeg_or_svg() {
 	let db = TmpDb::new("logo-read");
 	let (app, invoices, store) = service(&db).await;
 	let ctx = member_of(&store, 7, "SHARED", "ADMIN").await;
@@ -5308,19 +5348,41 @@ async fn the_logo_read_serves_only_a_claimed_png_or_jpeg() {
 		let bytes = axum::body::Bytes::from([PNG, &[tag]].concat());
 		blobs.put(&ctx, 7, bytes, mime, None).await.unwrap().to_string()
 	};
-	let svg = put(1, "image/svg+xml").await;
+	let gif = put(1, "image/gif").await;
 	let loose = put(2, "image/png").await;
 	let claimed = put(3, "image/png").await;
-	blobs.claim(&ctx, &svg, "invoice-logo:7").await.unwrap();
+	blobs.claim(&ctx, &gif, "invoice-logo:7").await.unwrap();
 	let patch = SeriesPatch { logo_blob: Patch::Value(claimed.clone()), ..Default::default() };
 	invoices.create_series(&ctx, "B", &patch).await.unwrap();
 
-	for uid in [&svg, &loose] {
+	for uid in [&gif, &loose] {
 		let err = invoices.logo(&ctx, uid).await.unwrap_err();
 		assert!(matches!(err, Error::NotFound), "{uid}: {err:?}");
 	}
 	let (blob, bytes) = invoices.logo(&ctx, &claimed).await.unwrap();
 	assert_eq!((blob.mime.as_str(), bytes.as_slice()), ("image/png", &[PNG, &[3]].concat()[..]));
+}
+
+/// An SVG logo uploads, claims and reads back as `image/svg+xml`; an SVG Content-Type over
+/// PNG bytes or a truncated `<svg` is refused.
+#[tokio::test]
+async fn an_svg_logo_uploads_claims_and_reads_back() {
+	let db = TmpDb::new("logo-svg");
+	let (_app, invoices, store) = service(&db).await;
+	let ctx = member_of(&store, 7, "SHARED", "ADMIN").await;
+	invoices.create_seller(&ctx, None, false, &seller_version()).await.unwrap();
+	let up = async |ct: &str, body: &[u8]| {
+		invoices.upload_logo(&ctx, ct, axum::body::Bytes::copy_from_slice(body)).await
+	};
+	for bad in [PNG, b"<svg".as_slice()] {
+		let err = up("image/svg+xml", bad).await.unwrap_err();
+		assert!(matches!(err, Error::Validation(_)), "{err:?}");
+	}
+	let uid = up("image/svg+xml; charset=utf-8", SVG).await.unwrap().to_string();
+	let patch = SeriesPatch { logo_blob: Patch::Value(uid.clone()), ..Default::default() };
+	invoices.create_series(&ctx, "B", &patch).await.unwrap();
+	let (blob, bytes) = invoices.logo(&ctx, &uid).await.unwrap();
+	assert_eq!((blob.mime.as_str(), bytes.as_slice()), ("image/svg+xml", SVG));
 }
 
 /// The pins `install` registers, on a harness that does not run it.

@@ -19,8 +19,12 @@ import {
 	acceptInvite,
 	checkout,
 	createRef,
+	createSignupRef,
 	getEntitlements,
+	getRegistration,
+	inviteMember,
 	listInvites,
+	listMembers,
 	listOffers,
 	listRefs,
 	listSubscriptions,
@@ -40,6 +44,7 @@ import type {
 	BillingParty,
 	BulkBody,
 	BulkResult,
+	CreateRef,
 	ErrorBody,
 	MoneyWire,
 	NavArchive,
@@ -57,6 +62,7 @@ import type {
 	MailIntro,
 	MailSent,
 	IssuePlan,
+	Member,
 	LegalKind,
 	MintedKey,
 	NavCredentials,
@@ -162,6 +168,7 @@ export interface Consent {
  */
 export const keys = {
 	services: ['services'] as const,
+	members: ['members'] as const,
 	parties: ['parties'] as const,
 	invoices: ['invoices'] as const,
 	invoice: (uid: string) => ['invoices', uid] as const,
@@ -185,6 +192,7 @@ export const keys = {
 	entitlements: ['entitlements'] as const,
 	refs: ['refs'] as const,
 	invites: ['invites'] as const,
+	registration: ['registration'] as const,
 	taxLimits: (year?: number) => ['tax-limits', year ?? 0] as const,
 	taxpayer: (taxNo: string) => ['taxpayer', taxNo] as const,
 	vies: (euVatId: string) => ['vies', euVatId] as const,
@@ -855,7 +863,7 @@ async function postFile<R>(url: string, file: Blob): Promise<R> {
 	return parsed as R
 }
 
-/** `POST /api/seller/logo` (Admin): a PNG or JPEG of at most 1 MiB (413 above; 400 when the
+/** `POST /api/seller/logo` (Admin): a PNG, JPEG or SVG of at most 1 MiB (413 above; 400 when the
  *  bytes are not the image `file.type` claims). Resolves to an unclaimed blob uid: set it as
  *  the seller's or a series' `logoBlob` to keep it. */
 export function useUploadSellerLogo() {
@@ -1044,6 +1052,14 @@ export function useReactivateRef() {
 	})
 }
 
+/** `GET /api/auth/registration`, public: the signup mode. */
+export function useRegistration() {
+	return useQuery({
+		queryKey: keys.registration,
+		queryFn: ({ signal }) => getRegistration(signal)
+	})
+}
+
 export function useInvites() {
 	return useQuery({ queryKey: keys.invites, queryFn: ({ signal }) => listInvites(signal) })
 }
@@ -1052,6 +1068,34 @@ export function useInvites() {
 export function useAcceptInvite() {
 	const qc = useQueryClient()
 	return useMutation({ mutationFn: acceptInvite, onSuccess: () => qc.invalidateQueries() })
+}
+
+/** `GET /api/org/members` (Admin). */
+export function useMembers() {
+	return useQuery({ queryKey: keys.members, queryFn: ({ signal }) => listMembers(signal) })
+}
+
+/**
+ * `POST /api/org/members` (Admin): invites `email`; no account joins until the invite is accepted.
+ * Invalidates invites only: an invited account joins the member list on accept (`useAcceptInvite`
+ * invalidates everything).
+ */
+export function useInviteMember() {
+	const qc = useQueryClient()
+	return useMutation({
+		mutationFn: ({ email, role }: { email: string; role: Member['role'] }) =>
+			inviteMember(email, role),
+		onSuccess: () => qc.invalidateQueries({ queryKey: keys.invites })
+	})
+}
+
+/** A customer signup link (`auth.invite_by=operator`: only the operator may mint one). */
+export function useCreateSignupRef() {
+	const qc = useQueryClient()
+	return useMutation({
+		mutationFn: (body: CreateRef = {}) => createSignupRef(body),
+		onSuccess: () => qc.invalidateQueries({ queryKey: keys.refs })
+	})
 }
 
 // vim: ts=4

@@ -1262,14 +1262,14 @@ pub fn org_seller(gate: &RouteGate) -> Router<App> {
 	gate.apply(bundle)
 }
 
-/// The logo upload's body cap; a larger body is `413` before the handler runs.
+/// The logo upload's body cap (PNG, JPEG or SVG); a larger body is `413` before the handler runs.
 const LOGO_MAX_BYTES: usize = 1 << 20;
 
-/// `POST /api/seller/logo` — a raw PNG or JPEG body (≤ [`LOGO_MAX_BYTES`]) → `{blobUid}`, an
+/// `POST /api/seller/logo` — a raw PNG, JPEG or SVG body (≤ [`LOGO_MAX_BYTES`]) → `{blobUid}`, an
 /// unclaimed blob of the acting org; setting it as the seller's or a series' `logoBlob` claims
 /// it, an unused one is collected. Admin on the acting org, checked first. The `Content-Type` must
-/// be `image/png` or `image/jpeg` and agree with the bytes
-/// ([`mintworks_core::blob::sniff_image`]), else 400.
+/// be `image/png`, `image/jpeg` or `image/svg+xml` and agree with the bytes
+/// ([`mintworks_core::blob::sniff_image`], `pdf::is_svg`), else 400.
 async fn upload_logo(
 	State(app): State<App>,
 	ctx: Ctx,
@@ -1289,15 +1289,33 @@ async fn logo_file(
 	Path(uid): Path<String>,
 ) -> ClResult<Response> {
 	let (blob, bytes) = Invoices::from_app(&app)?.logo(&ctx, &uid).await?;
-	Ok((
+	Ok(logo_response(blob.mime, bytes))
+}
+
+/// An SVG is served sandboxed and as an attachment: an `<img>` still renders it, but opening
+/// the URL directly downloads it instead of running it as a document of this origin.
+fn logo_response(mime: String, bytes: Vec<u8>) -> Response {
+	let svg = mime == crate::pdf::SVG_MIME;
+	let mut res = (
 		[
-			(header::CONTENT_TYPE, blob.mime),
+			(header::CONTENT_TYPE, mime),
 			(header::CACHE_CONTROL, "private, max-age=31536000, immutable".to_owned()),
 			(header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
 		],
 		bytes,
 	)
-		.into_response())
+		.into_response();
+	if svg {
+		let h = res.headers_mut();
+		h.insert(
+			header::CONTENT_SECURITY_POLICY,
+			header::HeaderValue::from_static(
+				"default-src 'none'; style-src 'unsafe-inline'; sandbox",
+			),
+		);
+		h.insert(header::CONTENT_DISPOSITION, header::HeaderValue::from_static("attachment"));
+	}
+	res
 }
 
 #[cfg(test)]
@@ -1323,6 +1341,17 @@ mod tests {
 		serde_json::from_value::<LineBody>(json)
 			.expect("the body itself parses")
 			.into_line(&huf())
+	}
+
+	#[test]
+	fn an_svg_logo_is_sandboxed_and_a_png_is_not() {
+		let svg = logo_response("image/svg+xml".into(), b"<svg/>".to_vec());
+		let csp = svg.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+		assert!(csp.contains("sandbox"), "{csp}");
+		assert_eq!(svg.headers()[header::CONTENT_DISPOSITION], "attachment");
+		let png = logo_response("image/png".into(), vec![0x89]);
+		assert!(png.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+		assert!(png.headers().get(header::CONTENT_DISPOSITION).is_none());
 	}
 
 	/// `qty`, `unit_price` and an `AMOUNT` discount's sign and magnitude are `vat::compute`'s

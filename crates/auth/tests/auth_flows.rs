@@ -2448,6 +2448,27 @@ async fn a_pending_invitation_can_be_cancelled() {
 	);
 }
 
+/// The signup page reads `auth.registration` without a credential.
+#[tokio::test]
+async fn the_registration_mode_is_public() {
+	let db = TmpDb::new("register-mode");
+	let (app, _store) = setup(&db).await;
+	let router = mintworks_auth::routes::public()
+		.layer(axum::Extension(ClientIp(PEER.ip())))
+		.layer(axum::Extension(app.clone()))
+		.with_state(app.clone());
+	for mode in ["invite", "open"] {
+		app.settings.set("auth.registration", mode, None).await.unwrap();
+		let (status, body) = call(&router, "GET", "/api/auth/registration", "", None).await;
+		assert_eq!(status, StatusCode::OK, "{body}");
+		assert_eq!(body, serde_json::json!({ "mode": mode }));
+	}
+	// A stale token in the browser must not break the signup page: optional auth is anonymous.
+	let (status, body) = call(&router, "GET", "/api/auth/registration", "not.a.jwt", None).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(body, serde_json::json!({ "mode": "open" }));
+}
+
 /// `POST /api/auth/register` answered `201 {"accountUid"}`, and a ULID opens with a
 /// millisecond timestamp — so decoding the uid off the duplicate path said exactly when the
 /// address was first registered, defeating a duplicate path built to be indistinguishable in

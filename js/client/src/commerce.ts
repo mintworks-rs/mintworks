@@ -45,6 +45,12 @@ export const register = (body: RegisterBody) => api.post<void>('/api/auth/regist
 export const checkToken = (purpose: TokenPurpose, token: string) =>
 	api.post<TokenCheck>('/api/auth/tokens/check', { purpose, token })
 
+export type RegistrationMode = 'open' | 'invite' | 'closed'
+
+/** `auth.registration`: whether signup works without a ref. */
+export const getRegistration = (signal?: AbortSignal) =>
+	api.get<{ mode: RegistrationMode }>('/api/auth/registration', signal)
+
 /** The org's invitations, pending and used. */
 export const listInvites = (signal?: AbortSignal) =>
 	api.get<{ items: Ref[] }>('/api/org/invites', signal)

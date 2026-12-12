@@ -11,6 +11,14 @@ pub async fn org(c: Ref<ScriptCtx>) -> R<Value> {
 	out(&auth.org(&ctx).await.map_err(ScriptError)?)
 }
 
+/// `auth::registration_mode(ctx)` — `"open"` | `"invite"` | `"closed"`.
+#[rune::function]
+pub async fn registration_mode(c: Ref<ScriptCtx>) -> R<Value> {
+	let (auth, ctx) = c.handle(mintworks_auth::service_api::Auth::from_app)?;
+	drop(c);
+	out(&auth.registration_mode_for(&ctx).await.map_err(ScriptError)?)
+}
+
 /// `auth::members(ctx)` — the active org's members.
 #[rune::function]
 pub async fn members(c: Ref<ScriptCtx>) -> R<Value> {
@@ -288,6 +296,7 @@ pub fn module() -> Result<Module, ContextError> {
 	m.function_meta(me)?;
 	m.function_meta(accounts)?;
 	m.function_meta(org)?;
+	m.function_meta(registration_mode)?;
 	m.function_meta(members)?;
 	m.function_meta(org_peers)?;
 	m.function_meta(my_orgs)?;

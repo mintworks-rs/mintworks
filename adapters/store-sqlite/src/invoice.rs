@@ -1900,9 +1900,9 @@ impl InvoiceStore for SqliteStore {
 				kind         = COALESCE(?, kind),
 				name         = COALESCE(?, name),
 				country      = COALESCE(?, country),
-				tax_number   = CASE ? WHEN 1 THEN ? ELSE tax_number END,
-				eu_vat_id    = CASE ? WHEN 1 THEN ? ELSE eu_vat_id END,
-				group_tax_no = CASE ? WHEN 1 THEN ? ELSE group_tax_no END,
+				tax_number   = CASE WHEN COALESCE(?, kind) = 'P' THEN NULL WHEN ? THEN ? ELSE tax_number END,
+				eu_vat_id    = CASE WHEN COALESCE(?, kind) = 'P' THEN NULL WHEN ? THEN ? ELSE eu_vat_id END,
+				group_tax_no = CASE WHEN COALESCE(?, kind) = 'P' THEN NULL WHEN ? THEN ? ELSE group_tax_no END,
 				postcode     = CASE ? WHEN 1 THEN ? ELSE postcode END,
 				city         = CASE ? WHEN 1 THEN ? ELSE city END,
 				street       = CASE ? WHEN 1 THEN ? ELSE street END,
@@ -1919,10 +1919,13 @@ impl InvoiceStore for SqliteStore {
 		.bind(p.kind.map(mintworks_invoice::store::PartyKind::as_str))
 		.bind(&p.name)
 		.bind(&p.country)
+		.bind(p.kind.map(mintworks_invoice::store::PartyKind::as_str))
 		.bind(!p.tax_number.is_undefined())
 		.bind(p.tax_number.value())
+		.bind(p.kind.map(mintworks_invoice::store::PartyKind::as_str))
 		.bind(!p.eu_vat_id.is_undefined())
 		.bind(p.eu_vat_id.value())
+		.bind(p.kind.map(mintworks_invoice::store::PartyKind::as_str))
 		.bind(!p.group_tax_no.is_undefined())
 		.bind(p.group_tax_no.value())
 		.bind(!p.postcode.is_undefined())

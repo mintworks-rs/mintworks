@@ -3188,6 +3188,7 @@ dependencies = [
  "tokio",
  "tracing",
  "typst",
+ "usvg",
 ]
 
 [[package]]

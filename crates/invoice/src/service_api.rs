@@ -79,6 +79,9 @@ fn checked_party(patch: &PartyPatch) -> ClResult<PartyPatch> {
 	check_terms(patch.payment_days.value().copied(), patch.payment_method.value().copied())?;
 	let mut patch = patch.clone();
 	checked_emails(&mut patch)?;
+	if patch.kind == Some(crate::store::PartyKind::Person) {
+		clear_tax_fields(&mut patch);
+	}
 	if let Some(country) = &patch.country {
 		patch.country = Some(crate::party::normalise_country(country)?);
 	}
@@ -126,6 +129,15 @@ fn checked_party(patch: &PartyPatch) -> ClResult<PartyPatch> {
 		check_doc_lang(v)?;
 	}
 	Ok(patch)
+}
+
+/// A private person (kind P) carries no tax identifiers: ones sent anyway (hidden fields, a stale
+/// column) are stored as `NULL`, not refused. The store does the same for a kind-less patch on a
+/// stored person (`InvoiceStore::update_party`); both halves are needed.
+fn clear_tax_fields(patch: &mut PartyPatch) {
+	patch.tax_number = Patch::Null;
+	patch.eu_vat_id = Patch::Null;
+	patch.group_tax_no = Patch::Null;
 }
 
 /// The document languages a party, a draft or a draft patch may name.
@@ -329,7 +341,8 @@ fn checked_emails(patch: &mut PartyPatch) -> ClResult<()> {
 	Ok(())
 }
 
-/// The stored PDF's bytes, read before the `DOWNLOAD` audit so a missing file records no download.
+/// A stored blob's bytes (an issued PDF, read before its `DOWNLOAD` audit so a missing
+/// file records no download; a seller logo).
 async fn read_document(path: &std::path::Path) -> ClResult<Vec<u8>> {
 	tokio::fs::read(path).await.map_err(|e| {
 		Error::Unavailable(format!("mintworks-invoice: reading {}: {e}", path.display()))
@@ -341,6 +354,26 @@ const MAX_EMAIL: usize = 254;
 
 /// The `blob_refs` holder every seller logo (version or series) is claimed under; a pin.
 pub const LOGO_HOLDER_PREFIX: &str = "invoice-logo:";
+
+const LOGO_MIMES: [&str; 3] = ["image/png", "image/jpeg", crate::pdf::SVG_MIME];
+
+/// Whether a logo's bytes are the `mime` it claims; the SVG parse runs off the async runtime.
+async fn logo_bytes_match(mime: &str, bytes: axum::body::Bytes) -> ClResult<bool> {
+	if mime == crate::pdf::SVG_MIME {
+		return crate::pdf::svg_ok(bytes).await;
+	}
+	Ok(mintworks_core::blob::sniff_image(&bytes) == Some(mime))
+}
+
+/// Whether the blob at `path` is the logo `mime` claims: a raster by its magic bytes, an SVG
+/// parsed whole off the runtime.
+async fn logo_file_matches(path: &std::path::Path, mime: &str) -> ClResult<bool> {
+	let io = |e: std::io::Error| Error::internal(format!("logo: {e}"));
+	if mime == crate::pdf::SVG_MIME {
+		return crate::pdf::svg_ok(tokio::fs::read(path).await.map_err(io)?.into()).await;
+	}
+	Ok(mintworks_core::blob::sniff_image(&read_head(path).await.map_err(io)?) == Some(mime))
+}
 
 fn logo_holder(org: i64) -> String {
 	format!("{LOGO_HOLDER_PREFIX}{org}")
@@ -3232,17 +3265,19 @@ impl Invoices {
 			if blob.org_id != Some(org) {
 				return Err(Error::NotFound);
 			}
-			if !matches!(blob.mime.as_str(), "image/png" | "image/jpeg") {
-				return Err(bad_text(format!("logo must be PNG or JPEG, not '{}'", blob.mime)));
+			if !LOGO_MIMES.contains(&blob.mime.as_str()) {
+				return Err(bad_text(format!(
+					"logo must be PNG, JPEG or SVG, not '{}'",
+					blob.mime
+				)));
 			}
 			if !usize::try_from(blob.size).is_ok_and(|n| n <= crate::pdf::MAX_LOGO_BYTES) {
 				return Err(bad_text("logo exceeds 2 MiB".into()));
 			}
 			let path = mintworks_core::blob::blob_path(&self.app.config.data_dir, &blob.sha256)?;
-			let head = read_head(&path).await.map_err(|e| Error::internal(format!("logo: {e}")))?;
-			if mintworks_core::blob::sniff_image(&head) != Some(blob.mime.as_str()) {
+			if !logo_file_matches(&path, &blob.mime).await? {
 				return Err(bad_text(format!(
-					"logo must be PNG or JPEG; the bytes are not {}",
+					"logo must be PNG, JPEG or SVG; the bytes are not {}",
 					blob.mime
 				)));
 			}
@@ -3251,7 +3286,7 @@ impl Invoices {
 		Ok(())
 	}
 
-	/// A seller logo's bytes, for any member of the acting org: a PNG or JPEG blob of that org
+	/// A seller logo's bytes, for any member of the acting org: a PNG, JPEG or SVG blob of that org
 	/// which some seller version or series claimed. Anything else — another org's blob, an
 	/// invoice PDF, an unclaimed upload — is NotFound.
 	pub async fn logo(
@@ -3264,7 +3299,7 @@ impl Invoices {
 		let blob = blobs.get(ctx, uid).await?;
 		let org = ctx.org()?;
 		if blob.org_id != Some(org)
-			|| !matches!(blob.mime.as_str(), "image/png" | "image/jpeg")
+			|| !LOGO_MIMES.contains(&blob.mime.as_str())
 			|| !blobs.refs(ctx, uid).await?.contains(&logo_holder(org))
 		{
 			return Err(Error::NotFound);
@@ -3274,7 +3309,7 @@ impl Invoices {
 	}
 
 	/// Stores an uploaded logo as an unclaimed blob of the acting org; Admin, checked first. The
-	/// `Content-Type` (parameters ignored) must be PNG or JPEG and agree with the bytes.
+	/// `Content-Type` (parameters ignored) must be PNG, JPEG or SVG and agree with the bytes.
 	pub async fn upload_logo(
 		&self,
 		ctx: &Ctx,
@@ -3283,10 +3318,13 @@ impl Invoices {
 	) -> ClResult<mintworks_core::ids::BlobId> {
 		mintworks_core::auth_mw::require_role(&self.app, ctx, Role::Admin).await?;
 		let claimed = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-		let Some(mime) = mintworks_core::blob::sniff_image(&body).filter(|m| *m == claimed) else {
-			return Err(Error::Validation(
-				"the logo must be a PNG or JPEG image matching its Content-Type".into(),
-			));
+		let mime = match LOGO_MIMES.into_iter().find(|m| *m == claimed) {
+			Some(m) if logo_bytes_match(m, body.clone()).await? => m,
+			_ => {
+				return Err(Error::Validation(
+					"the logo must be a PNG, JPEG or SVG image matching its Content-Type".into(),
+				));
+			}
 		};
 		mintworks_core::blob::Blobs::from_app(&self.app)?
 			.put(ctx, ctx.org()?, body, mime, None)

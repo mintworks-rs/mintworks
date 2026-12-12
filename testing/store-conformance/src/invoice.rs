@@ -3375,6 +3375,33 @@ where
 	assert_eq!(p.emails, ["c@e.st", "b@e.st"]);
 }
 
+/// The resulting kind decides inside the write, so a kind-less patch on a stored person cannot
+/// race a kind change into a person holding a tax id.
+pub async fn a_person_party_keeps_no_tax_number<H: Harness>()
+where
+	H::Store: InvoiceStore,
+{
+	let h = fresh!(H, "invoice-party-person-tax");
+	setup(&h).await;
+	let store = h.store();
+	let p = store
+		.create_party(
+			ORG,
+			&PartyPatch {
+				kind: Some(PartyKind::Person),
+				name: Some("Kiss Anna".into()),
+				country: Some("HU".into()),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap();
+	let patch =
+		PartyPatch { tax_number: Patch::Value("12345678-1-42".into()), ..Default::default() };
+	let p = store.update_party(ORG, &p.uid, &patch, None).await.unwrap().unwrap();
+	assert_eq!(p.tax_number, None);
+}
+
 /// `requester` names the seller `request_id` was issued to, so the cache must not lose it.
 pub async fn vies_cache_keeps_the_requester<H: Harness>()
 where

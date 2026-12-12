@@ -721,6 +721,12 @@ impl Auth {
 		app.settings.text("auth.registration").await
 	}
 
+	/// The `auth.registration` mode (`open` | `invite` | `closed`). Public: a signup page reads it
+	/// signed out to know whether to offer its form without a ref.
+	pub async fn registration_mode_for(&self, _ctx: &Ctx) -> ClResult<String> {
+		Self::registration_mode(&self.app).await
+	}
+
 	/// Verify a password and, unless a confirmed second factor intervenes, mint a session.
 	///
 	/// One bucket is charged here: `login.email`, the per-account half, **after** the

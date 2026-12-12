@@ -207,6 +207,7 @@ pub fn routes() -> Vec<RouteSpec> {
 		r(M::POST, "/api/auth/qr/init", Public),
 		r(M::GET, "/api/auth/qr/{sessionId}/status", Public),
 		r(M::POST, "/api/auth/refresh", Public),
+		r(M::GET, "/api/auth/registration", Public),
 		r(M::POST, "/api/auth/password/reset-request", Public),
 		r(M::POST, "/api/auth/password/reset", Public),
 		r(M::GET, "/api/legal/{kind}", Public).obj(K::Legal),

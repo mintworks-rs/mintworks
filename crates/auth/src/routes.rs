@@ -32,8 +32,8 @@ use crate::{
 /// mark which documents the caller has already accepted, and `POST /api/auth/logout` is here
 /// because clearing your own cookies must not need a credential — see [`login::logout`].
 ///
-/// Twelve routes carry a named rate limit of their own, on top of the blanket `ratelimit.default`
-/// tier `AppBuilder::run` applies. All twelve key on IP, because the account they concern lives in
+/// Thirteen routes carry a named rate limit of their own, on top of the blanket `ratelimit.default`
+/// tier `AppBuilder::run` applies. All thirteen key on IP, because the account they concern lives in
 /// the request body or behind a ticket, neither of which a layer can read. The per-account half
 /// on login is the `login.email` scope `Auth::login` charges itself.
 pub fn public() -> Router<App> {
@@ -90,6 +90,10 @@ pub fn public() -> Router<App> {
 		)
 		.route("/api/auth/qr/{sessionId}/status", get(qr_status))
 		.route("/api/auth/refresh", post(login::refresh))
+		.route(
+			"/api/auth/registration",
+			get(registration).layer(from_fn_with_state("registration", scoped_ip_mw)),
+		)
 		.route(
 			"/api/auth/password/reset-request",
 			post(reset::request).layer(from_fn_with_state("password_reset", scoped_ip_mw)),
@@ -351,6 +355,17 @@ async fn wa_login_challenge(
 	let (options, blob) =
 		crate::service_api::Auth::from_app(&app)?.begin_passkey_login(&ctx).await?;
 	Ok(Json(json!({ "options": options, "blob": blob })))
+}
+
+/// `GET /api/auth/registration` → `{mode}`, the `auth.registration` setting (`open` | `invite` |
+/// `closed`), so a signup page knows whether to offer its form to a caller without a ref.
+async fn registration(
+	State(app): State<App>,
+	ctx: Option<mintworks_core::ctx::Ctx>,
+) -> ClResult<Json<Value>> {
+	let ctx = ctx.unwrap_or_else(|| mintworks_core::ctx::Ctx::public("auth.registration"));
+	let mode = crate::service_api::Auth::from_app(&app)?.registration_mode_for(&ctx).await?;
+	Ok(Json(json!({ "mode": mode })))
 }
 
 /// `POST /api/auth/wa/login`

@@ -26,6 +26,8 @@ sha2.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+# pdf::is_svg: the parser typst renders SVG with.
+usvg.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true

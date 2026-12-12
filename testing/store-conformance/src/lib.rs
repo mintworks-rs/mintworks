@@ -354,6 +354,7 @@ macro_rules! invoice_tests {
 			the_sweep_collects_a_dead_lock_and_spares_a_live_one,
 			storno_negates_and_happens_once,
 			a_stale_email_list_refuses_the_party_update,
+			a_person_party_keeps_no_tax_number,
 			vies_cache_keeps_the_requester,
 			a_conflict_without_a_request_id_does_not_name_one,
 			two_orgs_can_hold_the_same_request_id,
