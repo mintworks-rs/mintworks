@@ -3,25 +3,32 @@ import tailwindcss from '@tailwindcss/postcss'
 import esbuild from 'esbuild'
 import stylePlugin from 'esbuild-style-plugin'
 import { rmSync } from 'fs'
-import { cp, mkdir } from 'fs/promises'
+import { mkdir, readFile, writeFile } from 'fs/promises'
 import path from 'path'
 import { fileURLToPath } from 'url'
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url))
 const distDir = path.join(rootDir, 'dist')
 const isProd = process.env.NODE_ENV === 'production'
+// Dev stays flat: `watch` rewrites files in place, which an immutable cache would pin.
+const assets = isProd ? `assets-${Date.now().toString(36)}` : ''
 
 // Wiped first, or a dev build's full-source app.js.map is served beside a production app.js.
-// index.html is copied once per invocation, so `watch` misses edits to it: restart the watcher.
 rmSync(distDir, { recursive: true, force: true })
 await mkdir(distDir, { recursive: true })
-await cp(path.join(rootDir, 'src/index.html'), path.join(distDir, 'index.html'))
+// index.html points at `assets-<build id>/`, served immutable (`spa` in bin/mintworks/src/app.rs).
+// Written once per invocation, so `watch` misses edits to it: restart the watcher.
+const html = await readFile(path.join(rootDir, 'src/index.html'), 'utf8')
+await writeFile(
+	path.join(distDir, 'index.html'),
+	assets ? html.replaceAll('"/app.', `"/${assets}/app.`) : html
+)
 
 // Two entry points: the app, and the PoW solver, which runs as a classic Worker
 // and therefore needs its own bundle at the stable URL `POW_WORKER_URL` names.
 const ctx = await esbuild.context({
 	entryPoints: [
-		{ in: 'src/app.tsx', out: 'app' },
+		{ in: 'src/app.tsx', out: assets ? `${assets}/app` : 'app' },
 		{ in: '../../../js/client/src/pow/worker.ts', out: 'pow.worker' }
 	],
 	bundle: true,

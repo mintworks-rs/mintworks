@@ -13,6 +13,15 @@ use std::{
 };
 
 use async_trait::async_trait;
+use axum::{
+	extract::Request,
+	http::{
+		StatusCode,
+		header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue},
+	},
+	middleware::Next,
+	response::Response,
+};
 #[cfg(feature = "postgres")]
 use mintworks_appdb_postgres::PgAppDb;
 use mintworks_appdb_sqlite::SqliteAppDb;
@@ -890,9 +899,34 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// The built SPA. Every unmatched path falls back to `index.html` so a deep link reloads; it is
-/// the router's fallback, so every registered API route still wins.
-fn spa(dist: &Path) -> ServeDir<ServeFile> {
-	ServeDir::new(dist).fallback(ServeFile::new(dist.join("index.html")))
+/// the router's fallback, so every registered API route still wins. Files under `/assets-*/`
+/// are versioned by their directory name and cached immutably; everything else revalidates.
+/// The example frontends' esbuild configs write production bundles under `assets-<build id>/`.
+fn spa(dist: &Path) -> axum::Router {
+	axum::Router::new()
+		.fallback_service(ServeDir::new(dist).fallback(ServeFile::new(dist.join("index.html"))))
+		.layer(axum::middleware::from_fn(spa_cache))
+}
+
+async fn spa_cache(req: Request, next: Next) -> Response {
+	let assets = req.uri().path().starts_with("/assets-");
+	let mut res = next.run(req).await;
+	let s = res.status();
+	if s.is_success() || s == StatusCode::NOT_MODIFIED {
+		// A missing asset falls back to index.html with a 200: that must never be pinned.
+		// A 304 has no Content-Type to tell the two apart, so it is never pinned either.
+		let html = res
+			.headers()
+			.get(CONTENT_TYPE)
+			.is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
+		let cc = if assets && s.is_success() && !html {
+			"public, max-age=31536000, immutable"
+		} else {
+			"no-cache"
+		};
+		res.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static(cc));
+	}
+	res
 }
 
 #[cfg(feature = "ai")]
@@ -1022,6 +1056,48 @@ impl<S: FrameworkStore> TxHook for StoreTxHook<S> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn spa_caches_only_versioned_assets() {
+		use tower::ServiceExt;
+		struct Dist(PathBuf);
+		impl Drop for Dist {
+			fn drop(&mut self) {
+				let _ = std::fs::remove_dir_all(&self.0);
+			}
+		}
+		let dist = Dist(std::env::temp_dir().join(format!("mw-spa-cache-{}", std::process::id())));
+		let _ = std::fs::remove_dir_all(&dist.0);
+		let dist = &dist.0;
+		std::fs::create_dir_all(dist.join("assets-1")).unwrap();
+		std::fs::write(dist.join("index.html"), "<html></html>").unwrap();
+		std::fs::write(dist.join("assets-1/app.js"), "1").unwrap();
+		let get = |path: &str, since: Option<&HeaderValue>| {
+			let mut req = axum::http::Request::get(path);
+			if let Some(v) = since {
+				req = req.header(axum::http::header::IF_MODIFIED_SINCE, v);
+			}
+			spa(dist).oneshot(req.body(axum::body::Body::empty()).unwrap())
+		};
+		for (path, want) in [
+			("/assets-1/app.js", "public, max-age=31536000, immutable"),
+			("/", "no-cache"),
+			("/some/deep/link", "no-cache"),
+			("/assets-1/missing.js", "no-cache"),
+		] {
+			let res = get(path, None).await.unwrap();
+			assert!(res.status().is_success(), "{path}");
+			assert_eq!(res.headers()[CACHE_CONTROL], want, "{path}");
+			if path == "/assets-1/missing.js" {
+				assert!(res.headers()[CONTENT_TYPE].as_bytes().starts_with(b"text/html"));
+			}
+			// A 304 cannot tell the index.html fallback from a real asset, so it is never pinned.
+			let lm = res.headers()[axum::http::header::LAST_MODIFIED].clone();
+			let res = get(path, Some(&lm)).await.unwrap();
+			assert_eq!(res.status(), StatusCode::NOT_MODIFIED, "{path}");
+			assert_eq!(res.headers()[CACHE_CONTROL], "no-cache", "{path}");
+		}
+	}
 
 	#[cfg(feature = "postgres")]
 	#[test]

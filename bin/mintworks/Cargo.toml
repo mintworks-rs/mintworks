@@ -60,6 +60,9 @@ tower-http = { workspace = true, features = ["fs"] }
 jsonwebtoken.workspace = true
 sqlx.workspace = true
 
+[dev-dependencies]
+tower.workspace = true
+
 [features]
 # Off by default: the booking and invoicing images ship no LLM client.
 ai = [
