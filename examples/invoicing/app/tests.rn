@@ -66,6 +66,25 @@ pub async fn a_service_price_is_optional_through_the_bindings() {
 	assert_eq!(invoice::service(ctx, "ONSITE").await?.unitPrice.amount, "85000.00");
 }
 
+/// `search_services`' `q` matches code or name case-insensitively.
+#[test]
+pub async fn search_services_filters_by_q() {
+	let s = seller_session().await?;
+	let ctx = sys::in_org(test::system().await?, `${s.orgUid}`).await?;
+	let found = invoice::search_services(ctx, false, "rental").await?;
+	assert_eq!(found.len(), 1);
+	assert_eq!(found[0].code, "RENTAL");
+	// The onboarding's two.
+	assert_eq!(invoice::list_services(ctx, false).await?.len(), 2);
+	let by_name = invoice::search_services(ctx, false, "HELYSZ").await?;
+	assert_eq!(by_name.len(), 1);
+	assert_eq!(by_name[0].code, "ONSITE");
+	assert_eq!(invoice::search_services(ctx, false, "").await?.len(), 2);
+	invoice::update_service(ctx, "ONSITE", #{ active: false }).await?;
+	assert_eq!(invoice::search_services(ctx, true, "").await?.len(), 1);
+	assert_eq!(invoice::search_services(ctx, false, "").await?.len(), 2);
+}
+
 /// A catalogue line's `unitPrice` bills as given, on a priceless and on a priced service alike.
 #[test]
 pub async fn a_catalogue_line_bills_its_own_unit_price() {

@@ -80,12 +80,23 @@ fn page(items: Vec<Json>, next: Option<String>) -> Json {
 	json!({ "items": items, "nextCursor": next })
 }
 
+/// The org's catalogue items; at most `MAX_PAGE_LIMIT` (200).
 #[rune::function]
 pub async fn list_services(c: Ref<ScriptCtx>, active_only: bool) -> R<Value> {
+	services(c, active_only, None).await
+}
+
+/// [`list_services`] filtered: `q` matches name or code, case-insensitively (trimmed, `""` = all).
+#[rune::function]
+pub async fn search_services(c: Ref<ScriptCtx>, active_only: bool, q: String) -> R<Value> {
+	services(c, active_only, Some(&q)).await
+}
+
+async fn services(c: Ref<ScriptCtx>, active_only: bool, q: Option<&str>) -> R<Value> {
 	let (inv, ctx) = c.handle(mintworks_invoice::service_api::Invoices::from_app)?;
 	drop(c);
 	let cur = catalogue_currency(&inv, &ctx).await?;
-	let rows = inv.list_services(&ctx, active_only, None).await.map_err(ScriptError)?;
+	let rows = inv.list_services(&ctx, active_only, q).await.map_err(ScriptError)?;
 	out(&rows.iter().map(|s| service_json(s, &cur)).collect::<Vec<_>>())
 }
 
@@ -1066,6 +1077,7 @@ pub fn module() -> Result<Module, ContextError> {
 	m.function_meta(mails)?;
 	m.function_meta(mail_auto)?;
 	m.function_meta(list_services)?;
+	m.function_meta(search_services)?;
 	m.function_meta(service)?;
 	m.function_meta(create_service)?;
 	m.function_meta(update_service)?;
