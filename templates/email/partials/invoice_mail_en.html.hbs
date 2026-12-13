@@ -3,5 +3,5 @@
 <p>Amount due: <strong>{{amount}}</strong><br>Due date: {{dueDate}}{{#if periodStart}}<br>Period: {{periodStart}} – {{periodEnd}}{{/if}}</p>
 {{> mail_button url=downloadUrl label="Download the invoice (PDF)"}}
 <p style="font-size: 12px; color: #6b7280;">SHA-256 fingerprint of the PDF: <code>{{sha256}}</code></p>
-<p>If you have any questions, please reply to this email.</p>
+{{#if replyTo}}<p>If you have any questions, please reply to this email.</p>{{/if}}
 <p>Kind regards,<br>{{tenantName}}</p>

@@ -309,6 +309,10 @@ pub async fn seed(store: &Arc<dyn mintworks_core::store::CoreStore>) -> ClResult
 
 /// The `INVOICE_MAIL` body. Public so a test can drive it without the runner.
 ///
+/// Vars handed to `invoice_mail`/`storno_mail` (usable by an `email.app_template_dir` override):
+/// `tenantName number amount dueDate periodStart periodEnd intro subjectPrefix downloadUrl
+/// sha256 replyTo` (null without a valid seller email), plus `originalNumber` for a storno.
+///
 /// # Errors
 /// Whatever the store, the link mint or the enqueue raises; the runner retries it.
 pub async fn deliver(app: &App, store: &dyn InvoiceStore, job: &Job) -> ClResult<Next> {
@@ -350,6 +354,7 @@ pub async fn deliver(app: &App, store: &dyn InvoiceStore, job: &Job) -> ClResult
 		.mint_link(&ctx, inv.uid.as_str())
 		.await?;
 	let wire = inv.gross.to_wire(&inv.currency);
+	let reply_to = ver.email.as_deref().map(str::trim).filter(|e| valid_email(e));
 	let mut vars = serde_json::json!({
 		"tenantName": ver.name,
 		"number": inv.number,
@@ -361,6 +366,7 @@ pub async fn deliver(app: &App, store: &dyn InvoiceStore, job: &Job) -> ClResult
 		"subjectPrefix": subject_prefix(inv.test_mode, lang),
 		"downloadUrl": url,
 		"sha256": doc.sha256,
+		"replyTo": reply_to,
 	});
 	if inv.kind == InvoiceKind::Storno
 		&& let Some(orig) = inv.original_invoice_id
@@ -368,7 +374,6 @@ pub async fn deliver(app: &App, store: &dyn InvoiceStore, job: &Job) -> ClResult
 		let o = store.invoice_by_id(orig).await?;
 		vars["originalNumber"] = serde_json::json!(o.and_then(|o| o.number));
 	}
-	let reply_to = ver.email.as_deref().map(str::trim).filter(|e| valid_email(e));
 	let template = if row.kind == MailKind::Storno { "storno_mail" } else { "invoice_mail" };
 	// `mintworks_email::SendEmail`, built by hand as `mintworks_billing::dunning` does.
 	let payload = serde_json::json!({

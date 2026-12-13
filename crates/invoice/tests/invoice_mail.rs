@@ -503,6 +503,7 @@ async fn the_job_hands_one_send_email_over_with_cc_and_language() {
 	assert_eq!(p["reply_to"], "info@teszt.hu");
 	assert_eq!(p["from_name"], "Teszt Kft.");
 	let vars = &p["vars"];
+	assert_eq!(vars["replyTo"], "info@teszt.hu");
 	assert_eq!(vars["subjectPrefix"], "[TESZT/TEST] ");
 	assert_eq!(vars["intro"], "Szia\n\nHi");
 	assert_eq!(vars["amount"], "1 270 Ft");
@@ -522,6 +523,19 @@ async fn a_storno_mail_names_its_original() {
 	let sends = fx.jobs("SEND_EMAIL").await;
 	assert_eq!(sends[0].1["template"], "storno_mail");
 	assert_eq!(sends[0].1["vars"]["originalNumber"], serde_json::json!(inv.number));
+}
+
+#[tokio::test]
+async fn a_seller_without_a_valid_email_gets_no_reply_to() {
+	let fx = fixture("no-reply-to").await;
+	let inv = fx.issued().await;
+	fx.sql("UPDATE seller_versions SET email = 'not an address'").await;
+	fx.with_pdf(&inv).await;
+	let row = fx.row_of(&inv).await;
+	fx.deliver(row.uid.as_str(), 1).await;
+	let sends = fx.jobs("SEND_EMAIL").await;
+	assert_eq!(sends[0].1["reply_to"], serde_json::Value::Null);
+	assert_eq!(sends[0].1["vars"]["replyTo"], serde_json::Value::Null);
 }
 
 #[tokio::test]

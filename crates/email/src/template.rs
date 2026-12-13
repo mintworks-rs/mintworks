@@ -569,8 +569,11 @@ mod tests {
 			"tenantName": "Teszt Kft.", "number": "A2026/000001", "amount": "127 000 Ft",
 			"dueDate": "2026. 11. 30.", "periodStart": "", "periodEnd": "", "intro": "Szia",
 			"subjectPrefix": "[TESZT] ", "downloadUrl": "https://x.test/d/abc",
-			"sha256": "f00d", "originalNumber": "A2026/000000",
+			"sha256": "f00d", "originalNumber": "A2026/000000", "replyTo": "info@teszt.hu",
 		});
+		let mut no_reply = vars.clone();
+		no_reply["replyTo"] = serde_json::Value::Null;
+		let asks = |s: &str| s.contains("reply to this email") || s.contains("válaszoljon");
 		for name in ["invoice_mail", "storno_mail"] {
 			for lang in ["hu", "en", "hu-en"] {
 				let r = render(dir(), name, lang, &vars).unwrap();
@@ -587,7 +590,19 @@ mod tests {
 						"{name}.{lang}"
 					);
 					assert!(part.contains("Szia"), "{name}.{lang}: no intro");
+					assert!(asks(part), "{name}.{lang}: no reply line");
 				}
+				// No Reply-To: the reply would reach the noreply sender, so the line goes.
+				let r2 = render(dir(), name, lang, &no_reply).unwrap();
+				assert!(!asks(&r2.html) && !asks(&r2.text), "{name}.{lang}: reply line");
+				assert!(
+					!r.text.contains("\n\n\n") && !r2.text.contains("\n\n\n"),
+					"{name}.{lang}: double blank line"
+				);
+				assert!(
+					r2.text.len() < r.text.len() && r2.html.len() < r.html.len(),
+					"{name}.{lang}: replyTo changed nothing"
+				);
 				if name == "storno_mail" {
 					assert!(r.text.contains("A2026/000000"), "{name}.{lang}: no original number");
 				}
