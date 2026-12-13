@@ -16,7 +16,7 @@ use crate::api::*;
 /// `Error::Coded` needs a `&'static str`, so a code minted from script input would leak on
 /// every request — the same reason `Actor::System { source }` takes `&'static str`. Interned
 /// into a bounded set; past the cap is an internal error, never a silent truncation.
-const MAX_APP_CODES: usize = 64;
+const MAX_APP_CODES: usize = 1024;
 
 fn interned() -> &'static Mutex<BTreeSet<&'static str>> {
 	static CODES: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new();
