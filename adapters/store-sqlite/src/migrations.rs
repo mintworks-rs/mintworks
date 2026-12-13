@@ -1168,6 +1168,16 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	if from < 66 {
+		sqlx::raw_sql(
+			"ALTER TABLE invoices ADD COLUMN downloaded_at INTEGER;
+			 ALTER TABLE invoices ADD COLUMN last_downloaded_at INTEGER;
+			 ALTER TABLE invoices ADD COLUMN download_count INTEGER NOT NULL DEFAULT 0;",
+		)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	}
 	Ok(())
 }
 

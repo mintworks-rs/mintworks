@@ -2605,6 +2605,26 @@ where
 	assert!(store.mail_optout(a.id).await.unwrap());
 }
 
+/// `record_download` keeps the first time, moves the last, counts, and leaves `version` and
+/// `updated_at` alone: a download is not an edit.
+pub async fn record_download_keeps_first_moves_last<H: Harness>()
+where
+	H::Store: InvoiceStore + NavStore,
+{
+	let h = fresh!(H, "invoice-record-download");
+	setup(&h).await;
+	let store = h.store();
+	let a = issued_net(store, "a", 100).await;
+	let before = store.invoice_by_id(a.id).await.unwrap().unwrap();
+	store.record_download(a.id, Timestamp(100)).await.unwrap();
+	store.record_download(a.id, Timestamp(200)).await.unwrap();
+	let got = store.invoice_by_id(a.id).await.unwrap().unwrap();
+	assert_eq!(got.downloaded_at, Some(Timestamp(100)));
+	assert_eq!(got.last_downloaded_at, Some(Timestamp(200)));
+	assert_eq!(got.download_count, 2);
+	assert_eq!((got.version, got.updated_at), (before.version, before.updated_at));
+}
+
 /// `invoice_counts` over three issued live invoices (due 2026-02-08) — one NAV-rejected, one
 /// held by NAV, one with a `NO_EMAIL` mail row — and one draft. Each count is the list filter
 /// of the same name, and overdue moves with `today`.

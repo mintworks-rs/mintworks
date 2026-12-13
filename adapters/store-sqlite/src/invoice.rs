@@ -3,7 +3,8 @@
 //! multi-statement write through `write_tx()`.
 //!
 //! **Every mutating statement here either carries `AND status = 'DRAFT'` or is one of the
-//! three writes an issued invoice still permits** (`mark_paid`, `mark_stornoed`, `set_paid`).
+//! four writes an issued invoice still permits** (`mark_paid`, `mark_stornoed`, `set_paid`,
+//! `record_download`).
 //! That is the *only* guard: no trigger backs it up, because a rule the application enforces
 //! does not belong in the schema too.
 //!
@@ -536,6 +537,12 @@ fn invoice_row(row: &SqliteRow) -> ClResult<Invoice> {
 		vat_note: row.try_get("vat_note").db()?,
 		notes: row.try_get("notes").db()?,
 		keep_draft: row.try_get("keep_draft").db()?,
+		downloaded_at: row.try_get::<Option<i64>, _>("downloaded_at").db()?.map(Timestamp),
+		last_downloaded_at: row
+			.try_get::<Option<i64>, _>("last_downloaded_at")
+			.db()?
+			.map(Timestamp),
+		download_count: row.try_get("download_count").db()?,
 
 		discount_kind: row
 			.try_get::<Option<String>, _>("discount_kind")
@@ -2977,6 +2984,19 @@ impl InvoiceStore for SqliteStore {
 
 	async fn mail_optout(&self, invoice_id: i64) -> ClResult<bool> {
 		crate::invoice_mail::mail_optout(self, invoice_id).await
+	}
+
+	async fn record_download(&self, invoice_id: i64, at: Timestamp) -> ClResult<()> {
+		sqlx::query(
+			"UPDATE invoices SET downloaded_at = COALESCE(downloaded_at, ?1),
+				last_downloaded_at = ?1, download_count = download_count + 1 WHERE id = ?2",
+		)
+		.bind(at.0)
+		.bind(invoice_id)
+		.execute(&mut *self.conn().await?)
+		.await
+		.db()?;
+		Ok(())
 	}
 
 	async fn mail_problems(

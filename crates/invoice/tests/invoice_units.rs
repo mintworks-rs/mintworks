@@ -1629,6 +1629,42 @@ async fn the_rendered_pdf_lands_in_the_blob_store() {
 	assert_eq!((again.blob, again.rendered_at), (doc.blob, doc.rendered_at));
 }
 
+/// A public-link download moves the counters and shows on the timeline; an in-app one does not.
+#[tokio::test]
+async fn link_downloads_are_counted_and_in_app_ones_are_not() {
+	let (db, sql) = fresh("pdf-download-count").await;
+	let app = app_for(&db, &sql).await;
+	let mut ctx = Ctx::system("test").with_org(1);
+	ctx.auth_at = Some(Timestamp::now().0);
+	let invoices = Invoices::from_app(&app).unwrap();
+	let issued = invoices.issue_now(&ctx, &one_line_draft()).await.unwrap();
+	mintworks_invoice::pdf::run(&app, &sql, issued.id).await.unwrap();
+	let uid = issued.uid.as_str();
+
+	invoices.download(&ctx, uid).await.unwrap();
+	let inv = invoices.invoice(&ctx, uid).await.unwrap();
+	assert_eq!((inv.download_count, inv.downloaded_at), (0, None), "in-app does not count");
+
+	let (_, _, url) = invoices.document_link(&ctx, uid).await.unwrap();
+	let code = url.rsplit('/').nth(1).unwrap();
+	let public = Ctx::public("invoice-download");
+	invoices.download_by_link(&public, code, true).await.unwrap();
+	let first = invoices.invoice(&ctx, uid).await.unwrap().downloaded_at;
+	assert!(first.is_some());
+	let (got, _, _) = invoices.download_by_link(&public, code, true).await.unwrap();
+	assert_eq!(got.download_count, 2, "the returned invoice carries the fresh count");
+	invoices.download_by_link(&public, code, false).await.unwrap();
+	let inv = invoices.invoice(&ctx, uid).await.unwrap();
+	assert_eq!(inv.download_count, 2, "HEAD does not count");
+	assert_eq!(inv.downloaded_at, first, "the first download stays");
+	assert!(inv.last_downloaded_at.is_some());
+
+	let t = invoices.timeline(&ctx, uid).await.unwrap();
+	let item = t.items.iter().find(|i| i.code == "DOWNLOADED").expect("a DOWNLOADED item");
+	assert_eq!(item.vars["count"], 2);
+	assert!(item.vars["last"].is_string());
+}
+
 /// The email's link serves the issued file to its code alone, answers `NotFound` for anything
 /// else, and every download — link or app — leaves a `DOWNLOAD` audit row; the link's carries the
 /// caller's IP.
@@ -1655,10 +1691,10 @@ async fn the_download_link_serves_the_pdf_and_every_download_is_audited() {
 
 	let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
 	let public = Ctx::public("invoice-download").with_ip(ip);
-	let (_, got, _) = invoices.download_by_link(&public, code).await.unwrap();
+	let (_, got, _) = invoices.download_by_link(&public, code, true).await.unwrap();
 	assert_eq!(got.sha256, doc.sha256);
 
-	let e = invoices.download_by_link(&public, "NOSUCHCODE00").await.unwrap_err();
+	let e = invoices.download_by_link(&public, "NOSUCHCODE00", true).await.unwrap_err();
 	assert!(matches!(e, Error::NotFound), "unknown code");
 
 	// One thing wrong each, on an otherwise good row.
@@ -1684,7 +1720,7 @@ async fn the_download_link_serves_the_pdf_and_every_download_is_audited() {
 	for (name, row) in bad {
 		let row = NewRef { uid: RefId::generate(), code: name.to_owned(), ..row };
 		sql.ref_insert(&row).await.unwrap();
-		let e = invoices.download_by_link(&public, name).await.unwrap_err();
+		let e = invoices.download_by_link(&public, name, true).await.unwrap_err();
 		assert!(matches!(e, Error::NotFound), "{name}");
 	}
 
@@ -1695,7 +1731,7 @@ async fn the_download_link_serves_the_pdf_and_every_download_is_audited() {
 	let second = second.rsplit('/').nth(1).unwrap();
 	let row = refs.by_code(second).await.unwrap().unwrap();
 	refs.revoke(&ctx, row.uid.as_str()).await.unwrap();
-	let e = invoices.download_by_link(&public, second).await.unwrap_err();
+	let e = invoices.download_by_link(&public, second, true).await.unwrap_err();
 	assert!(matches!(e, Error::NotFound), "revoked");
 
 	invoices.download(&ctx, uid).await.unwrap();
@@ -1737,7 +1773,7 @@ async fn a_suspended_orgs_link_is_not_found_and_not_audited() {
 		.await
 		.unwrap();
 	let public = Ctx::public("invoice-download");
-	let e = invoices.download_by_link(&public, code).await.unwrap_err();
+	let e = invoices.download_by_link(&public, code, true).await.unwrap_err();
 	assert!(matches!(e, Error::NotFound), "{e:?}");
 
 	let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_logs WHERE action = 'DOWNLOAD'")
@@ -1766,7 +1802,7 @@ async fn a_link_to_a_missing_file_is_not_found_and_not_audited() {
 	std::fs::remove_file(&path).unwrap();
 
 	let public = Ctx::public("invoice-download");
-	let e = invoices.download_by_link(&public, code).await.unwrap_err();
+	let e = invoices.download_by_link(&public, code, true).await.unwrap_err();
 	assert!(matches!(e, Error::NotFound), "{e:?}");
 	let e = invoices.download(&ctx, uid).await.unwrap_err();
 	assert!(matches!(e, Error::Unavailable(_)), "{e:?}");

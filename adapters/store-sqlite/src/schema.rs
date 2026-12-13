@@ -19,7 +19,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`] — or, for a change the `create` pass has no DDL for, a one-time
 /// data migration there. No block below [`OLDEST_UPGRADABLE`] survives.
-pub const VERSION: i64 = 65;
+pub const VERSION: i64 = 66;
 
 /// The oldest version this build upgrades from. Every database in the wild is v12 or newer, so
 /// the blocks below it are deleted, not kept as history. Raise this and delete the blocks below
@@ -720,6 +720,9 @@ CREATE TABLE invoices (
 	vat_note		TEXT,				-- mandatory legal text, from Verdict::note_key
 	notes			TEXT,
 	keep_draft		INTEGER NOT NULL DEFAULT 0 CHECK (keep_draft IN (0,1)),	-- DRAFT-only: the TTL sweep skips it
+	downloaded_at		INTEGER,			-- first download through the public link
+	last_downloaded_at	INTEGER,
+	download_count		INTEGER NOT NULL DEFAULT 0,	-- public-link downloads only
 
 	-- The invoice-level discount, apportioned across the lines pro rata by net. Kept here
 	-- because the apportioned share lands in `invoice_lines.discount_amount` and is
@@ -808,11 +811,11 @@ CREATE INDEX idx_invoice_replaces
 -- Immutability after ISSUE is the application's, not the database's. Four triggers used to
 -- enforce it here — a status-transition whitelist, a frozen-column list, a delete guard and
 -- the line/group guards below — and each now has a named owner: every `UPDATE invoices` in
--- `src/invoice.rs` carries `AND status = 'DRAFT'` or is one of the three writes an issued
+-- `src/invoice.rs` carries `AND status = 'DRAFT'` or is one of the four writes an issued
 -- invoice still permits, `mark_paid`/`mark_stornoed` are the only transitions the trait can
 -- name, and `delete_draft`/`sweep_drafts` both carry the same predicate. The columns an issued
--- invoice may still change are status, paid_amount, paid_at, notes, billing_party_id (to NULL,
--- by the FK) and updated_at. See `migrate.rs`'s module doc for why none of it is a trigger.
+-- invoice may still change are status, paid_amount, paid_at, notes, the download counters,
+-- billing_party_id (to NULL, by the FK) and updated_at. See `migrate.rs`'s module doc for why none of it is a trigger.
 
 -- One row per billed item, frozen with its invoice. `vat` and `gross` here are DISPLAY
 -- values apportioned back out of the group figure — never a source of truth. Summing them

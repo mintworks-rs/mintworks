@@ -1338,6 +1338,11 @@ pub struct Invoice {
 	/// `invoices.keep_draft`: exempts a `DRAFT` from the `invoice.draft_ttl_days` sweep. Writable
 	/// only while `DRAFT`; left as-is at ISSUE, where the sweep no longer looks.
 	pub keep_draft: bool,
+	/// The first and latest download through the emailed public link, and their count. In-app and
+	/// operator downloads do not count; a mail scanner opening the link does, a HEAD does not.
+	pub downloaded_at: Option<Timestamp>,
+	pub last_downloaded_at: Option<Timestamp>,
+	pub download_count: i64,
 
 	/// The invoice-level discount, as the column pair. Read back through
 	/// [`crate::money::discount_of`] whenever the invoice is re-priced: its apportioned
@@ -1656,6 +1661,9 @@ impl NewInvoice {
 			vat_note: None,
 			notes: n.notes,
 			keep_draft: false,
+			downloaded_at: None,
+			last_downloaded_at: None,
+			download_count: 0,
 			discount_kind: n.discount_kind,
 			discount_value: n.discount_value,
 			buyer_kind: None,
@@ -2362,6 +2370,10 @@ pub trait InvoiceStore: Send + Sync + 'static {
 	async fn set_mail_optout(&self, invoice_id: i64, on: bool) -> ClResult<()>;
 
 	async fn mail_optout(&self, invoice_id: i64) -> ClResult<bool>;
+
+	/// A public-link download at `at`: keeps the first `downloaded_at`, moves
+	/// `last_downloaded_at` and bumps `download_count`.
+	async fn record_download(&self, invoice_id: i64, at: Timestamp) -> ClResult<()>;
 
 	/// The rows [`InvoiceFilter::mail_problem`] matches for `invoice_ids` (a `NoEmail` or
 	/// `Failed` row at or after `since` with no later `Sent` row), newest first.

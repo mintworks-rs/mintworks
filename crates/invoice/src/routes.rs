@@ -284,6 +284,10 @@ pub struct InvoiceView {
 	pub notes: Option<String>,
 	/// Exempt from the `invoice.draft_ttl_days` sweep while `DRAFT`.
 	pub keep_draft: bool,
+	/// Public-link downloads; see [`Invoice::downloaded_at`].
+	pub downloaded_at: Option<Timestamp>,
+	pub last_downloaded_at: Option<Timestamp>,
+	pub download_count: i64,
 	/// The invoice-level discount as asked for. The resolved figure is apportioned into each
 	/// line's `discountAmount`.
 	pub discount_kind: Option<DiscountKind>,
@@ -371,6 +375,9 @@ impl InvoiceView {
 			vat_notes: vat_notes(i.vat_note.as_deref()).into_iter().map(str::to_owned).collect(),
 			notes: i.notes,
 			keep_draft: i.keep_draft,
+			downloaded_at: i.downloaded_at,
+			last_downloaded_at: i.last_downloaded_at,
+			download_count: i.download_count,
 			discount_kind: i.discount_kind,
 			discount_value: i
 				.discount_value
@@ -659,13 +666,16 @@ pub async fn pdf(State(app): State<App>, ctx: Ctx, Path(uid): Path<String>) -> C
 pub async fn public_pdf(
 	State(app): State<App>,
 	ip: Option<axum::Extension<ClientIp>>,
+	method: axum::http::Method,
 	Path(code): Path<String>,
 ) -> ClResult<Response> {
 	let mut ctx = Ctx::public("invoice-download");
 	if let Some(axum::Extension(ClientIp(ip))) = ip {
 		ctx = ctx.with_ip(ip);
 	}
-	let found = Invoices::from_app(&app)?.download_by_link(&ctx, &code).await?;
+	let found = Invoices::from_app(&app)?
+		.download_by_link(&ctx, &code, method != axum::http::Method::HEAD)
+		.await?;
 	Ok(pdf_response(found, "private, no-store"))
 }
 

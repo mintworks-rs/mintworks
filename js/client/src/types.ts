@@ -402,6 +402,10 @@ export interface InvoiceView {
 	notes: string | null
 	/** Exempt from the `invoice.draft_ttl_days` sweep while `DRAFT`. */
 	keepDraft: boolean
+	/** Public-link downloads only. */
+	downloadedAt: string | null
+	lastDownloadedAt: string | null
+	downloadCount: number
 	/** As asked for; the resolved figure is apportioned into each line's `discountAmount`. */
 	discountKind: 'AMOUNT' | 'PERCENT' | null
 	/** Basis points, on `PERCENT` only. */
@@ -470,6 +474,7 @@ export type TimelineKind =
 	| 'NAV'
 	| 'NAV_CHECK'
 	| 'EMAIL'
+	| 'DOWNLOAD'
 	| 'PAID'
 	| 'STORNO'
 	| 'REPLACED'
@@ -491,6 +496,7 @@ export type TimelineCode =
 	| 'MAIL_QUEUED' // {recipient}
 	| 'MAIL_NO_EMAIL'
 	| 'MAIL_FAILED' // {reason}
+	| 'DOWNLOADED' // {count, last}
 	| 'PAID'
 	| 'STORNOED_BY' // {number}
 	| 'STORNOES' // {number}

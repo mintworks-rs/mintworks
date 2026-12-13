@@ -416,6 +416,7 @@ macro_rules! invoice_tests {
 			erasure_blanks_the_mail_addresses_of_a_persons_invoices,
 			mail_queue_holds_the_resend_gap_and_maximum,
 			mail_mark_settles_a_queued_row_once,
+			record_download_keeps_first_moves_last,
 			list_q_matches_tax_numbers_by_form_and_stem,
 			parties_page_q_matches_tax_numbers_by_form_and_stem,
 			parties_page_sorts_by_name_desc_and_counts_past_the_offset,

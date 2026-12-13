@@ -1953,11 +1953,13 @@ impl Invoices {
 	/// The emailed link ([`crate::download`]): no org, no session — the code is the credential.
 	/// Every failure, expiry, revocation and a missing file included, is `NotFound`, so a probe
 	/// cannot tell a dead link from a missing invoice. No `ref_redeem`: `ref_uses.account_id` is
-	/// NOT NULL, and a public download has no account.
+	/// NOT NULL, and a public download has no account. `count` false (a HEAD) audits the hit
+	/// without bumping the download counters.
 	pub async fn download_by_link(
 		&self,
 		ctx: &Ctx,
 		code: &str,
+		count: bool,
 	) -> ClResult<(Invoice, InvoiceDocument, Vec<u8>)> {
 		let link = Refs::from_app(&self.app)?.by_code(code).await?.ok_or(Error::NotFound)?;
 		if link.ref_type != crate::download::REF_TYPE
@@ -1972,7 +1974,8 @@ impl Invoices {
 		if invoice.org_id != link.org_id {
 			return Err(Error::NotFound);
 		}
-		let (invoice, doc, path) = self.document_of(invoice).await.map_err(|_| Error::NotFound)?;
+		let (mut invoice, doc, path) =
+			self.document_of(invoice).await.map_err(|_| Error::NotFound)?;
 		if link.params["sha256"].as_str() != Some(doc.sha256.as_str()) {
 			return Err(Error::NotFound);
 		}
@@ -1982,6 +1985,20 @@ impl Invoices {
 		})?;
 		self.audit_download(&ctx.clone().with_org(link.org_id), &invoice, &doc, "link")
 			.await;
+		if count {
+			// A counter failure never fails the download.
+			let now = Timestamp::now();
+			match self.store().record_download(invoice.id, now).await {
+				Ok(()) => {
+					invoice.downloaded_at.get_or_insert(now);
+					invoice.last_downloaded_at = Some(now);
+					invoice.download_count += 1;
+				}
+				Err(e) => {
+					tracing::warn!(invoice = invoice.uid.as_str(), error = ?e, "download counter failed");
+				}
+			}
+		}
 		Ok((invoice, doc, bytes))
 	}
 

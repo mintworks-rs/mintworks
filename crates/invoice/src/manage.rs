@@ -223,7 +223,8 @@ impl Invoices {
 	}
 
 	/// The invoice's history, oldest first: `CREATED`, `ISSUED`, the NAV filing and its last
-	/// comparison, each mail, `PAID`, the storno links and the Javítás links. Any member, like
+	/// comparison, each mail, the first public-link download (`DOWNLOADED`, with its count),
+	/// `PAID`, the storno links and the Javítás links. Any member, like
 	/// the invoice itself. A filing probe error reads as no filing, so a NAV outage never
 	/// breaks the read. `PAID` comes from `paid_at` (core has no audit-log read): one item, at
 	/// full payment.
@@ -262,6 +263,8 @@ impl Invoices {
 			let (code, vars) = mail_text(m);
 			t.push(Some(m.at), "EMAIL", code, vars, None, None);
 		}
+		let vars = json!({ "count": inv.download_count, "last": inv.last_downloaded_at });
+		t.push(inv.downloaded_at, "DOWNLOAD", "DOWNLOADED", vars, None, None);
 		t.push(inv.paid_at, "PAID", "PAID", json!({}), None, None);
 		let org = inv.org_id;
 		let number = |i: &Invoice| json!({ "number": i.number.clone().unwrap_or_default() });

@@ -170,9 +170,9 @@ async fn the_audit_export_selections_are_served_by_indexes() {
 #[test]
 fn every_invoice_write_carries_a_status_predicate() {
 	const SRC: &str = include_str!("../src/invoice.rs");
-	// `update_notes` is the one documented exception — `notes` is the single column an issued
-	// invoice may still change.
-	const ALLOWED_WITHOUT: &[&str] = &["SET notes = ?"];
+	// The documented exceptions: `notes` and the public-link download counters are the only
+	// columns an issued invoice may still change.
+	const ALLOWED_WITHOUT: &[&str] = &["SET notes = ?", "SET downloaded_at = "];
 
 	for (i, _) in SRC
 		.match_indices("UPDATE invoices")

@@ -18,7 +18,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`]. Independent of the SQLite adapter's numbering: no PostgreSQL
 /// database was ever upgraded from those versions.
-pub const VERSION: i64 = 37;
+pub const VERSION: i64 = 38;
 
 /// The oldest version this build upgrades from.
 pub const OLDEST_UPGRADABLE: i64 = 1;
@@ -641,6 +641,9 @@ CREATE TABLE invoices (
 	vat_note		TEXT,				-- mandatory legal text, from Verdict::note_key
 	notes			TEXT,
 	keep_draft		BOOLEAN NOT NULL DEFAULT FALSE,	-- DRAFT-only: the TTL sweep skips it
+	downloaded_at		BIGINT,				-- first download through the public link
+	last_downloaded_at	BIGINT,
+	download_count		BIGINT NOT NULL DEFAULT 0,	-- public-link downloads only
 
 	-- The invoice-level discount, kept because its apportioned share in the lines cannot be
 	-- told apart from a line's own discount.
