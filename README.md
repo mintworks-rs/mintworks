@@ -143,7 +143,7 @@ A Rune application's tests run with `mintworks test <app-dir> [name-filter]`. Th
 
 - NAV Online Számla **3.0** (Hungary).
 - SQLite and PostgreSQL, for both the framework database and the application database.
-- Minimum supported Rust version: **1.94** (`rust-version` in `Cargo.toml`).
+- Minimum supported Rust version: **1.95** (`rust-version` in `Cargo.toml`).
 - Not built yet: `mintworks-admin` and `server/`.
 - Version 0.5.0: pre-1.0, so a minor release may break the API.
 
