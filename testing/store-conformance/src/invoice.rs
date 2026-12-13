@@ -117,6 +117,7 @@ fn new_invoice(request_id: Option<&str>, kind: InvoiceKind, original: Option<i64
 		seller_id: SELLER,
 		billing_party_id: None,
 		request_id: request_id.map(str::to_string),
+		source_ref: None,
 		kind,
 		original_invoice_id: original,
 		currency: CurrencyCode::parse("HUF").unwrap(),

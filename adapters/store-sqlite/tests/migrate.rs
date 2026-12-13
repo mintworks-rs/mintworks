@@ -214,6 +214,7 @@ async fn a_v48_database_gains_the_comparison_columns() {
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
 	let before = shape(store.read_pool()).await;
+	sqlx::raw_sql(UNDO_V67).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V66).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V65).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
@@ -268,6 +269,7 @@ async fn a_v60_membership_inherits_after_the_upgrade() {
 	let db = TmpDb::new("v60-inherits");
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	sqlx::raw_sql(UNDO_V67).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V66).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V65).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
@@ -308,6 +310,7 @@ async fn a_v61_budget_windows_keep_their_rows() {
 	let store = open(&db).await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
 	let before = shape(store.read_pool()).await;
+	sqlx::raw_sql(UNDO_V67).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V66).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V65).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
@@ -347,6 +350,7 @@ async fn a_v63_blob_keeps_its_rows_and_gains_the_owner_check() {
 		.unwrap();
 	// The referencing rows go in after the rebuild: the pool has FKs on, so `DROP TABLE blobs`
 	// would cascade into them.
+	sqlx::raw_sql(UNDO_V67).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V66).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V65).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V64).execute(store.write_pool()).await.unwrap();
@@ -410,6 +414,9 @@ async fn a_v63_blob_keeps_its_rows_and_gains_the_owner_check() {
 	assert_eq!(shape(store.read_pool()).await, before);
 }
 
+/// Rewinds block 67: `invoices.source_ref`. Run before any older rewind.
+const UNDO_V67: &str = "ALTER TABLE invoices DROP COLUMN source_ref;";
+
 /// Rewinds block 66: the public-link download counters. Run before any older rewind.
 const UNDO_V66: &str = "ALTER TABLE invoices DROP COLUMN downloaded_at;
 	 ALTER TABLE invoices DROP COLUMN last_downloaded_at;
@@ -443,6 +450,7 @@ async fn a_v64_service_keeps_its_rows_and_loses_not_null() {
 		.fetch_one(store.read_pool())
 		.await
 		.unwrap();
+	sqlx::raw_sql(UNDO_V67).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V66).execute(store.write_pool()).await.unwrap();
 	sqlx::raw_sql(UNDO_V65).execute(store.write_pool()).await.unwrap();
 	let seed = format!(

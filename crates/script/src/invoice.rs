@@ -821,7 +821,11 @@ fn line_of(v: &Value, cur: &CurrencyCode) -> R<mintworks_invoice::draft::Line> {
 fn new_draft_of(v: &Value, cur: &CurrencyCode) -> R<mintworks_invoice::draft::NewDraft> {
 	use mintworks_invoice::draft::{NewDraft, Party};
 	let o = object(v, "a draft")?;
-	let mut d = NewDraft { request_id: str_of(&o, "requestId")?, ..Default::default() };
+	let mut d = NewDraft {
+		request_id: str_of(&o, "requestId")?,
+		source_ref: str_of(&o, "sourceRef")?,
+		..Default::default()
+	};
 	if let Some(uid) = str_of(&o, "partyUid")? {
 		d.billing_party = Party::Uid(PartyId::parse(&uid).map_err(ScriptError)?);
 	}

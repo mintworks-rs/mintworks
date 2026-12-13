@@ -176,6 +176,7 @@ impl Invoices {
 		}
 		Ok(NewDraft {
 			request_id: Some(format!("correct:{}", original.uid.as_str())),
+			source_ref: None,
 			billing_party,
 			lines,
 			discount: invoice_discount(original)?,

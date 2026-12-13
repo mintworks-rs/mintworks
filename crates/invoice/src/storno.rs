@@ -213,6 +213,7 @@ pub async fn run(
 		seller_id: original.seller_id,
 		billing_party_id: original.billing_party_id,
 		request_id: None,
+		source_ref: None,
 		kind: InvoiceKind::Storno,
 		original_invoice_id: Some(original.id),
 		currency: original.currency.clone(),

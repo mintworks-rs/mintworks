@@ -589,6 +589,53 @@ pub async fn grant(ctx, req) {
 	assert_eq!(err_code(&body), "E-AUTH-FORBIDDEN");
 }
 
+/// The plain System ctx `on_init` gets passes `require_framework`: `delete_org` reaches the store's
+/// own refusal rather than `E-AUTH-FORBIDDEN`, and `erase_account` anonymizes.
+#[tokio::test]
+async fn delete_org_and_erase_account_run_from_on_init() {
+	const SRC: &str = r#"
+pub async fn main(app) {
+	app.on_init(init);
+}
+
+pub async fn init(ctx) {
+	match auth::delete_org(ctx, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D").await {
+		Err(e) if e.code() == "E-AUTH-ORG-NOT-EMPTY" => {}
+		Err(e) => return Err(e),
+		Ok(_) => return Err(err::app(500, "E-APP-DELETED", "an org with a member was deleted")),
+	}
+	let erased = auth::erase_account(ctx, "acc_01JCZ5X8K9N7QW3M6R2T4V8Y0E").await?;
+	if erased.status != "ANONYMIZED" {
+		return Err(err::app(500, "E-APP-STATUS", "not anonymized"));
+	}
+}
+"#;
+	let (_db, builder, store) =
+		install("system-erase", mintworks_auth::routes::consent_gate(), true, SRC, false).await;
+	sqlx::query(
+		"INSERT INTO accounts (id, uid, email, status, created_at)
+		 VALUES (2, 'acc_01JCZ5X8K9N7QW3M6R2T4V8Y0E', 'member@example.test', 'ACTIVE', 0);
+		 INSERT INTO memberships (org_id, account_id, role, accepted_at, created_at)
+		 VALUES ((SELECT id FROM orgs WHERE uid = 'org_01JCZ5X8K9N7QW3M6R2T4V8Y0D'), 2, 'MEMBER', 0, 0)",
+	)
+	.execute(store.write_pool())
+	.await
+	.unwrap();
+	let _ = builder.unwrap().into_service().await.unwrap();
+	let status: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = 2")
+		.fetch_one(store.read_pool())
+		.await
+		.unwrap();
+	assert_eq!(status, "ANONYMIZED");
+	let orgs: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM orgs WHERE uid = 'org_01JCZ5X8K9N7QW3M6R2T4V8Y0D'",
+	)
+	.fetch_one(store.read_pool())
+	.await
+	.unwrap();
+	assert_eq!(orgs, 1, "the org survived the refused delete");
+}
+
 /// `put_seller` refuses the retired `navLogin` key, and a boot refresh keeps the login already on
 /// the row — an org's, stored by `set_credentials`, which a reseed used to wipe.
 #[tokio::test]
@@ -1257,6 +1304,8 @@ pub async fn main(app) {
 	app.get("/api/accounts", accounts);
 	app.get("/api/set-handle", set_handle);
 	app.get("/api/account-lookup", account_lookup);
+	app.get("/api/delete-org", delete_org);
+	app.get("/api/erase-account", erase_account);
 	app.entitlement("x", "feature");
 	app.get("/api/entitle-has", entitle_has);
 	app.get("/api/in-org-other", in_org_other);
@@ -1274,6 +1323,16 @@ pub async fn in_org_other(ctx, req) {
 
 pub async fn account_lookup(ctx, req) {
 	auth::account_lookup(sys::escalate(ctx)?, #{ uid: "acc_01JCZ5X8K9N7QW3M6R2T4V8Y0E" }).await?;
+	#{ ok: true }
+}
+
+pub async fn delete_org(ctx, req) {
+	auth::delete_org(sys::escalate(ctx)?, "org_01JCZ5X8K9N7QW3M6R2T4V8Y0D").await?;
+	#{ ok: true }
+}
+
+pub async fn erase_account(ctx, req) {
+	auth::erase_account(sys::escalate(ctx)?, "acc_01JCZ5X8K9N7QW3M6R2T4V8Y0A").await?;
 	#{ ok: true }
 }
 
@@ -1359,6 +1418,8 @@ pub async fn org(ctx, req) {
 		("/api/account-roles", OPERATOR),
 		("/api/set-handle", OPERATOR),
 		("/api/account-lookup", OPERATOR),
+		("/api/delete-org", OPERATOR),
+		("/api/erase-account", OPERATOR),
 	] {
 		let (status, body) = call(&router, "GET", path, Some(&tok), None).await;
 		match expect {

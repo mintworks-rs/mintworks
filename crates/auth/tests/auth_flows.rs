@@ -2677,6 +2677,73 @@ async fn a_solo_owner_can_delete_the_organisation_and_then_erase() {
 	auth.erase_account(&ctx_for(&owner), &owner.email).await.unwrap();
 }
 
+#[tokio::test]
+async fn a_system_ctx_deletes_an_org_without_membership() {
+	let db = TmpDb::new("system-delete-org");
+	let (tx, mut removed) = tokio::sync::mpsc::unbounded_channel();
+	let builder =
+		AppBuilder::new().on::<mintworks_auth::events::MembershipRemoved, _, _>(move |_, ev| {
+			std::future::ready(
+				tx.send(ev.account).map_err(|_| mintworks_core::error::Error::internal("gone")),
+			)
+		});
+	let (app, store) = setup_with(&db, builder).await;
+	let owner = account(&store, "sysdel@e.st").await;
+	let auth = Auth::from_app(&app).unwrap();
+	let org = auth.create_org(&ctx_for(&owner), "Sys Kft.", None).await.unwrap();
+
+	auth.delete_org(&Ctx::system("t"), org.uid.as_str()).await.unwrap();
+	assert!(store.org_by_uid(&org.uid).await.unwrap().is_none());
+	let gone = tokio::time::timeout(std::time::Duration::from_secs(5), removed.recv()).await;
+	assert_eq!(gone.unwrap().unwrap(), owner.uid);
+}
+
+/// `sys::escalate` stays confined to its own org: it must not reach the deployment-wide paths.
+#[tokio::test]
+async fn an_escalated_ctx_cannot_delete_or_erase() {
+	let db = TmpDb::new("escalated-delete-erase");
+	let (app, store) = setup(&db).await;
+	let owner = account(&store, "victim@e.st").await;
+	let plain = account(&store, "plain@e.st").await;
+	let auth = Auth::from_app(&app).unwrap();
+	let org = auth.create_org(&ctx_for(&owner), "Victim Kft.", None).await.unwrap();
+	let other = auth.create_org(&ctx_for(&plain), "Other Kft.", None).await.unwrap();
+	let escalated = Ctx { escalated: true, ..Ctx::system("t").with_org(other.id) };
+
+	let err = auth.delete_org(&escalated, org.uid.as_str()).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+	let err = auth.erase_account_system(&escalated, &plain.uid).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+	assert!(store.org_by_uid(&org.uid).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn erase_account_system_refuses_a_user_actor() {
+	let db = TmpDb::new("erase-system-user");
+	let (app, store) = setup(&db).await;
+	let a = account(&store, "user@e.st").await;
+	let auth = Auth::from_app(&app).unwrap();
+	let err = auth.erase_account_system(&ctx_for(&a), &a.uid).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-FORBIDDEN");
+}
+
+#[tokio::test]
+async fn erase_account_system_anonymizes_and_keeps_the_owned_org_refusal() {
+	let db = TmpDb::new("erase-system");
+	let (app, store) = setup(&db).await;
+	let plain = account(&store, "erased@e.st").await;
+	let owner = account(&store, "owner@e.st").await;
+	let auth = Auth::from_app(&app).unwrap();
+	auth.create_org(&ctx_for(&owner), "Owned Kft.", None).await.unwrap();
+	let sys = Ctx::system("t");
+
+	auth.erase_account_system(&sys, &plain.uid).await.unwrap();
+	let row = store.account_by_id(plain.id).await.unwrap().unwrap();
+	assert_eq!(row.status, AccountStatus::Anonymized);
+	let err = auth.erase_account_system(&sys, &owner.uid).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-AUTH-OWNER-ERASURE");
+}
+
 /// A cascade dropped `documents` rows and left their files behind; app-DB data keyed by the
 /// org's uid heard nothing, and the FK-less `agent_runs` outlived the org.
 #[tokio::test]

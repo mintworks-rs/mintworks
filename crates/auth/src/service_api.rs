@@ -1429,6 +1429,23 @@ impl Auth {
 		Ok((account, org))
 	}
 
+	/// [`Auth::delete_org`]'s target: a framework `Actor::System` reaches any org, its owner
+	/// looked up; anyone else must own it ([`Auth::owner_of`]).
+	async fn deletable_org(&self, ctx: &Ctx, org_uid: &str) -> ClResult<(Option<Account>, Org)> {
+		if !matches!(ctx.actor, Actor::System { .. }) {
+			let (caller, org) = self.owner_of(ctx, org_uid).await?;
+			return Ok((Some(caller), org));
+		}
+		require_framework(ctx)?;
+		let store = self.store();
+		let org = store.org_by_uid(&OrgId::parse(org_uid)?).await?.ok_or(Error::NotFound)?;
+		let owner = match org.owner_account_id {
+			Some(id) => store.account_by_id(id).await?,
+			None => None,
+		};
+		Ok((owner, org))
+	}
+
 	/// Hand an organisation to another of its members — **owner-only**, and step-up, because it
 	/// gives away every org-admin power the caller holds.
 	///
@@ -1486,8 +1503,11 @@ impl Auth {
 	///
 	/// The personal org is not deletable here: it goes with the account, through
 	/// [`Auth::erase_account`]. Neither is the root org, which belongs to the deployment.
+	///
+	/// An `Actor::System` that is not escalated (an operator or import job) acts for the owner:
+	/// no membership and no step-up, the same store refusals. An escalated one is refused.
 	pub async fn delete_org(&self, ctx: &Ctx, org_uid: &str) -> ClResult<()> {
-		let (caller, org) = self.owner_of(ctx, org_uid).await?;
+		let (owner, org) = self.deletable_org(ctx, org_uid).await?;
 		mintworks_core::auth_mw::require_stepup(&self.app, ctx).await?;
 		if org.kind == OrgKind::Personal {
 			return Err(Error::conflict(
@@ -1511,18 +1531,19 @@ impl Auth {
 		if let Err(e) = run::<crate::hooks::OrgDeleted>(&self.app, ctx, &org.uid).await {
 			tracing::error!(org = org.uid.as_str(), "org_deleted: {e}");
 		}
-		// The store refuses while any other member has accepted, so the caller's was the one.
-		emit(
-			&self.app,
-			crate::events::MembershipRemoved { org: org.uid.clone(), account: caller.uid.clone() },
-		);
+		let owner_uid = owner.map(|o| o.uid);
+		let detail = owner_uid.as_ref().map(|u| json!({ "owner": u.as_str() }));
+		// The store refuses while any other member has accepted, so the owner's was the one.
+		if let Some(account) = owner_uid {
+			emit(&self.app, crate::events::MembershipRemoved { org: org.uid.clone(), account });
+		}
 		mintworks_core::audit::log(
 			&self.app.store,
 			ctx,
 			"org",
 			Some(org.uid.as_str()),
 			"ORG_DELETED",
-			None,
+			detail,
 		)
 		.await;
 		Ok(())
@@ -3407,6 +3428,23 @@ impl Auth {
 		if !confirm_email.trim().eq_ignore_ascii_case(&account.email) {
 			return Err(Error::validation("confirmEmail must match the account's own address"));
 		}
+		self.anonymize(ctx, account).await
+	}
+
+	/// Anonymize any account as the deployment — an operator or import job. Only an `Actor::System`
+	/// that is not escalated (`require_framework`); no step-up or typed email, since the caller is
+	/// not the account holder. It reaches every account, operators and root-org members included.
+	/// Otherwise exactly [`Auth::erase_account`]: the same owned-org refusal, hooks, audit and
+	/// membership removal.
+	pub async fn erase_account_system(&self, ctx: &Ctx, acc: &AccountId) -> ClResult<Erasure> {
+		require_framework(ctx)?;
+		let account = self.store().account_by_uid(acc).await?.ok_or(Error::NotFound)?;
+		self.anonymize(ctx, account).await
+	}
+
+	/// The tail [`Auth::erase_account`] and [`Auth::erase_account_system`] share, once the
+	/// caller has been allowed to erase `account`.
+	async fn anonymize(&self, ctx: &Ctx, account: Account) -> ClResult<Erasure> {
 		// Erasure is one-way; [`crate::store::AuthStore::set_account_status`]'s doc is the other
 		// half. No longer enforced in the database — `trg_account_no_unerase` is gone.
 		if account.status == AccountStatus::Anonymized {

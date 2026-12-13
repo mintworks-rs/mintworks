@@ -83,7 +83,7 @@ pub async fn inv_issue_now(ctx, req) {
 fn new_draft(b) {
 	let d = copy_present(#{}, b, ["requestId", "partyUid", "currency", "paymentMethod",
 	                             "fulfilmentDate", "dueDate", "notes", "discount", "seriesCode",
-	                             "keepDraft"]);
+	                             "keepDraft", "sourceRef"]);
 	let lines = [];
 	for l in required(b, "lines")? {
 		lines.push(to_line(l)?);

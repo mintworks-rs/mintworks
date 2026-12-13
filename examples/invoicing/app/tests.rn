@@ -249,6 +249,24 @@ pub async fn a_draft_is_patchable_and_deletable() {
 	assert_eq!(seen.status, 404);
 }
 
+/// `sourceRef` and `requestId` through `invoice::draft`, read back on the view.
+#[test]
+pub async fn a_draft_carries_its_source_ref_and_request_id() {
+	let s = seller_session().await?;
+	let p = new_partner(`${s.token}`).await?;
+	let drafted = test::request("POST", "/api/app/invoices", Some(`${s.token}`), #{
+		partyUid: p.body.uid,
+		requestId: "req-1",
+		sourceRef: "ext-1",
+		lines: [#{ serviceCode: "RENTAL", qty: "1" }],
+	}).await?;
+	assert_eq!(drafted.status, 201);
+	assert_eq!(drafted.body.requestId, "req-1");
+	assert_eq!(drafted.body.sourceRef, "ext-1");
+	let seen = test::request("GET", `/api/invoices/${drafted.body.uid}`, Some(`${s.token}`), ()).await?;
+	assert_eq!(seen.body.sourceRef, "ext-1");
+}
+
 /// `seriesCode`, `invoice::series` and `invoice::issue_plan`, through the app's own routes.
 #[test]
 pub async fn a_draft_picks_a_series_and_its_plan_follows() {

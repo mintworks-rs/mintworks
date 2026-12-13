@@ -528,6 +528,12 @@ CREATE INDEX idx_invoice_emails_at ON invoice_emails(at);
 		.await
 		.db()?;
 	}
+	if from < 39 {
+		sqlx::raw_sql("ALTER TABLE invoices ADD COLUMN source_ref TEXT;")
+			.execute(&mut *conn)
+			.await
+			.db()?;
+	}
 	Ok(())
 }
 

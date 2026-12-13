@@ -495,6 +495,7 @@ fn invoice_row(row: &SqliteRow) -> ClResult<Invoice> {
 		id: row.try_get("id").db()?,
 		uid: InvoiceId::from_trusted(row.try_get::<String, _>("uid").db()?),
 		request_id: row.try_get("request_id").db()?,
+		source_ref: row.try_get("source_ref").db()?,
 		org_id: row.try_get("org_id").db()?,
 		seller_id: row.try_get("seller_id").db()?,
 		seller_ver: row.try_get("seller_ver").db()?,
@@ -1050,8 +1051,8 @@ async fn insert_draft(
 		"INSERT INTO invoices
 		 (uid, request_id, org_id, seller_id, billing_party_id, kind,
 		  original_invoice_id, currency, rate_e6, payment_method, notes,
-		  discount_kind, discount_value, series_code, doc_lang, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		  discount_kind, discount_value, series_code, doc_lang, created_at, updated_at, source_ref)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 RETURNING *",
 	)
 	.bind(uid.as_str())
@@ -1071,6 +1072,7 @@ async fn insert_draft(
 	.bind(&new.doc_lang)
 	.bind(now.0)
 	.bind(now.0)
+	.bind(&new.source_ref)
 	.fetch_one(&mut *tx)
 	.await
 	.map_err(|e| match &e {

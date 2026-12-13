@@ -166,6 +166,7 @@ pub(crate) const EXPORT: &[ExportSection] = &[
 		columns: &[
 			"uid",
 			"request_id",
+			"source_ref",
 			"org_id",
 			"seller_id",
 			"billing_party_id",
@@ -504,6 +505,17 @@ pub struct DeleteResponse {
 	pub retained_because: String,
 }
 
+impl From<crate::service_api::Erasure> for DeleteResponse {
+	fn from(e: crate::service_api::Erasure) -> Self {
+		Self {
+			status: e.status,
+			anonymized_at: e.anonymized_at,
+			retained_until: e.retained_until,
+			retained_because: e.retained_because,
+		}
+	}
+}
+
 /// `GET /api/account/export` — every row concerning the caller, as one JSON document.
 ///
 /// The shape is [`EXPORT`] and the assembly is [`document`]: the store returns one row array
@@ -533,12 +545,7 @@ pub async fn delete(
 	Json(req): Json<DeleteRequest>,
 ) -> ClResult<Json<DeleteResponse>> {
 	let erased = Auth::from_app(&app)?.erase_account(&ctx, &req.confirm_email).await?;
-	Ok(Json(DeleteResponse {
-		status: erased.status,
-		anonymized_at: erased.anonymized_at,
-		retained_until: erased.retained_until,
-		retained_because: erased.retained_because,
-	}))
+	Ok(Json(erased.into()))
 }
 
 /// The last day of the year the retention floor expires in, counted from the year of

@@ -119,6 +119,9 @@ impl Line {
 #[derive(Clone, Debug, Default)]
 pub struct NewDraft {
 	pub request_id: Option<String>,
+	/// Caller-owned reference to what made the draft, stored as is; the framework never reads it.
+	/// A `request_id` replay returns the existing draft with its original `source_ref`.
+	pub source_ref: Option<String>,
 	pub billing_party: Party,
 	pub lines: Vec<Line>,
 	/// Apportioned across the lines pro rata by net, so every VAT group keeps its share.

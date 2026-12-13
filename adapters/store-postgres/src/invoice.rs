@@ -304,6 +304,7 @@ pub(crate) fn invoice_row(row: &PgRow) -> ClResult<Invoice> {
 		id: row.try_get("id").db()?,
 		uid: InvoiceId::from_trusted(row.try_get::<String, _>("uid").db()?),
 		request_id: row.try_get("request_id").db()?,
+		source_ref: row.try_get("source_ref").db()?,
 		org_id: row.try_get("org_id").db()?,
 		seller_id: row.try_get("seller_id").db()?,
 		seller_ver: row.try_get("seller_ver").db()?,

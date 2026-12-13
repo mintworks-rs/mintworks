@@ -19,7 +19,7 @@ use crate::util::DbExt;
 /// Bump this for every change to [`create`], and add the matching block in
 /// [`crate::migrations::upgrade`] — or, for a change the `create` pass has no DDL for, a one-time
 /// data migration there. No block below [`OLDEST_UPGRADABLE`] survives.
-pub const VERSION: i64 = 66;
+pub const VERSION: i64 = 67;
 
 /// The oldest version this build upgrades from. Every database in the wild is v12 or newer, so
 /// the blocks below it are deleted, not kept as history. Raise this and delete the blocks below
@@ -675,6 +675,7 @@ CREATE TABLE invoices (
 	id			INTEGER NOT NULL PRIMARY KEY,
 	uid			TEXT NOT NULL UNIQUE,		-- 'inv_<ULID>'
 	request_id		TEXT,				-- consumer idempotency key, per org
+	source_ref		TEXT,				-- caller-owned, opaque: what made the draft
 	org_id			INTEGER NOT NULL REFERENCES orgs(id),
 	seller_id		INTEGER NOT NULL REFERENCES sellers(id),
 	-- The seller as frozen at ISSUE — always a CURRENT version at the time, never a DRAFT.

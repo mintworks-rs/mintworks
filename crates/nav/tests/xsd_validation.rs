@@ -181,6 +181,7 @@ fn parts(
 		id: 1,
 		uid: InvoiceId::generate(),
 		request_id: None,
+		source_ref: None,
 		org_id: 1,
 		seller_id: 1,
 		seller_ver: Some(1),

@@ -88,6 +88,7 @@ async fn rewind_to_v11(store: &PgStore) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v39(store).await;
 	undo_v38(store).await;
 	undo_v37(store).await;
 	undo_v36(store).await;
@@ -146,6 +147,14 @@ async fn undo_v32_to_v30(store: &PgStore) {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+}
+
+/// Undoes block 39: `invoices.source_ref`.
+async fn undo_v39(store: &PgStore) {
+	sqlx::raw_sql("ALTER TABLE invoices DROP COLUMN source_ref;")
+		.execute(store.write_pool())
+		.await
+		.unwrap();
 }
 
 /// Undoes block 38: the public-link download counters.
@@ -352,6 +361,7 @@ async fn a_v32_membership_inherits_after_the_upgrade() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v39(&store).await;
 	undo_v38(&store).await;
 	undo_v37(&store).await;
 	undo_v36(&store).await;
@@ -386,6 +396,7 @@ async fn a_v35_blob_keeps_its_rows_and_gains_the_owner_check() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v39(&store).await;
 	undo_v38(&store).await;
 	undo_v37(&store).await;
 	undo_v36(&store).await;
@@ -454,6 +465,7 @@ async fn a_v36_service_keeps_its_row_and_loses_not_null() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v39(&store).await;
 	undo_v38(&store).await;
 	undo_v37(&store).await;
 	sqlx::raw_sql(
@@ -485,6 +497,7 @@ async fn a_v25_database_keeps_its_flag_values_as_booleans() {
 	let db = test_db!();
 	let store = db.open().await;
 	store.migrate(&[FRAMEWORK]).await.unwrap();
+	undo_v39(&store).await;
 	undo_v38(&store).await;
 	undo_v37(&store).await;
 	undo_v36(&store).await;
@@ -537,6 +550,7 @@ async fn a_v19_database_gains_the_comparison_columns() {
 	.execute(store.write_pool())
 	.await
 	.unwrap();
+	undo_v39(&store).await;
 	undo_v38(&store).await;
 	undo_v37(&store).await;
 	undo_v36(&store).await;

@@ -108,6 +108,7 @@ async fn draft<S: InvoiceStore>(store: &S, root: i64, payment_method: PaymentMet
 			seller_id: 1,
 			billing_party_id: None,
 			request_id: None,
+			source_ref: None,
 			kind: InvoiceKind::Normal,
 			original_invoice_id: None,
 			currency: huf(),

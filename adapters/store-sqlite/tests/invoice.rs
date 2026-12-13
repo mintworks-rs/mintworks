@@ -206,6 +206,7 @@ async fn the_replaces_link() {
 			seller_id: rejected.seller_id,
 			billing_party_id: None,
 			request_id: None,
+			source_ref: None,
 			kind: InvoiceKind::Normal,
 			original_invoice_id: None,
 			currency: CurrencyCode::parse("HUF").unwrap(),

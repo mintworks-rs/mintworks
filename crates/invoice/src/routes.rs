@@ -249,6 +249,12 @@ impl DocumentView {
 #[serde(rename_all = "camelCase")]
 pub struct InvoiceView {
 	pub uid: InvoiceId,
+	/// The draft's idempotency key: the caller's, or one the framework mints (`correct:`,
+	/// `plans:`, `sub:`); `null` when none. The minted keys' format is informative, not a
+	/// stable contract.
+	pub request_id: Option<String>,
+	/// Caller-owned reference to what made the draft; the framework never reads it.
+	pub source_ref: Option<String>,
 	pub number: Option<String>,
 	pub kind: InvoiceKind,
 	pub status: InvoiceStatus,
@@ -348,6 +354,8 @@ impl InvoiceView {
 		});
 		Self {
 			uid: i.uid,
+			request_id: i.request_id,
+			source_ref: i.source_ref,
 			number: i.number,
 			kind: i.kind,
 			status: i.status,
@@ -418,6 +426,7 @@ impl InvoiceView {
 ///
 /// A catalogue line names its service by `serviceCode` (the identity `sync_services` upserts
 /// on) or by `serviceUid` (which a service without a code still has), never both.
+/// Mirrored by `LineBody` in `js/client/src/types.ts`; change both together.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineBody {
@@ -447,11 +456,15 @@ pub struct LineBody {
 	pub product: Option<bool>,
 }
 
+/// Mirrored by `NewDraftBody` in `js/client/src/types.ts`; change both together.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewDraftBody {
 	#[serde(default)]
 	pub request_id: Option<String>,
+	/// Opaque, caller-owned: stored as is and returned on reads.
+	#[serde(default)]
+	pub source_ref: Option<String>,
 	#[serde(default)]
 	pub billing_party_uid: Option<String>,
 	#[serde(default)]

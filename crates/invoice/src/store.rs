@@ -125,6 +125,8 @@ pub const MAX_THIRD_STATE_TAX_ID: usize = 50;
 /// under 50 so the rest of `doc_series.format` (year, separator, a padded counter) cannot push
 /// the rendered number past the type.
 pub const MAX_SERIES_CODE: usize = 38;
+/// `invoices.request_id` and `invoices.source_ref`: caller-supplied keys, not NAV fields.
+pub const MAX_REQUEST_REF: usize = 256;
 
 /// The series named at issue is not one of the seller's `seller_series` rows.
 pub fn unknown_series() -> Error {
@@ -1289,6 +1291,8 @@ pub struct Invoice {
 	pub id: i64,
 	pub uid: InvoiceId,
 	pub request_id: Option<String>,
+	/// Caller-owned reference to what made the draft; the framework never reads it.
+	pub source_ref: Option<String>,
 	pub org_id: i64,
 	pub seller_id: i64,
 	/// The [`SellerVersion`] frozen at ISSUE; `None` while `DRAFT`. `seller_id` above stays the
@@ -1379,6 +1383,7 @@ pub struct NewInvoice {
 	pub seller_id: i64,
 	pub billing_party_id: Option<i64>,
 	pub request_id: Option<String>,
+	pub source_ref: Option<String>,
 	pub kind: InvoiceKind,
 	pub original_invoice_id: Option<i64>,
 	pub currency: CurrencyCode,
@@ -1628,6 +1633,7 @@ impl NewInvoice {
 			id: 0,
 			uid: InvoiceId::generate(),
 			request_id: n.request_id,
+			source_ref: n.source_ref,
 			org_id: n.org_id,
 			seller_id: n.seller_id,
 			seller_ver: None,

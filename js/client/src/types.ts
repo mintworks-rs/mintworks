@@ -373,6 +373,12 @@ export interface MailIntro {
 
 export interface InvoiceView {
 	uid: string
+	/** The draft's idempotency key: the caller's, or one the framework mints (`correct:`,
+	 *  `plans:`, `sub:`); `null` when none. The minted keys' format is informative, not a
+	 *  stable contract. */
+	requestId: string | null
+	/** Caller-owned reference to what made the draft; the framework never reads it. */
+	sourceRef: string | null
 	number: string | null
 	kind: string
 	status: InvoiceStatus
@@ -435,6 +441,51 @@ export type StornoBlockReason = 'DRAFT' | 'ALREADY_STORNOED' | 'IS_STORNO' | 'NA
 export interface StornoCheck {
 	ok: boolean
 	reason: StornoBlockReason | null
+}
+
+/** One line of a draft. A catalogue line names `serviceCode` or `serviceUid`, never both;
+ *  `product` is ad-hoc only.
+ *  Mirrors `LineBody` in `crates/invoice/src/routes.rs`; change both together. */
+export interface LineBody {
+	serviceCode?: string
+	serviceUid?: string
+	description?: string
+	unit?: string
+	/** Decimal string, like `LineView.qty`. */
+	qty: string
+	unitPrice?: MoneyWire
+	vatCode?: string
+	discountKind?: 'AMOUNT' | 'PERCENT'
+	discountValue?: number
+	discountDescription?: string
+	note?: string
+	product?: boolean
+}
+
+/** `POST` draft body. Dates are `YYYY-MM-DD`.
+ *  Mirrors `NewDraftBody` in `crates/invoice/src/routes.rs`; change both together. */
+export interface NewDraftBody {
+	/** The draft's idempotency key: a replay returns the draft it made. */
+	requestId?: string
+	/** Opaque, caller-owned: stored as is and returned on reads. */
+	sourceRef?: string
+	billingPartyUid?: string
+	currency?: string
+	paymentMethod?: 'TRANSFER' | 'CARD' | 'CASH' | 'OTHER'
+	fulfilmentDate?: string
+	dueDate?: string
+	periodStart?: string
+	periodEnd?: string
+	notes?: string
+	discountKind?: 'AMOUNT' | 'PERCENT'
+	discountValue?: number
+	lines?: LineBody[]
+	/** One of `GET /api/seller/series`; absent takes the default series. */
+	seriesCode?: string
+	/** `hu`, `en` or `hu-en`; absent takes the billing party's. */
+	docLang?: string
+	/** Exempts the draft from the `invoice.draft_ttl_days` sweep. */
+	keepDraft?: boolean
 }
 
 /** `POST /api/invoices/{uid}/issue`. Dates are `YYYY-MM-DD`; the expected ones are what the

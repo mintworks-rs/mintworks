@@ -291,6 +291,26 @@ pub async fn accounts(c: Ref<ScriptCtx>, uids: Vec<String>) -> R<Value> {
 	out(&auth.account_views(&ctx, &uids).await.map_err(ScriptError)?)
 }
 
+/// `auth::delete_org(ctx, org)` — `Auth::delete_org` as the deployment: a job or init ctx only,
+/// an escalated one is `E-AUTH-FORBIDDEN`.
+#[rune::function]
+pub async fn delete_org(c: Ref<ScriptCtx>, org: String) -> R<()> {
+	let (auth, ctx) = c.handle(mintworks_auth::service_api::Auth::from_app)?;
+	drop(c);
+	auth.delete_org(&ctx, &org).await.map_err(ScriptError)
+}
+
+/// `auth::erase_account(ctx, account)` — `Auth::erase_account_system`: a job or init ctx only,
+/// an escalated one is `E-AUTH-FORBIDDEN`.
+#[rune::function]
+pub async fn erase_account(c: Ref<ScriptCtx>, account: String) -> R<Value> {
+	let account = AccountId::parse(&account).map_err(ScriptError)?;
+	let (auth, ctx) = c.handle(mintworks_auth::service_api::Auth::from_app)?;
+	drop(c);
+	let erased = auth.erase_account_system(&ctx, &account).await.map_err(ScriptError)?;
+	out(&mintworks_auth::gdpr::DeleteResponse::from(erased))
+}
+
 pub fn module() -> Result<Module, ContextError> {
 	let mut m = Module::with_item(["auth"])?;
 	m.function_meta(me)?;
@@ -315,6 +335,8 @@ pub fn module() -> Result<Module, ContextError> {
 	m.function_meta(set_account_role)?;
 	m.function_meta(invite_account_role)?;
 	m.function_meta(consents)?;
+	m.function_meta(delete_org)?;
+	m.function_meta(erase_account)?;
 	Ok(m)
 }
 

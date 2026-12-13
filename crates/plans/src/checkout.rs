@@ -277,11 +277,12 @@ pub(crate) async fn grant_upgrade(
 	.await
 }
 
-/// The idempotency key: the token's signature, so a replayed checkout gets the invoice it
-/// made, and the method, so a resubmit with the other one is caught rather than replayed.
+/// The idempotency key: the sha256 of the token's signature, so a replayed checkout gets the
+/// invoice it made, and the method, so a resubmit with the other one is caught rather than
+/// replayed. Hashed because the key is on the wire as `requestId`; the raw signature would leak.
 pub(crate) fn request_id(req: &CheckoutReq, method: PayMethod) -> String {
 	let sig = req.quote_token.rsplit('.').next().unwrap_or_default();
-	format!("plans:{sig}:{}", method.as_str())
+	format!("plans:{}:{}", mintworks_core::cache::Cache::key(sig), method.as_str())
 }
 
 /// The priced line as a draft for the acting org, idempotent on the token and method. A
@@ -344,6 +345,21 @@ pub(crate) async fn issue_transfer(
 			}
 			Ok("issued")
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn request_id_hashes_the_signature() {
+		let req = CheckoutReq { quote_token: "a.b.sekrit".into(), pay_method: PayMethod::Card };
+		let key = request_id(&req, PayMethod::Transfer);
+		let hash = mintworks_core::cache::Cache::key("sekrit");
+		assert_eq!(key, format!("plans:{hash}:TRANSFER"));
+		assert!(!key.contains("sekrit"));
+		assert!(key.len() <= mintworks_invoice::store::MAX_REQUEST_REF, "within the draft cap");
 	}
 }
 

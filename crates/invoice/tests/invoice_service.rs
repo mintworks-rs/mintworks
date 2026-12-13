@@ -163,6 +163,7 @@ fn new_invoice(request_id: Option<&str>, kind: InvoiceKind, original: Option<i64
 		seller_id: SELLER,
 		billing_party_id: None,
 		request_id: request_id.map(str::to_string),
+		source_ref: None,
 		kind,
 		original_invoice_id: original,
 		currency: CurrencyCode::parse("HUF").unwrap(),
@@ -553,6 +554,47 @@ async fn a_replayed_request_id_still_validates_the_body() {
 	let bad = NewDraft { due_date: Some("tomorrow".into()), ..body };
 	let err = invoices.draft(&ctx, &bad).await.unwrap_err();
 	assert!(matches!(err, Error::Validation(_)), "{err:?}");
+}
+
+/// Every invoice reader sees the draft's key as `requestId`, `null` when it had none.
+#[tokio::test]
+async fn invoice_view_carries_request_id() {
+	let db = TmpDb::new("view-request-id");
+	let (_app, invoices, _store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+
+	let view = async |key: Option<&str>| {
+		let body = new_draft(key, vec![adhoc(1_000_000, 100_000, None)]);
+		let inv = invoices.draft(&ctx, &body).await.unwrap();
+		let full = invoices.hydrate(&ctx, inv, false).await.unwrap();
+		serde_json::to_value(mintworks_invoice::routes::InvoiceView::of(full)).unwrap()
+	};
+	assert_eq!(view(Some("k1")).await["requestId"], "k1");
+	assert!(view(None).await["requestId"].is_null());
+}
+
+#[tokio::test]
+async fn an_overlong_source_ref_or_request_id_is_refused() {
+	let db = TmpDb::new("overlong-keys");
+	let (_app, invoices, _store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+	let max = mintworks_invoice::store::MAX_REQUEST_REF;
+	let long = "x".repeat(max + 1);
+
+	let body = new_draft(Some(&long), vec![adhoc(1_000_000, 100_000, None)]);
+	let err = invoices.draft(&ctx, &body).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-INV-TOO-LONG", "{err:?}");
+	let body = NewDraft {
+		source_ref: Some(long),
+		..new_draft(None, vec![adhoc(1_000_000, 100_000, None)])
+	};
+	let err = invoices.draft(&ctx, &body).await.unwrap_err();
+	assert_eq!(err.parts().1, "E-INV-TOO-LONG", "{err:?}");
+	let body = NewDraft {
+		source_ref: Some("y".repeat(max)),
+		..new_draft(Some(&"z".repeat(max)), vec![adhoc(1_000_000, 100_000, None)])
+	};
+	invoices.draft(&ctx, &body).await.unwrap();
 }
 
 /// `fulfilmentDate` and `dueDate` went from the wire straight into their columns with
@@ -3424,6 +3466,26 @@ async fn a_view_pairs_a_storno_with_its_original_and_pages_on_uids() {
 	);
 }
 
+/// `source_ref` is the caller's: stored as given, read back as given, and not inherited by the
+/// storno, which nothing made but the cancellation.
+#[tokio::test]
+async fn a_source_ref_round_trips_and_a_storno_carries_none() {
+	let db = TmpDb::new("source-ref");
+	let (_app, invoices, _store) = service(&db).await;
+	let ctx = Ctx::system("test").with_org(ORG);
+
+	let mut req = new_draft(None, vec![adhoc(1_000_000, 100_000, None)]);
+	req.source_ref = Some("sub_123".into());
+	let d = invoices.draft(&ctx, &req).await.unwrap();
+	assert_eq!(d.source_ref.as_deref(), Some("sub_123"));
+	let issued = invoices.issue(&ctx, d.uid.as_str()).await.unwrap();
+	let read = invoices.full(&ctx, issued.uid.as_str()).await.unwrap();
+	assert_eq!(read.invoice.source_ref.as_deref(), Some("sub_123"));
+
+	let storno = invoices.storno(&ctx, issued.uid.as_str(), "test").await.unwrap();
+	assert_eq!(storno.source_ref, None);
+}
+
 /// `storno::run` took its series from `numbering::series_for`, which reads
 /// `sellers.series_code` — the seller's *current* one. `invoices.series_code`, frozen on the
 /// row being cancelled, was never read, so changing the seller's code landed every later
@@ -5870,6 +5932,7 @@ async fn draft_row_matches_the_created_draft() {
 		seller_id: SELLER,
 		billing_party_id: Some(1),
 		request_id: Some("req-1".into()),
+		source_ref: None,
 		kind: InvoiceKind::Normal,
 		original_invoice_id: None,
 		currency: CurrencyCode::parse("EUR").unwrap(),

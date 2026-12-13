@@ -163,6 +163,12 @@ fn check_draft_fields(req: &NewDraft) -> ClResult<()> {
 		req.fulfilment_date.as_deref(),
 	)?;
 	check_notes(req.notes.as_deref())?;
+	if let Some(v) = &req.request_id {
+		crate::store::bounded_text("requestId", v, crate::store::MAX_REQUEST_REF)?;
+	}
+	if let Some(v) = &req.source_ref {
+		crate::store::bounded_text("sourceRef", v, crate::store::MAX_REQUEST_REF)?;
+	}
 	if let Some(lang) = &req.doc_lang {
 		check_doc_lang(lang)?;
 	}
@@ -644,6 +650,7 @@ fn new_invoice(org: i64, seller_id: i64, req: &NewDraft, p: &PreparedDraft) -> N
 		seller_id,
 		billing_party_id: Some(p.party.id),
 		request_id: req.request_id.clone(),
+		source_ref: req.source_ref.clone(),
 		kind: crate::store::InvoiceKind::Normal,
 		original_invoice_id: None,
 		currency: p.cur.code.clone(),
@@ -3799,6 +3806,7 @@ impl NewDraftBody {
 			lines,
 			discount: discount_of(self.discount_kind, self.discount_value)?,
 			request_id: self.request_id,
+			source_ref: self.source_ref,
 			payment_method: self.payment_method,
 			currency: self.currency,
 			fulfilment_date: self.fulfilment_date,

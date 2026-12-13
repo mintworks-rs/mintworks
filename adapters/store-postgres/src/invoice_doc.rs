@@ -374,8 +374,8 @@ async fn insert_draft(
 		"INSERT INTO invoices
 		 (uid, request_id, org_id, seller_id, billing_party_id, kind,
 		  original_invoice_id, currency, rate_e6, payment_method, notes,
-		  discount_kind, discount_value, series_code, doc_lang, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)
+		  discount_kind, discount_value, series_code, doc_lang, created_at, updated_at, source_ref)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17)
 		 RETURNING *",
 	)
 	.bind(uid.as_str())
@@ -394,6 +394,7 @@ async fn insert_draft(
 	.bind(&new.series_code)
 	.bind(&new.doc_lang)
 	.bind(now.0)
+	.bind(&new.source_ref)
 	.fetch_one(&mut *tx)
 	.await
 	.map_err(|e| match &e {
